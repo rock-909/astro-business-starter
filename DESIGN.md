@@ -7,8 +7,12 @@ description: Entry point for the current reference design system.
 
 This file is an entry point, not a separate design specification.
 
-- Current design direction and decisions: `docs/design/设计真相.md`
-- Component boundaries and implementation rules: `.claude/rules/ui-i18n-consent.md`
+- Current design direction and decisions: `docs/design/设计真相.md`. `docs/design/`
+  covers only setting a derived site's visual direction and design review of new
+  or reworked motion.
+- Component boundaries and implementation rules: `.claude/rules/ui-i18n-consent.md`.
+  Day-to-day code, style implementation and acceptance in this repository follow
+  this file.
 - Website theme entry: the token blocks at the top of `src/styles/global.css`
 - Global behavior and component styles: the rest of `src/styles/global.css`
 

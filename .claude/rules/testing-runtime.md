@@ -3,11 +3,12 @@ paths:
   - "tests/**/*"
   - "scripts/build-test.mjs"
   - "scripts/readiness.mjs"
+  - "scripts/deploy-smoke.mjs"
   - "playwright.config.ts"
   - "package.json"
-  - "package-lock.json"
   - "tsconfig.json"
   - "eslint.config.mjs"
+  - "prettier.config.mjs"
 ---
 
 # 验证证据
