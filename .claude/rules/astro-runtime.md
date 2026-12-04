@@ -12,6 +12,7 @@ paths:
   - "src/layouts/**/*.astro"
   - "public/_headers"
   - "scripts/readiness.mjs"
+  - "scripts/deploy-smoke.mjs"
   - "tests/config.test.mjs"
 ---
 
@@ -24,7 +25,7 @@ paths:
 - **DEFAULT** 静态正文保持 `.astro` + CSS；仅交互部分使用已有浏览器脚本。不要把 React 的 `use client`、Server Component 或 OpenNext 缓存约定搬进来。
 - **MUST** Worker 会加载的模块（含按需路由导入的 `src/site*.ts`）不在模块顶层依赖当前时间：workerd 在请求之外读到的 `Date` 是 1970。需要当前时间的检查放进请求处理或 Node 端的 `readiness`。
 - **MUST** 区分静态响应的 `public/_headers` 与 Worker 的 `src/security-headers.ts`；改变共享策略时核对两类实际响应。当前双份值须同步，不能称它们已经自动共用一个源。
-- **DEFAULT** 保留现有 `session: false`、图片 passthrough 和兼容日期；仅为真实功能需求改变。若新增平台绑定，类型须与 Wrangler 配置一致；优先现有 Wrangler 的类型生成，不另造运行时类型体系。
+- **DEFAULT** 保留现有 `session: false`、图片 passthrough 和兼容日期；仅为真实功能需求改变。若新增平台绑定，类型须与 Wrangler 配置一致；沿用现有 `src/env.d.ts` 与消费模块的接口声明（如 `InquiryEnv`），绑定增多确需生成时再采用 `wrangler types`（仓库目前没有 Wrangler 类型生成），不另造运行时类型体系。
 
 理由：预渲染成功不证明 Worker 可运行；静态资源头不会自动覆盖 Worker 响应。
 验证：`npm run check`、测试构建后的 workerd Action/静态响应测试；`tests/harness.mjs` 从生成的 `dist/server/wrangler.json` 读取兼容日期、flags 与 assets 设置，配置变化时核对它的绑定，不新加第二套模拟器。

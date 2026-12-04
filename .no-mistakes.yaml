@@ -1,6 +1,5 @@
 # no-mistakes 门禁配置（仅从默认分支读取）。
-# 审查由 GPT-6 Astra（中档）经 Codex 执行，由操作者全局配置的 review_agents.reviewer 指定；其余步骤均由 Claude 执行。
-# 模型与推理档位在操作者的全局 no-mistakes 配置中设定，不在本文件。
+# 审查 agent、模型与推理档位在操作者的全局 no-mistakes 配置中设定，不在本文件。
 # lint 运行 ESLint `npm run lint`、类型检查 `npm run check` 与 Prettier 格式检查 `npm run format:check`。
 agent: claude
 
@@ -27,9 +26,9 @@ review:
 
 test:
   instructions: |
-    按改动范围先运行能证明结果的最窄验证，再按影响范围扩大；命令以 `.claude/rules/testing-runtime.md` 的表为准：`npm run check`、`npm run build:test`、`npm test`、`npm run test:browser`，行为改动最后运行 `npm run verify`。
+    按改动范围先运行能证明结果的最窄验证，再按影响范围扩大；命令以 `.claude/rules/testing-runtime.md` 的表为准，行为改动最后运行 `npm run verify`。
     会写同一 `dist` 的构建与读取它的测试串行运行；浏览器测试需要本机 Chromium（可用 `CHROMIUM_PATH` 指定），若复用已有服务，先确认它服务当前构建。
-    `npm run check` 若弹出安装 @astrojs/check 的提示，就是没有执行检查，即使退出码为 0 也记为未执行，不得算作通过，也不得为此安装或改动依赖。
+    测试阶段不得为让检查通过而自行安装或改动依赖。
     `npm run readiness` 对模板预期拒绝；拒绝不是测试失败，不得为让它通过而改配置。
     不得调用真实的 Resend、Airtable、Turnstile、Upstash、Google Analytics，不得发送真实询盘；需要真实环境的验证写明留给人工。
     不得运行任何向 Cloudflare 或其他主机部署或上传的命令，无论使用什么 URL，包括 `wrangler deploy`、`wrangler versions upload`、`wrangler versions deploy`、`wrangler preview`、`wrangler secret put` 以及其他写入远端 Cloudflare 资源的 `wrangler` 命令；部署相关代码只用记录所收参数的桩或假部署工具验证；需要真实部署的场景写明留给人工或指派的部署任务。
