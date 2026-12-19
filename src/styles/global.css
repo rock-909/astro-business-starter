@@ -47,6 +47,8 @@
   --muted: var(--neutral-4);
   --muted-foreground: var(--neutral-11);
   --border: var(--neutral-6);
+  /* Interactive control border: >= 3:1 non-text contrast on page, card, popover, and muted surfaces. */
+  --control-border: oklch(0.6 0.007 248);
   /* The lightest grey that still passes 3:1 non-text contrast (3.23 on white, 3.05 on cards). */
   --input: oklch(0.65 0.006 248);
   --ring: var(--brand-11);
@@ -77,7 +79,7 @@
   --button-primary-hover-bg: var(--brand-12);
   /* Outline buttons are secondary actions: neutral text and a light grey border. */
   --button-outline-fg: var(--foreground);
-  --button-outline-border: var(--neutral-7);
+  --button-outline-border: var(--control-border);
   --button-outline-hover-bg: var(--muted);
   /* In-content links keep a grey underline as the non-colour cue; it turns foreground on hover. */
   --link-underline: color-mix(in oklab, var(--muted-foreground) 70%, transparent);
@@ -138,6 +140,8 @@
   --neutral-10: oklch(0.6 0.008 248);
   --neutral-11: oklch(0.64 0.008 248);
   --neutral-12: oklch(0.9328 0.0025 228.7857);
+  /* Interactive control border: >= 3:1 non-text contrast on page, popover, and muted surfaces. */
+  --control-border: oklch(0.55 0.007 248);
   /* Input boundary: 3.47:1 on the near-black page, 3.22:1 on cards. */
   --input: oklch(0.52 0.007 248);
   /* Cards, menus and the cookie card sit one step above the near-black page. */
@@ -185,6 +189,8 @@
     --neutral-10: oklch(0.6 0.008 248);
     --neutral-11: oklch(0.64 0.008 248);
     --neutral-12: oklch(0.9328 0.0025 228.7857);
+    /* Interactive control border: >= 3:1 non-text contrast on page, popover, and muted surfaces. */
+    --control-border: oklch(0.55 0.007 248);
     /* Input boundary: 3.47:1 on the near-black page, 3.22:1 on cards. */
     --input: oklch(0.52 0.007 248);
     /* Cards, menus and the cookie card sit one step above the near-black page. */
@@ -207,8 +213,11 @@
   }
 }
 @media (prefers-contrast: more) {
-  :root {
+  :root,
+  :root[data-theme='dark'],
+  :root:not([data-theme='light']):not([data-theme='dark']) {
     --border: var(--neutral-9);
+    --control-border: var(--foreground);
     --ring: var(--brand-12);
   }
 }
@@ -333,7 +342,7 @@ html:not([data-js]) :is([data-open-consent-item], [data-theme-switcher]) {
   padding: 8px 16px;
   background: var(--background);
   color: var(--foreground);
-  border: 2px solid var(--border);
+  border: 2px solid var(--control-border);
   border-radius: 4px;
   transform: translateY(-200%);
 }
@@ -1051,8 +1060,8 @@ p {
 .theme-switcher {
   display: flex;
   align-items: center;
+  border: 1px solid var(--control-border);
   border-radius: 9999px;
-  box-shadow: 0 0 0 1px var(--border);
 }
 .theme-switcher button {
   display: flex;
@@ -1061,7 +1070,7 @@ p {
   align-items: center;
   justify-content: center;
   padding: 0;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 9999px;
   background: transparent;
   color: var(--theme-switch-icon);
@@ -1072,9 +1081,8 @@ p {
 .theme-switcher button[aria-pressed='true'] {
   background: var(--popover);
   color: var(--foreground);
-  box-shadow:
-    0 0 0 1px var(--border),
-    var(--shadow-xs);
+  border-color: var(--foreground);
+  box-shadow: var(--shadow-xs);
 }
 /* Cookie card: full width on the bottom edge of a phone with a top border only; a floating
    480px card from 640px (bottom right), at the bottom left from 1024px. */
@@ -1594,6 +1602,20 @@ textarea[aria-invalid='true'] {
   }
   .cookie-customize[aria-expanded='true'] {
     background: var(--muted);
+    border-color: var(--foreground);
+  }
+}
+@media (forced-colors: active) {
+  .theme-switcher {
+    border-color: ButtonBorder;
+  }
+  .theme-switcher button[aria-pressed='true'] {
+    background: SelectedItem;
+    color: SelectedItemText;
+    border-color: SelectedItem;
+  }
+  .cookie-customize[aria-expanded='true'] {
+    border-color: Highlight;
   }
 }
 @media (min-width: 1024px) {
