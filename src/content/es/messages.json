@@ -93,8 +93,17 @@
       "email": "Dirección de correo electrónico",
       "message": "Mensaje",
       "messageHint": "Comparte tus requisitos, plazos, mercado o cualquier contexto útil.",
+      "messageCounter": "{count} / {max}",
       "submit": "Enviar consulta",
       "submitting": "Enviando…",
+      "submitHelper": {
+        "verificationLoading": "Esperando a que cargue la verificación de seguridad.",
+        "verificationRequired": "Completa la verificación de seguridad para habilitar el envío.",
+        "verificationExpired": "Completa de nuevo la verificación de seguridad para habilitar el envío.",
+        "verificationUnavailable": "La verificación de seguridad no está disponible en este momento.",
+        "submitting": "Enviando tu consulta…",
+        "cooldown": "Espera aproximadamente un minuto antes de enviar otra consulta."
+      },
       "success": "Recibido. El equipo puede revisar tu consulta y responder con el siguiente paso útil o con los datos que aún falten.",
       "referenceLabel": "Referencia",
       "statusPrefix": {
