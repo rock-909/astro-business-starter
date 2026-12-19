@@ -11,7 +11,7 @@
     "dev": "astro dev --host 127.0.0.1",
     "build": "astro build",
     "build:test": "node scripts/build-test.mjs",
-    "check": "node --input-type=module -e \"await import('@astrojs/check')\" && astro check",
+    "check": "node --input-type=module -e \"await import('@astrojs/check')\" && astro check && tsc --noEmit -p tsconfig.tests.json",
     "lint": "eslint . --max-warnings=0",
     "readiness": "node scripts/readiness.mjs",
     "preview": "astro preview --host 127.0.0.1",
