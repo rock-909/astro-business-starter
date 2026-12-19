@@ -1,10 +1,11 @@
 ---
-import { defaultLocale, localeOfPath, localizedPath, type Locale } from '../../site-routes';
+import { defaultLocale, localeOfPath, localizedPath, messages, type Locale } from '../../site';
 interface Props {
   text: string;
   locale: Locale;
 }
 const { text, locale } = Astro.props;
+const opensInNewTab = messages(locale).accessibility.opensInNewTab;
 const tokens: { text: string; bold: boolean; href?: string; external?: boolean }[] = [];
 function linkHref(href: string): string | undefined {
   // eslint-disable-next-line no-control-regex -- rejects control characters in links on purpose
@@ -22,7 +23,7 @@ function linkHref(href: string): string | undefined {
 }
 for (const part of text.split(/(\*\*[^*]+\*\*)/g)) {
   if (!part) continue;
-  const bold = part.startsWith('**') && part.endsWith('**');
+  const bold = /^\*\*[^*]+\*\*$/.test(part);
   const inner = bold ? part.slice(2, -2) : part;
   let offset = 0;
   for (const match of inner.matchAll(/\[([^\]]+)\]\((\/[^\s)]*|https?:\/\/[^\s)]+)\)/g)) {
@@ -50,7 +51,14 @@ for (const part of text.split(/(\*\*[^*]+\*\*)/g)) {
           target={token.external ? '_blank' : undefined}
           rel={token.external ? 'noopener noreferrer' : undefined}
         >
-          {token.text}
+          {token.external ? (
+            <>
+              {token.text} <span aria-hidden="true">↗</span>
+              <span class="visually-hidden">({opensInNewTab})</span>
+            </>
+          ) : (
+            token.text
+          )}
         </a>
       ) : (
         token.text
@@ -63,7 +71,14 @@ for (const part of text.split(/(\*\*[^*]+\*\*)/g)) {
       target={token.external ? '_blank' : undefined}
       rel={token.external ? 'noopener noreferrer' : undefined}
     >
-      {token.text}
+      {token.external ? (
+        <>
+          {token.text} <span aria-hidden="true">↗</span>
+          <span class="visually-hidden">({opensInNewTab})</span>
+        </>
+      ) : (
+        token.text
+      )}
     </a>
   ) : (
     token.text

@@ -11,8 +11,6 @@
 
 import { parseHeadingId } from './heading-id';
 
-const BOLD_WRAPPER_LENGTH = 2;
-
 export type StaticMarkdownBlock =
   | {
       kind: 'heading';
@@ -23,7 +21,6 @@ export type StaticMarkdownBlock =
   | {
       kind: 'paragraph';
       text: string;
-      emphasized: boolean;
     }
   | {
       kind: 'list';
@@ -162,16 +159,7 @@ function handleTextLine(state: ParseState, trimmed: string): void {
     return;
   }
 
-  if (trimmed.startsWith('**') && trimmed.endsWith('**')) {
-    state.blocks.push({
-      kind: 'paragraph',
-      text: trimmed.slice(BOLD_WRAPPER_LENGTH, -BOLD_WRAPPER_LENGTH),
-      emphasized: true,
-    });
-    return;
-  }
-
-  state.blocks.push({ kind: 'paragraph', text: trimmed, emphasized: false });
+  state.blocks.push({ kind: 'paragraph', text: trimmed });
 }
 
 /** 把静态 markdown 文本解析成块序列（纯函数，供渲染与 TOC 共用）。 */
