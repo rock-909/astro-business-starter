@@ -17,6 +17,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import { stringify as stringifyYaml } from 'yaml';
 import { localeTable, pages } from '../src/site-routes.ts';
 
 export const derivedRoot = 'dist/derived-site';
@@ -152,6 +153,9 @@ const setPath = (object, path, value) => {
   parent[keys.at(-1)] = value;
 };
 
+const markdownPage = (metadata, content) =>
+  `---\n${stringifyYaml(metadata).trimEnd()}\n---\n\n${content}\n`;
+
 // Recreates the fixture source tree from the current checkout; its build lands in
 // `${derivedRoot}/dist`.
 export function writeDerivedSite(repo = '.') {
@@ -169,6 +173,8 @@ export function writeDerivedSite(repo = '.') {
       recursive: true,
       filter: (source) =>
         source !== resolve(repo, 'src/content', removedLocale) &&
+        source !== resolve(repo, 'src/content/pages', removedLocale) &&
+        source !== resolve(repo, 'src/content/articles', removedLocale) &&
         (name !== 'public' ||
           !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
     });
@@ -189,9 +195,11 @@ export function writeDerivedSite(repo = '.') {
   );
   writeFileSync(routes, registry);
   for (const locale of keptLocales) {
-    const file = join(root, `src/content/${locale}/about.ts`);
-    if (!existsSync(file))
-      writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
+    const file = join(root, `src/content/pages/${locale}/about.md`);
+    if (!existsSync(file)) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, markdownPage(aboutPage.metadata, aboutPage.content));
+    }
   }
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
   symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
@@ -214,20 +222,16 @@ export function writeDerivedSite(repo = '.') {
     writeFileSync(file, JSON.stringify(messages, null, 2));
     for (const [page, title] of Object.entries(copy[locale].pages))
       writeFileSync(
-        join(root, `src/content/${locale}/${page}.ts`),
-        `export default ${JSON.stringify(
+        join(root, `src/content/pages/${locale}/${page}.md`),
+        markdownPage(
           {
-            metadata: {
-              title,
-              description: `${identity.name} ${page} page.`,
-              updatedAt: '2026-10-01',
-              seo: { title, description: `${title} — ${identity.name}` },
-            },
-            content: `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
+            title,
+            description: `${identity.name} ${page} page.`,
+            updatedAt: '2026-10-01',
+            seo: { title, description: `${title} — ${identity.name}` },
           },
-          null,
-          2,
-        )};\n`,
+          `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
+        ),
       );
   }
   return root;

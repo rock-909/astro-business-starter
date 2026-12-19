@@ -1,6 +1,9 @@
 import { defineConfig } from 'astro/config';
 import cloudflare from '@astrojs/cloudflare';
+import { unified } from '@astrojs/markdown-remark';
+import mdx from '@astrojs/mdx';
 import { launchEnv, readinessIssues } from './scripts/readiness.mjs';
+import { rehypeContent } from './src/lib/rehype-content.ts';
 
 // The shell as it was before the adapter imports Wrangler vars and .dev.vars into process.env.
 const shellEnv = { ...process.env };
@@ -38,6 +41,12 @@ export default defineConfig({
         },
       },
     ],
+  },
+  integrations: [mdx()],
+  markdown: {
+    processor: unified({
+      rehypePlugins: [rehypeContent],
+    }),
   },
   output: 'server',
   adapter: cloudflare({

@@ -658,7 +658,7 @@ for (const root of ['.', derivedRoot]) {
       const listed = pages.filter((page) => page.sitemap);
       const sitemap = await (await get('/sitemap.xml')).text();
       const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
-      assert.equal(entries.length, locales.length * listed.length);
+      assert.ok(entries.length >= locales.length * listed.length, sitemap);
       for (const locale of locales)
         for (const { key, sitemap: shown } of pages) {
           const entry = entries.find((url) => url.includes(`<loc>${canonical(locale, key)}</loc>`));
@@ -675,11 +675,36 @@ for (const root of ['.', derivedRoot]) {
             );
           assert.match(entry, /hreflang="x-default"/);
         }
+      // Published articles and their index are listed in sitemap, llms.txt, and /rss.xml.
+      for (const locale of locales) {
+        const prefix = pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home');
+        for (const articleRoute of [`${prefix}/articles`, `${prefix}/articles/welcome`]) {
+          const response = await get(articleRoute, { redirect: 'manual' });
+          assert.equal(response.status, 200, `${articleRoute} must render`);
+          const articleUrl = new URL(articleRoute, site.baseUrl).href;
+          assert.ok(
+            entries.some((url) => url.includes(`<loc>${articleUrl}</loc>`)),
+            `${articleRoute} is listed in sitemap.xml`,
+          );
+        }
+      }
+      const rssResponse = await get('/rss.xml', { redirect: 'manual' });
+      assert.equal(rssResponse.status, 200, '/rss.xml must render');
+      const rssXml = await rssResponse.text();
+      assert.match(rssXml, /<rss\b[^>]*version="2\.0"/);
+      assert.match(rssXml, /<channel>/);
+      assert.match(rssXml, /<link>https?:\/\/[^<]+\/articles\/welcome<\/link>/);
       const llms = await (await get('/llms.txt')).text();
       assert.equal((llms.match(/^## /gm) || []).length, locales.length);
-      for (const locale of locales)
+      for (const locale of locales) {
         for (const { key, sitemap: shown } of pages)
           assert.equal(llms.includes(`](${canonical(locale, key)})`), shown, `${locale} ${key}`);
+        const prefix = pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home');
+        assert.ok(
+          llms.includes(`](${new URL(`${prefix}/articles/welcome`, site.baseUrl).href})`),
+          `${locale} article listed in llms.txt`,
+        );
+      }
       assert.match(await (await get('/robots.txt')).text(), /Disallow: \/\n/);
       const health = await get('/api/health');
       assert.equal(health.headers.get('cache-control'), 'no-store');
