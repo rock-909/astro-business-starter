@@ -4,6 +4,7 @@ import { env } from 'cloudflare:workers';
 import { ActionError } from 'astro:actions';
 import { ATTRIBUTION_FIELD_NAMES, isClickIdField, pickAttributionFields } from './attribution';
 import { parseAllowedHosts } from './inquiry-hosts';
+import { isTurnstileTestSecret } from './turnstile-keys';
 import { inquiryLeadSchema, type ValidatedInquiry } from './inquiry-schema';
 import { generateLeadReferenceId, splitName } from './lead-utils';
 import { localeTable } from '../site-routes';
@@ -172,7 +173,7 @@ async function verifyTurnstile(token: unknown, ip: string): Promise<void> {
   const secret = string(settings.TURNSTILE_SECRET_KEY);
   const hosts = allowedHosts();
   // Official always-pass keys must never turn a configured production site into a bypass.
-  if (!secret || /^[123]x0{20,}[A-Z]{2}$/.test(secret) || hosts.length === 0)
+  if (!secret || isTurnstileTestSecret(secret) || hosts.length === 0)
     turnstileUnavailable('configuration');
   let result: { ok: boolean; body: unknown };
   try {
