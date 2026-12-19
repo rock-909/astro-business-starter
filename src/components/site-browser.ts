@@ -152,12 +152,15 @@ window.addEventListener('storage', (event) => {
 });
 syncConsent();
 // Publish the card's footprint so CSS can keep focused controls scrolled above it.
-new ResizeObserver(() =>
+function syncBannerSpace() {
+  const sticky = getComputedStyle(banner).position === 'sticky';
   document.documentElement.style.setProperty(
     '--cookie-banner-space',
-    `${banner.offsetHeight + 24}px`,
-  ),
-).observe(banner);
+    sticky ? `${banner.offsetHeight + 24}px` : '0px',
+  );
+}
+new ResizeObserver(syncBannerSpace).observe(banner);
+window.matchMedia('(max-height: 480px)').addEventListener('change', syncBannerSpace);
 
 const themeSwitcher = document.querySelector<HTMLElement>('[data-theme-switcher]')!;
 const themeButtons = [...themeSwitcher.querySelectorAll<HTMLButtonElement>('[data-theme-choice]')];
