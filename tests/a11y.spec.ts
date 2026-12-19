@@ -33,8 +33,8 @@ for (const [device, viewport] of Object.entries(viewports))
     test.describe(`${device}, ${theme} theme`, () => {
       test.use({ viewport, colorScheme: theme });
       test.beforeEach(async ({ page }) => {
-        // The stored choice the footer switcher would save; a first visit is light.
-        if (theme === 'dark') await page.addInitScript(() => localStorage.setItem('theme', 'dark'));
+        // The stored choice the footer switcher would save; a first visit follows the system.
+        await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
       });
       const at = async (page: Page, path: string) => {
         await page.goto(path);
