@@ -60,15 +60,30 @@ function resetVerification() {
 }
 function fieldError(name: 'fullName' | 'email' | 'message', text: string) {
   const field = form.elements.namedItem(name) as HTMLInputElement;
-  const error = document.getElementById(`${name}-error`)!;
+  const errorId = `${name}-error`;
+  const error = document.getElementById(errorId)!;
+  const describedBy = new Set(
+    (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean),
+  );
+  describedBy.add(errorId);
   field.setAttribute('aria-invalid', 'true');
+  field.setAttribute('aria-describedby', [...describedBy].join(' '));
   error.textContent = text;
   error.hidden = false;
 }
 function clearErrors() {
   for (const name of ['fullName', 'email', 'message']) {
-    (form.elements.namedItem(name) as HTMLInputElement).removeAttribute('aria-invalid');
-    document.getElementById(`${name}-error`)!.hidden = true;
+    const field = form.elements.namedItem(name) as HTMLInputElement;
+    const errorId = `${name}-error`;
+    const error = document.getElementById(errorId)!;
+    field.removeAttribute('aria-invalid');
+    const describedBy = (field.getAttribute('aria-describedby') || '')
+      .split(/\s+/)
+      .filter((id) => id && id !== errorId);
+    if (describedBy.length) field.setAttribute('aria-describedby', describedBy.join(' '));
+    else field.removeAttribute('aria-describedby');
+    error.textContent = '';
+    error.hidden = true;
   }
 }
 restoreDraft(form);
