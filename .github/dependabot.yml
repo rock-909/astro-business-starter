@@ -14,7 +14,23 @@ updates:
       include: scope
     groups:
       # Routine minor/patch bumps arrive as one PR; major bumps stay separate.
+      # Cloudflare runtime packages are excluded because they pull workerd/esbuild
+      # install scripts that require manual allowScripts review.
       npm-minor-patch:
+        exclude-patterns:
+          - wrangler
+          - '@astrojs/cloudflare'
+          - '@cloudflare/*'
+        update-types:
+          - minor
+          - patch
+      # Cloudflare runtime packages arrive together to preserve peer compatibility
+      # while keeping install-script review isolated from routine npm updates.
+      cloudflare-runtime:
+        patterns:
+          - wrangler
+          - '@astrojs/cloudflare'
+          - '@cloudflare/*'
         update-types:
           - minor
           - patch
