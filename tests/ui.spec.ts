@@ -505,8 +505,8 @@ test('no-JS content, legal links, and secure fallback remain readable', async ({
     page.getByRole('button', { name: site.messages(locale).cookie.settings }),
   ).toBeHidden();
   await expect(page.locator('[data-theme-switcher]')).toBeHidden();
-  // Like the reference site, a visit without scripts is shown light.
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  // Without scripts, no theme is forced so the OS color scheme applies.
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme');
   // Without the form, a configured mailbox is the way to reach the business.
   const email = site.site.contact.email;
   if (email)
@@ -734,7 +734,7 @@ test('the sticky header marks the current page, offers contact as a button, and 
   }
 });
 
-test('a first visit is light even on a dark system; the system and dark choices persist', async ({
+test('a first visit follows the system theme; light and dark choices persist', async ({
   page,
   site,
 }) => {
@@ -753,19 +753,23 @@ test('a first visit is light even on a dark system; the system and dark choices 
   };
   const background = () =>
     page.evaluate(() => window.rgba(getComputedStyle(document.documentElement).backgroundColor));
-  await expect(html).toHaveAttribute('data-theme', 'light');
-  expect(await pressed()).toEqual(['light']);
-  const light = await background();
-  await themeButton(page, site, homeLocale(site), 'system').click();
-  await expect(html).not.toHaveAttribute('data-theme');
-  expect(await background()).not.toEqual(light);
-  await page.reload();
   await expect(html).not.toHaveAttribute('data-theme');
   expect(await pressed()).toEqual(['system']);
+  const dark = await background();
+  await themeButton(page, site, homeLocale(site), 'light').click();
+  await expect(html).toHaveAttribute('data-theme', 'light');
+  expect(await background()).not.toEqual(dark);
+  await page.reload();
+  await expect(html).toHaveAttribute('data-theme', 'light');
+  expect(await pressed()).toEqual(['light']);
   await themeButton(page, site, homeLocale(site), 'dark').click();
   await page.reload();
   await expect(html).toHaveAttribute('data-theme', 'dark');
   expect(await pressed()).toEqual(['dark']);
+  await themeButton(page, site, homeLocale(site), 'system').click();
+  await page.reload();
+  await expect(html).not.toHaveAttribute('data-theme');
+  expect(await pressed()).toEqual(['system']);
 });
 
 test('footer links are grey without an underline and darken on hover; in-content links keep a grey underline', async ({
