@@ -6,6 +6,7 @@ import { isIP } from 'node:net';
 import { loadEnv } from 'vite';
 import { unstable_readConfig } from 'wrangler';
 import { parseAllowedHosts } from '../src/lib/inquiry-hosts.ts';
+import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import { locales, navMenuIssues, pages } from '../src/site-routes.ts';
 
 const publicHostname = (host) =>
@@ -143,7 +144,7 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
       );
   }
   if (
-    /^[123]x0{20,}[A-Z]{2}$/.test(env.TURNSTILE_SECRET_KEY || '') ||
+    isTurnstileTestSecret(env.TURNSTILE_SECRET_KEY || '') ||
     /^[123]x0{12,}/.test(env.PUBLIC_TURNSTILE_SITE_KEY || '')
   )
     issues.push('Turnstile test keys are not production credentials');

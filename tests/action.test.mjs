@@ -15,6 +15,7 @@ import {
 import { derivedRoot } from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
 import { readinessIssues } from '../scripts/readiness.mjs';
+import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import {
   ipv4ToInteger,
   ipv6ToBigInt,
@@ -798,6 +799,30 @@ test('readiness reads TURNSTILE_ALLOWED_HOSTS the way the Worker does', () => {
   assert.deepEqual(hostIssues('supplier.co.uk;www.supplier.co.uk'), []);
   assert.equal(hostIssues('supplier.co.uk, *.supplier.co.uk').length, 1);
   assert.equal(hostIssues('www.supplier.co.uk').length, 1);
+});
+
+test('readiness rejects Turnstile test secret keys the way the Worker does', () => {
+  const testKeyIssue = 'Turnstile test keys are not production credentials';
+  for (const secret of [
+    '1x0000000000000000000000000000000AA',
+    '2x0000000000000000000000000000000AA',
+    '3x0000000000000000000000000000000AA',
+  ]) {
+    assert.equal(isTurnstileTestSecret(secret), true, secret);
+    assert.ok(readinessIssues({ TURNSTILE_SECRET_KEY: secret }).includes(testKeyIssue), secret);
+  }
+  for (const secret of [
+    '',
+    ' 1x0000000000000000000000000000000AA ',
+    '1x0000000000000000000AA',
+    '0x4AAAAAArealProductionSecretKey123',
+  ]) {
+    assert.equal(isTurnstileTestSecret(secret), false, JSON.stringify(secret));
+    assert.ok(
+      !readinessIssues({ TURNSTILE_SECRET_KEY: secret }).includes(testKeyIssue),
+      JSON.stringify(secret),
+    );
+  }
 });
 
 test('IP parsing retains strict segments, compression and embedded IPv4', () => {
