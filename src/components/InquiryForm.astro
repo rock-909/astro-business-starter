@@ -10,6 +10,10 @@ const t = messages(locale).inquiry.form;
 const legal = messages(locale).footer.sections.support;
 // Link the policy names inside the sentence instead of repeating them after it.
 const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
+const numberFormat = new Intl.NumberFormat(locale);
+const initialMessageCounter = t.messageCounter
+  .replace('{count}', numberFormat.format(0))
+  .replace('{max}', numberFormat.format(inquiryLimits.message));
 ---
 
 <section class="inquiry" id="inquiry" aria-label={t.contactAriaLabel}>
@@ -65,9 +69,14 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
         maxlength={inquiryLimits.message}
         aria-describedby="message-hint message-error"
       ></textarea>
-      <p class="field-hint" id="message-hint">
-        {t.messageHint}
-      </p>
+      <div class="field-meta">
+        <p class="field-hint" id="message-hint">
+          {t.messageHint}
+        </p>
+        <p class="field-counter" id="message-counter" data-message-counter>
+          {initialMessageCounter}
+        </p>
+      </div>
       <p class="field-error" id="message-error" hidden></p>
     </div>
     <div class="honeypot" aria-hidden="true">
@@ -86,9 +95,18 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
       aria-atomic="true"
       tabindex="-1"
     ></div>
-    <button type="submit" class="button" data-submit disabled>
-      <span data-submit-label>{t.submit}</span>
-    </button>
+    <div class="submit-actions">
+      <button type="submit" class="button" data-submit aria-describedby="submit-helper" disabled>
+        <span data-submit-label>{t.submit}</span>
+      </button>
+      <p
+        class="field-hint submit-helper"
+        id="submit-helper"
+        data-submit-helper
+        role="status"
+        hidden
+      ></p>
+    </div>
     <p class="privacy-notice">
       {privacyNotice.map((part) =>
         part === '{privacy}' ? (

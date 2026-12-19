@@ -134,7 +134,11 @@ for (const [device, viewport] of Object.entries(viewports))
         for (const locale of site.locales) {
           const f = site.messages(locale).inquiry.form;
           await at(page, site.pathFor(locale, 'contact'));
-          await page.getByLabel(f.email, { exact: true }).fill('not-an-email');
+          const email = page.getByLabel(f.email, { exact: true });
+          await email.fill('not-an-email');
+          await email.blur();
+          await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
+          await expectAccessible(page, `${locale} inquiry blur error`);
           await page.getByRole('button', { name: f.submit, exact: true }).click();
           await expect(page.getByText(f.errors.fullName.required, { exact: true })).toBeVisible();
           await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
@@ -150,6 +154,7 @@ test('axe reports a field without a label and text without contrast', async ({ p
   const f = site.messages(locale).inquiry.form;
   await page.goto(site.pathFor(locale, 'contact'));
   await rejectCookies(page, site);
+  await page.evaluate(() => window.scrollTo(0, 0));
   expect(await violatedRules(page)).toEqual([]);
   const field = page.getByLabel(f.fullName, { exact: true });
   await field.evaluate((input) => {

@@ -6,6 +6,10 @@ import type { Locale } from '../site-routes';
 import type { Messages } from '../site';
 
 type Copy = Messages['inquiry']['form'];
+type FieldName = 'fullName' | 'email' | 'message';
+type VerificationState = 'loading' | 'pending' | 'ready' | 'expired' | 'unavailable';
+const fieldNames: readonly FieldName[] = ['fullName', 'email', 'message'];
+const messageWarningThreshold = 1800;
 interface Turnstile {
   render(element: HTMLElement, options: Record<string, unknown>): string;
   reset(id: string): void;
@@ -13,8 +17,12 @@ interface Turnstile {
 const globals = window as unknown as { turnstile?: Turnstile };
 const form = document.querySelector<HTMLFormElement>('[data-inquiry-form]')!;
 const copy: Copy = JSON.parse(form.dataset.copy!);
+const locale = (form.dataset.locale || 'en') as Locale;
+const numberFormat = new Intl.NumberFormat(locale);
 const submit = form.querySelector<HTMLButtonElement>('[data-submit]')!;
 const submitLabel = submit.querySelector<HTMLElement>('[data-submit-label]')!;
+const submitHelper = form.querySelector<HTMLElement>('[data-submit-helper]')!;
+const messageCounter = form.querySelector<HTMLElement>('[data-message-counter]')!;
 const status = form.querySelector<HTMLElement>('[data-form-status]')!;
 const verification = form.querySelector<HTMLElement>('[data-verification-status]')!;
 const siteKey = form.dataset.siteKey || '';
@@ -22,12 +30,38 @@ let token = '';
 let widget: string | undefined;
 let pending = false;
 let cooldownUntil = 0;
+let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
+function fieldControl(name: FieldName): HTMLInputElement | HTMLTextAreaElement {
+  return form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
+}
+function disabledReason(): string {
+  if (pending) return copy.submitHelper.submitting;
+  if (Date.now() < cooldownUntil) return copy.submitHelper.cooldown;
+  if (!token) {
+    if (verificationState === 'loading') return copy.submitHelper.verificationLoading;
+    if (verificationState === 'unavailable') return copy.submitHelper.verificationUnavailable;
+    if (verificationState === 'expired') return copy.submitHelper.verificationExpired;
+    return copy.submitHelper.verificationRequired;
+  }
+  return '';
+}
 function syncButton() {
   submit.disabled = pending || !token || Date.now() < cooldownUntil;
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
+  const helper = submit.disabled ? disabledReason() : '';
+  submitHelper.textContent = helper;
+  submitHelper.hidden = !helper;
   form.setAttribute('aria-busy', String(pending));
-  for (const name of ['fullName', 'email', 'message'])
-    (form.elements.namedItem(name) as HTMLInputElement).disabled = pending;
+  for (const name of fieldNames) fieldControl(name).disabled = pending;
+}
+function updateMessageCounter() {
+  const count = fieldControl('message').value.length;
+  messageCounter.textContent = copy.messageCounter
+    .replace('{count}', numberFormat.format(count))
+    .replace('{max}', numberFormat.format(inquiryLimits.message));
+  if (count >= inquiryLimits.message) messageCounter.dataset.tone = 'error';
+  else if (count >= messageWarningThreshold) messageCounter.dataset.tone = 'warning';
+  else delete messageCounter.dataset.tone;
 }
 function report(text: string, state: 'error' | 'success') {
   const prefix = document.createElement('strong');
@@ -49,30 +83,79 @@ function verificationNote(text: string, tone?: 'error' | 'warning') {
 }
 function resetVerification() {
   token = '';
+  verificationState = siteKey ? 'pending' : 'unavailable';
   if (widget !== undefined) {
     try {
       globals.turnstile?.reset(widget);
     } catch {
+      verificationState = 'unavailable';
       verificationNote(copy.turnstile.unavailable, 'error');
     }
   }
   syncButton();
 }
-function fieldError(name: 'fullName' | 'email' | 'message', text: string) {
-  const field = form.elements.namedItem(name) as HTMLInputElement;
+function fieldError(name: FieldName, text: string) {
+  const field = fieldControl(name);
   const error = document.getElementById(`${name}-error`)!;
   field.setAttribute('aria-invalid', 'true');
   error.textContent = text;
   error.hidden = false;
 }
+function clearFieldError(name: FieldName) {
+  fieldControl(name).removeAttribute('aria-invalid');
+  const error = document.getElementById(`${name}-error`)!;
+  error.textContent = '';
+  error.hidden = true;
+}
 function clearErrors() {
-  for (const name of ['fullName', 'email', 'message']) {
-    (form.elements.namedItem(name) as HTMLInputElement).removeAttribute('aria-invalid');
-    document.getElementById(`${name}-error`)!.hidden = true;
+  for (const name of fieldNames) clearFieldError(name);
+}
+function validateField(name: FieldName): string | null {
+  const field = fieldControl(name);
+  const value = field.value.trim();
+  if (name === 'fullName') {
+    if (!value) return copy.errors.fullName.required;
+    if (value.length > inquiryLimits.fullName) return copy.errors.fullName.tooLong;
+    return null;
   }
+  if (name === 'email') {
+    if (!value) return copy.errors.email.required;
+    if (value.length > inquiryLimits.email) return copy.errors.email.tooLong;
+    if (!field.validity.valid) return copy.errors.email.invalid;
+    return null;
+  }
+  if (value.length > inquiryLimits.message) return copy.errors.message.tooLong;
+  return null;
+}
+function applyFieldValidation(name: FieldName): boolean {
+  const error = validateField(name);
+  if (error) {
+    fieldError(name, error);
+    return false;
+  }
+  clearFieldError(name);
+  return true;
 }
 restoreDraft(form);
-form.addEventListener('input', () => saveDraft(form));
+updateMessageCounter();
+for (const name of fieldNames) {
+  fieldControl(name).addEventListener('blur', (event) => {
+    if (pending) return;
+    if ((event as FocusEvent).relatedTarget === submit && !submit.disabled) return;
+    applyFieldValidation(name);
+  });
+}
+form.addEventListener('input', (event) => {
+  saveDraft(form);
+  const target = event.target;
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+    const name = target.name as FieldName;
+    if (fieldNames.includes(name) && target.getAttribute('aria-invalid') === 'true')
+      applyFieldValidation(name);
+  }
+  updateMessageCounter();
+});
+form.addEventListener('reset', () => queueMicrotask(updateMessageCounter));
 for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-link]')) {
   link.addEventListener('click', (event) => {
     if (link.dataset.localeLink === form.dataset.locale) return;
@@ -93,7 +176,9 @@ for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-li
 }
 function renderWidget() {
   if (!globals.turnstile) {
+    verificationState = 'unavailable';
     verificationNote(copy.turnstile.loadFailed, 'error');
+    syncButton();
     return;
   }
   try {
@@ -106,29 +191,37 @@ function renderWidget() {
       language: form.dataset.locale,
       callback: (value: string) => {
         token = value;
+        verificationState = 'ready';
         verificationNote('');
         syncButton();
       },
       'expired-callback': () => {
         token = '';
+        verificationState = 'expired';
         verificationNote(copy.turnstile.expired, 'warning');
         syncButton();
       },
       'error-callback': () => {
         token = '';
+        verificationState = 'unavailable';
         verificationNote(copy.turnstile.unavailable, 'error');
         syncButton();
       },
       'timeout-callback': () => {
         token = '';
+        verificationState = 'expired';
         verificationNote(copy.turnstile.expired, 'warning');
         syncButton();
       },
     });
+    if (!token) verificationState = 'pending';
     // The widget is on screen and prompts for itself; only failures need words here.
     if (verification.textContent === copy.turnstile.loading) verificationNote('');
+    syncButton();
   } catch {
+    verificationState = 'unavailable';
     verificationNote(copy.turnstile.unavailable, 'error');
+    syncButton();
   }
 }
 if (!siteKey) verificationNote(copy.turnstile.unavailable, 'error');
@@ -140,7 +233,9 @@ else {
   script.defer = true;
   script.addEventListener('load', renderWidget);
   script.addEventListener('error', () => {
+    verificationState = 'unavailable';
     verificationNote(copy.turnstile.loadFailed, 'error');
+    syncButton();
   });
   document.head.append(script);
 }
@@ -153,26 +248,8 @@ form.addEventListener('submit', async (event) => {
   const email = String(data.get('email') || '').trim();
   const message = String(data.get('message') || '').trim();
   let invalid = false;
-  if (!fullName) {
-    fieldError('fullName', copy.errors.fullName.required);
-    invalid = true;
-  } else if (fullName.length > inquiryLimits.fullName) {
-    fieldError('fullName', copy.errors.fullName.tooLong);
-    invalid = true;
-  }
-  if (!email) {
-    fieldError('email', copy.errors.email.required);
-    invalid = true;
-  } else if (email.length > inquiryLimits.email) {
-    fieldError('email', copy.errors.email.tooLong);
-    invalid = true;
-  } else if (!(form.elements.namedItem('email') as HTMLInputElement).validity.valid) {
-    fieldError('email', copy.errors.email.invalid);
-    invalid = true;
-  }
-  if (message.length > inquiryLimits.message) {
-    fieldError('message', copy.errors.message.tooLong);
-    invalid = true;
+  for (const name of fieldNames) {
+    if (!applyFieldValidation(name)) invalid = true;
   }
   if (invalid) {
     report(copy.errors.fieldSummary, 'error');
@@ -253,6 +330,7 @@ form.addEventListener('submit', async (event) => {
     ) {
       report(`${copy.success} ${copy.referenceLabel}: ${result.data.referenceId}`, 'success');
       form.reset();
+      updateMessageCounter();
       clearDraft();
       document.dispatchEvent(new Event('inquiry:accepted'));
     } else report(copy.unknown, 'error');

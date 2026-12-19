@@ -93,8 +93,17 @@
       "email": "Email address",
       "message": "Message",
       "messageHint": "Share your requirement, timing, market or any useful context.",
+      "messageCounter": "{count} / {max}",
       "submit": "Send inquiry",
       "submitting": "Sending…",
+      "submitHelper": {
+        "verificationLoading": "Waiting for security verification to load.",
+        "verificationRequired": "Complete security verification to enable sending.",
+        "verificationExpired": "Complete security verification again to enable sending.",
+        "verificationUnavailable": "Security verification is unavailable right now.",
+        "submitting": "Sending your inquiry…",
+        "cooldown": "Wait about a minute before sending another inquiry."
+      },
       "success": "Received. The team can review your inquiry and respond with the next useful step or the details still needed.",
       "referenceLabel": "Reference",
       "statusPrefix": {

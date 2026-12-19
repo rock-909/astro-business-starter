@@ -2822,3 +2822,176 @@ test('click-only campaigns keep landing context only with analytics consent', as
     });
   }
 });
+
+test('inquiry fields validate inline on blur and clear errors immediately on valid input', async ({
+  page,
+  site,
+}) => {
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const emailError = page.locator('#email-error');
+    const fullNameError = page.locator('#fullName-error');
+
+    await fullName.fill('Jane Doe');
+    await email.fill('not-an-email');
+    await email.press('Tab');
+    await expect(message).toBeFocused();
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+
+    await email.fill('jane@example.test');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeHidden();
+
+    await fullName.clear();
+    await fullName.press('Tab');
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+
+    await fullName.fill('Jane Doe');
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+  }
+});
+
+test('message counter tracks typing, paste, restored drafts, tone thresholds, and reset', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const format = new Intl.NumberFormat(locale);
+  const expected = (count: number) =>
+    f.messageCounter.replace('{count}', format.format(count)).replace('{max}', format.format(2000));
+
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  const counter = page.locator('[data-message-counter]');
+  const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+  await expect(counter).toHaveText(expected(0));
+  await expect(counter).toHaveCSS('font-variant-numeric', /tabular-nums/);
+  await expect(counter).not.toHaveAttribute('data-tone');
+
+  await message.fill('a'.repeat(1799));
+  await expect(counter).toHaveText(expected(1799));
+  await expect(counter).not.toHaveAttribute('data-tone');
+
+  await message.fill('a'.repeat(1800));
+  await expect(counter).toHaveText(expected(1800));
+  await expect(counter).toHaveAttribute('data-tone', 'warning');
+  expect(await counter.evaluate((el) => window.rgba(getComputedStyle(el).color).join())).toBe(
+    await tokenColor(page, '--warning-foreground'),
+  );
+
+  await message.fill('a'.repeat(2000));
+  await expect(counter).toHaveText(expected(2000));
+  await expect(counter).toHaveAttribute('data-tone', 'error');
+  expect(await counter.evaluate((el) => window.rgba(getComputedStyle(el).color).join())).toBe(
+    await tokenColor(page, '--error-foreground'),
+  );
+
+  // Restoring a saved draft on reload updates the counter immediately.
+  await page.reload();
+  await expect(counter).toHaveText(expected(2000));
+  await expect(counter).toHaveAttribute('data-tone', 'error');
+
+  // Successful submission resets the form and returns the counter to 0 / 2,000.
+  await page.getByLabel(f.fullName, { exact: true }).fill('Counter Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('counter@example.test');
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  await expect(counter).toHaveText(expected(0));
+  await expect(counter).not.toHaveAttribute('data-tone');
+});
+
+test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear helper reasons', async ({
+  page,
+  site,
+}) => {
+  await page.unroute('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit');
+  await page.route(
+    'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
+    (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: pendingWidgetScript,
+      }),
+  );
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    const submit = page.locator('[data-submit]');
+    const helper = page.locator('#submit-helper');
+
+    await expect(submit).toBeDisabled();
+    await expect(submit).toHaveAttribute('aria-describedby', 'submit-helper');
+    await expect(helper).toBeVisible();
+    await expect(helper).toHaveText(f.submitHelper.verificationRequired);
+
+    for (const theme of ['light', 'dark'] as const) {
+      await themeButton(page, site, locale, theme).click();
+      await settled(page);
+      const metrics = await submit.evaluate((button) => {
+        const luminance = (color: string) => {
+          const channels = window
+            .rgba(color)
+            .slice(0, 3)
+            .map((value) => {
+              const channel = Number(value) / 255;
+              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+            });
+          return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
+        };
+        const style = getComputedStyle(button);
+        const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort(
+          (a, b) => b - a,
+        );
+        return {
+          ratio: (light! + 0.05) / (dark! + 0.05),
+          cursor: style.cursor,
+          pointerEvents: style.pointerEvents,
+          opacity: Number(style.opacity),
+        };
+      });
+      expect(metrics.ratio, `${locale} ${theme} disabled contrast`).toBeGreaterThanOrEqual(4.5);
+      expect(metrics.cursor, `${locale} ${theme} cursor`).toBe('not-allowed');
+      expect(metrics.pointerEvents, `${locale} ${theme} pointer-events`).not.toBe('none');
+      expect(metrics.opacity, `${locale} ${theme} opacity`).toBe(1);
+    }
+
+    // Expired and unavailable verification update the helper text, and completion clears it.
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'expired-callback'
+      ]!(),
+    );
+    await expect(helper).toHaveText(f.submitHelper.verificationExpired);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'error-callback'
+      ]!(),
+    );
+    await expect(helper).toHaveText(f.submitHelper.verificationUnavailable);
+
+    await page.evaluate(() =>
+      (
+        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+      ).__turnstileOptions.callback('fixture-token'),
+    );
+    await expect(submit).toBeEnabled();
+    await expect(helper).toBeHidden();
+    await expect(helper).toHaveText('');
+  }
+});
