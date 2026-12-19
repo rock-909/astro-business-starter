@@ -1628,7 +1628,7 @@ const recordDrawerTransitions = (page: Page) =>
     const started: DrawerTransition[] = [];
     (window as unknown as { drawerTransitions: DrawerTransition[] }).drawerTransitions = started;
     element.addEventListener('transitionrun', (event) => {
-      if (event.target !== element) return;
+      if (!(event instanceof TransitionEvent) || event.target !== element) return;
       const transition = document
         .getAnimations()
         .find(
@@ -1735,6 +1735,7 @@ test('with reduced motion the drawer and overlays stop moving but keep short fad
   await page.goto(site.pathFor(locale, 'home'));
   // The cookie card fades in over 200ms without rising.
   const entrance = await page.locator('[data-cookie-banner]').evaluate((card) => {
+    if (!(card instanceof HTMLElement)) throw new Error('Expected HTMLElement');
     card.style.animation = 'none';
     void card.offsetWidth;
     card.style.animation = '';
