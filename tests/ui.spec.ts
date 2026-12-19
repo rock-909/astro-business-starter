@@ -452,13 +452,42 @@ test('native validation keeps fields; verification load failure is explained wit
   site,
 }) => {
   const f = form(site, homeLocale(site));
+  const fullName = page.getByLabel(f.fullName, { exact: true });
+  const email = page.getByLabel(f.email, { exact: true });
+  const status = page.locator('[data-form-status]');
   await page.goto(contactPath(site, homeLocale(site)));
   await dismissConsent(page, site);
-  await page.getByLabel(f.email, { exact: true }).fill('not-an-email');
+  await email.fill('not-an-email');
   await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
   await expect(page.getByText(f.errors.fullName.required, { exact: true })).toBeVisible();
   await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
-  await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('not-an-email');
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await expect(email).toHaveValue('not-an-email');
+  await fullName.fill('Valid Buyer');
+  await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#fullName-error')).toBeHidden();
+  await expect(page.locator('#fullName-error')).toHaveText('');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.required);
+  await page.locator('#website').evaluate((el: HTMLInputElement) => {
+    el.value = 'https://spam.example';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.required);
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeHidden();
+  await expect(page.locator('#email-error')).toHaveText('');
+  await expect(status).toHaveText('');
+  await expect(status).not.toHaveAttribute('data-state');
   await page.unroute('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit');
   await page.route(
     'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
@@ -2342,6 +2371,17 @@ test('server canonical validation maps an email rejection to localized field and
   await expect(page.locator('[data-form-status] strong')).toHaveText(f.statusPrefix.error);
   expect(await calloutColors(page)).toEqual(await toneColors(page, 'error'));
   await expect(email).toHaveValue('+buyer@example.test');
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+  await expect(submit).toBeEnabled();
+  await email.focus();
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeHidden();
+  await expect(page.locator('#email-error')).toHaveText('');
+  await expect(page.locator('[data-form-status]')).toHaveText('');
+  await expect(email).toBeFocused();
+  await expect(submit).toBeEnabled();
 });
 
 test('rate-limit cooldown blocks repeat submit until elapsed and still needs fresh token', async ({
@@ -2360,6 +2400,8 @@ test('rate-limit cooldown blocks repeat submit until elapsed and still needs fre
   await page.getByLabel(f.fullName, { exact: true }).fill('Rate Buyer');
   await page.getByLabel(f.email, { exact: true }).fill('rate@example.test');
   await submit.click();
+  await expect(page.locator('[data-form-status]')).toContainText(f.errors.rateLimitSummary);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Rate Buyer Updated');
   await expect(page.locator('[data-form-status]')).toContainText(f.errors.rateLimitSummary);
   await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
   await expect(submit).toBeDisabled();
