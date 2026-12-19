@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isIP } from 'node:net';
 import { loadEnv } from 'vite';
 import { unstable_readConfig } from 'wrangler';
+import { parseFrontmatter, stripHtmlComments } from '../src/lib/frontmatter.ts';
 import { parseAllowedHosts } from '../src/lib/inquiry-hosts.ts';
 import { locales, navMenuIssues, pages } from '../src/site-routes.ts';
 
@@ -215,24 +215,29 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
       issues.push(...navMenuIssues(locale, messages));
     }
     for (const { key, kind } of pages.filter((page) => page.kind !== 'home')) {
-      const file = `src/content/${locale}/${key}.ts`;
-      if (!exists(file)) {
-        issues.push(`${file} is missing`);
+      const mdFile = `src/content/pages/${locale}/${key}.md`;
+      const mdxFile = `src/content/pages/${locale}/${key}.mdx`;
+      const file = exists(mdFile) ? mdFile : exists(mdxFile) ? mdxFile : undefined;
+      if (!file) {
+        issues.push(`${mdFile} is missing`);
         continue;
       }
+      const raw = read(file);
       if (kind === 'legal') {
         if (
           /placeholder|to be completed|incomplete|por completar|incomplet[ao]|marcador de posición/i.test(
-            read(file),
+            raw,
           )
         )
           issues.push(`${locale}/${key} still contains template legal text`);
         continue;
       }
-      const page = createRequire(import.meta.url)(fileURLToPath(new URL(file, root))).default;
-      for (const [path, value] of stringLeaves(page))
+      const { data, body } = parseFrontmatter(raw);
+      for (const [path, value] of stringLeaves(data))
         if (templateCopy.test(value))
-          issues.push(`${locale}/${key} ${path} still contains template copy`);
+          issues.push(`${locale}/${key} metadata.${path} still contains template copy`);
+      if (templateCopy.test(stripHtmlComments(body)))
+        issues.push(`${locale}/${key} content still contains template copy`);
     }
   }
   return [...new Set(issues)];

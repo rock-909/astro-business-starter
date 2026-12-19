@@ -1,6 +1,7 @@
 /** Site identity, copy and page content, resolved from the registry in `site-routes.ts`. */
 import identity from './site-data.json';
 import { assertValidSiteConfig } from './site-schema';
+import { parseFrontmatter } from './lib/frontmatter';
 import {
   locales,
   pages,
@@ -72,23 +73,55 @@ const messageFiles = import.meta.glob<Messages>('./content/*/messages.json', {
   eager: true,
   import: 'default',
 });
-const pageFiles = import.meta.glob<ContentPage>('./content/*/*.ts', {
+const rawPageFiles = import.meta.glob<string>('./content/pages/*/*.{md,mdx}', {
   eager: true,
+  query: '?raw',
   import: 'default',
 });
+function parsePageEntry(raw: string): ContentPage {
+  const { data, body } = parseFrontmatter(raw);
+  const seo = (data.seo ?? {}) as { title?: unknown; description?: unknown };
+  const rawUpdatedAt = data.updatedAt;
+  const updatedAt =
+    rawUpdatedAt instanceof Date
+      ? rawUpdatedAt.toISOString().slice(0, 10)
+      : typeof rawUpdatedAt === 'string'
+        ? rawUpdatedAt
+        : '';
+  const faq = data.faq as FaqItem[] | undefined;
+  return {
+    metadata: {
+      title: typeof data.title === 'string' ? data.title : '',
+      ...(typeof data.description === 'string' ? { description: data.description } : {}),
+      updatedAt,
+      seo: {
+        title: typeof seo.title === 'string' ? seo.title : '',
+        description: typeof seo.description === 'string' ? seo.description : '',
+      },
+      ...(faq !== undefined ? { faq } : {}),
+    },
+    content: body,
+  };
+}
+const pageEntries = new Map<string, { file: string; page: ContentPage }>();
+for (const [file, raw] of Object.entries(rawPageFiles)) {
+  const match = /^\.\/content\/pages\/([^/]+)\/([^/]+)\.(?:md|mdx)$/.exec(file);
+  if (!match) continue;
+  const key = `${match[1]}/${match[2]}`;
+  pageEntries.set(key, { file, page: parsePageEntry(raw) });
+}
 const missing = locales.flatMap((locale) => [
   ...(messageFiles[`./content/${locale}/messages.json`]
     ? []
     : [`src/content/${locale}/messages.json`]),
   ...pages
-    .filter((page) => page.key !== 'home' && !pageFiles[`./content/${locale}/${page.key}.ts`])
-    .map((page) => `src/content/${locale}/${page.key}.ts`),
+    .filter((page) => page.key !== 'home' && !pageEntries.has(`${locale}/${page.key}`))
+    .map((page) => `src/content/pages/${locale}/${page.key}.md`),
 ]);
 if (missing.length)
   throw new Error(`Registered languages and pages need their content:\n${missing.join('\n')}`);
-// Page modules written as plain JSON skip the type check, so the FAQ shape is checked here:
-// an empty question or answer would publish an empty structured-data entry.
-const faqProblems = Object.entries(pageFiles).flatMap(([file, page]) => {
+// Validate FAQ frontmatter shape so an empty question or answer cannot publish empty JSON-LD.
+const faqProblems = [...pageEntries.values()].flatMap(({ file, page }) => {
   const faq: unknown = page.metadata.faq;
   if (faq === undefined) return [];
   if (!Array.isArray(faq)) return [`${file}: metadata.faq must be a list`];
@@ -116,7 +149,7 @@ export function menuLabels(locale: Locale, menu: NavMenu) {
   };
 }
 export function pageContent(locale: Locale, page: Exclude<PageKey, 'home'>): ContentPage {
-  return pageFiles[`./content/${locale}/${page}.ts`]!;
+  return pageEntries.get(`${locale}/${page}`)!.page;
 }
 export function shouldIndex(page: PageKey) {
   return (
@@ -124,11 +157,25 @@ export function shouldIndex(page: PageKey) {
     pages.some((item) => item.key === page && item.sitemap)
   );
 }
-export function jsonLd(locale: Locale, page: PageKey, title: string, description: string) {
+export interface ArticleJsonLd {
+  url: string;
+  publishDate: Date;
+  updatedAt?: Date;
+  author: string;
+  tags?: string[];
+}
+export function jsonLd(
+  locale: Locale,
+  page: PageKey | undefined,
+  title: string,
+  description: string,
+  options?: { faq?: FaqItem[]; article?: ArticleJsonLd; url?: string },
+) {
   const company = site.company;
   const orgId = `${site.baseUrl}#organization`;
   const websiteId = `${site.baseUrl}#website`;
-  const faq = page === 'home' ? undefined : pageContent(locale, page).metadata.faq;
+  const faq =
+    options?.faq ?? (page && page !== 'home' ? pageContent(locale, page).metadata.faq : undefined);
   const organization = company?.name?.trim()
     ? {
         '@type': 'Organization',
@@ -158,6 +205,69 @@ export function jsonLd(locale: Locale, page: PageKey, title: string, description
           : {}),
       }
     : undefined;
+  const pageUrl =
+    options?.article?.url ?? options?.url ?? (page ? canonical(locale, page) : site.baseUrl);
+  const pageNodes = options?.article
+    ? [
+        {
+          '@type': 'BlogPosting',
+          '@id': pageUrl,
+          url: pageUrl,
+          inLanguage: locale,
+          headline: title,
+          description,
+          datePublished: options.article.publishDate.toISOString(),
+          ...(options.article.updatedAt
+            ? { dateModified: options.article.updatedAt.toISOString() }
+            : {}),
+          author: { '@type': 'Person', name: options.article.author },
+          ...(options.article.tags?.length ? { keywords: options.article.tags.join(', ') } : {}),
+          isPartOf: { '@id': websiteId },
+          ...(organization ? { publisher: { '@id': orgId } } : {}),
+        },
+      ]
+    : page && page !== 'home'
+      ? [
+          {
+            '@type': 'WebPage',
+            '@id': pageUrl,
+            url: pageUrl,
+            inLanguage: locale,
+            name: title,
+            description,
+            isPartOf: { '@id': websiteId },
+            ...(organization ? { about: { '@id': orgId } } : {}),
+          },
+          ...(faq?.length
+            ? [
+                {
+                  '@type': 'FAQPage',
+                  '@id': `${pageUrl}#faq`,
+                  url: pageUrl,
+                  inLanguage: locale,
+                  mainEntity: faq.map((item) => ({
+                    '@type': 'Question',
+                    name: item.question,
+                    acceptedAnswer: { '@type': 'Answer', text: item.answer },
+                  })),
+                },
+              ]
+            : []),
+        ]
+      : !page && options?.url
+        ? [
+            {
+              '@type': 'CollectionPage',
+              '@id': pageUrl,
+              url: pageUrl,
+              inLanguage: locale,
+              name: title,
+              description,
+              isPartOf: { '@id': websiteId },
+              ...(organization ? { about: { '@id': orgId } } : {}),
+            },
+          ]
+        : [];
   return JSON.stringify({
     '@context': 'https://schema.org',
     '@graph': [
@@ -171,35 +281,7 @@ export function jsonLd(locale: Locale, page: PageKey, title: string, description
         inLanguage: locales,
         ...(organization ? { publisher: { '@id': orgId } } : {}),
       },
-      ...(page !== 'home'
-        ? [
-            {
-              '@type': 'WebPage',
-              '@id': canonical(locale, page),
-              url: canonical(locale, page),
-              inLanguage: locale,
-              name: title,
-              description,
-              isPartOf: { '@id': websiteId },
-              ...(organization ? { about: { '@id': orgId } } : {}),
-            },
-            ...(faq?.length
-              ? [
-                  {
-                    '@type': 'FAQPage',
-                    '@id': `${canonical(locale, page)}#faq`,
-                    url: canonical(locale, page),
-                    inLanguage: locale,
-                    mainEntity: faq.map((item) => ({
-                      '@type': 'Question',
-                      name: item.question,
-                      acceptedAnswer: { '@type': 'Answer', text: item.answer },
-                    })),
-                  },
-                ]
-              : []),
-          ]
-        : []),
+      ...pageNodes,
     ],
   })
     .replace(/</g, '\\u003c')

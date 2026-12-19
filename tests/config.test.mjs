@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { stringify as stringifyYaml } from 'yaml';
 import { createServer } from 'vite';
 import { assertValidSiteConfig } from '../src/site-schema.ts';
 import { locales, navMenuIssues } from '../src/site-routes.ts';
@@ -35,7 +36,10 @@ const identity = JSON.parse(
 // Owner-rewritten copy for every template phrase a derived site must replace before launch,
 // plus its own share image and Worker name.
 const launchCopy = 'Owner approved copy';
-const contentLocales = (root) => readdirSync(join(root, 'src/content'));
+const contentLocales = (root) =>
+  readdirSync(join(root, 'src/content')).filter((name) =>
+    existsSync(join(root, 'src/content', name, 'messages.json')),
+  );
 const rewriteTemplateLeaves = (node, path = '') => {
   for (const [key, value] of Object.entries(node)) {
     const leaf = path ? `${path}.${key}` : key;
@@ -43,18 +47,16 @@ const rewriteTemplateLeaves = (node, path = '') => {
     else if (!templateOnlyKeys.test(leaf) && templateCopy.test(value)) node[key] = launchCopy;
   }
 };
-const writePage = (root, locale, page, text, comment = '', seoTitle = page) =>
-  writeFileSync(
-    join(root, `src/content/${locale}/${page}.ts`),
-    `${comment}export default ${JSON.stringify({
-      metadata: {
-        title: page,
-        updatedAt: '2026-10-25',
-        seo: { title: seoTitle, description: text },
-      },
-      content: text,
-    })};`,
-  );
+const writePage = (root, locale, page, text, comment = '', seoTitle = page) => {
+  const file = join(root, `src/content/pages/${locale}/${page}.md`);
+  mkdirSync(dirname(file), { recursive: true });
+  const frontmatter = stringifyYaml({
+    title: page,
+    updatedAt: '2026-10-25',
+    seo: { title: seoTitle, description: text },
+  }).trimEnd();
+  writeFileSync(file, `---\n${frontmatter}\n---\n\n${comment}${text}\n`);
+};
 // Works on whatever copy the checkout has, template or derived. Writes the launch
 // identity's own brand files too, so nothing rests on the checkout's public/ files.
 function writeLaunchCopy(root) {
@@ -74,8 +76,8 @@ function writeLaunchCopy(root) {
     const messages = JSON.parse(readFileSync(file, 'utf8'));
     rewriteTemplateLeaves(messages);
     writeFileSync(file, JSON.stringify(messages));
-    // A leftover comment naming the starter is not page copy.
-    writePage(root, locale, 'contact', launchCopy, '// Replaced reference site copy\n');
+    // A leftover HTML comment naming the starter is not page copy.
+    writePage(root, locale, 'contact', launchCopy, '<!-- Replaced reference site copy -->\n');
     for (const page of ['privacy', 'terms'])
       writePage(root, locale, page, 'Owner approved legal copy');
   }
@@ -255,7 +257,7 @@ test('readiness names a registered page or language whose content is missing ins
   const fixture = launchFixture();
   try {
     const [locale] = locales;
-    rmSync(join(fixture, `src/content/${locale}/terms.ts`));
+    rmSync(join(fixture, `src/content/pages/${locale}/terms.md`));
     rmSync(join(fixture, `src/content/${locale}/messages.json`));
     const issues = readinessIssues(
       productionPrerequisites,
@@ -264,7 +266,7 @@ test('readiness names a registered page or language whose content is missing ins
     );
     assert.deepEqual(issues, [
       `src/content/${locale}/messages.json is missing`,
-      `src/content/${locale}/terms.ts is missing`,
+      `src/content/pages/${locale}/terms.md is missing`,
     ]);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -758,13 +760,19 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
             const sitemap = built('sitemap.xml');
             const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
             const locs = entries.map((entry) => entry.match(/<loc>([^<]+)<\/loc>/)[1]);
+            const expectedPageLocs = locales.flatMap((locale) =>
+              pages.filter((page) => page.sitemap).map(({ key }) => canonical(locale, key)),
+            );
+            const expectedArticleLocs = locales.flatMap((locale) => {
+              const prefix = pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home');
+              return [
+                new URL(`${prefix}/articles`, 'https://supplier.co.uk').href,
+                new URL(`${prefix}/articles/welcome`, 'https://supplier.co.uk').href,
+              ];
+            });
             assert.deepEqual(
               locs.toSorted(),
-              locales
-                .flatMap((locale) =>
-                  pages.filter((page) => page.sitemap).map(({ key }) => canonical(locale, key)),
-                )
-                .toSorted(),
+              [...expectedPageLocs, ...expectedArticleLocs].toSorted(),
             );
             assert.ok(
               locs.every((loc) => loc.startsWith('https://supplier.co.uk/')),
@@ -825,17 +833,14 @@ test('readiness also reads the visible description and FAQ of owner pages', () =
   try {
     const [locale] = contentLocales(fixture);
     writeFileSync(
-      join(fixture, `src/content/${locale}/contact.ts`),
-      `export default ${JSON.stringify({
-        metadata: {
-          title: 'Contact',
-          description: starter,
-          updatedAt: '2026-10-25',
-          seo: { title: 'Contact', description: launchCopy },
-          faq: [{ question: 'When do you reply?', answer: starter }],
-        },
-        content: launchCopy,
-      })};`,
+      join(fixture, `src/content/pages/${locale}/contact.md`),
+      `---\n${stringifyYaml({
+        title: 'Contact',
+        description: starter,
+        updatedAt: '2026-10-25',
+        seo: { title: 'Contact', description: launchCopy },
+        faq: [{ question: 'When do you reply?', answer: starter }],
+      }).trimEnd()}\n---\n\n${launchCopy}\n`,
     );
     assert.deepEqual(
       readinessIssues(productionPrerequisites, launchIdentity, pathToFileURL(`${fixture}/`)),
@@ -856,16 +861,13 @@ test('the build refuses a page FAQ with an empty answer or that is not a list', 
     symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
     const page = (faq) =>
       writeFileSync(
-        join(fixture, `src/content/${locales[0]}/contact.ts`),
-        `export default ${JSON.stringify({
-          metadata: {
-            title: 'Contact',
-            updatedAt: '2026-10-25',
-            seo: { title: 'C', description: 'C' },
-            faq,
-          },
-          content: 'Text',
-        })};`,
+        join(fixture, `src/content/pages/${locales[0]}/contact.md`),
+        `---\n${stringifyYaml({
+          title: 'Contact',
+          updatedAt: '2026-10-25',
+          seo: { title: 'C', description: 'C' },
+          faq,
+        }).trimEnd()}\n---\n\nText\n`,
       );
     const valid = { question: 'When do you reply?', answer: 'Within a day.' };
     page([valid]);
@@ -979,5 +981,165 @@ test('browser tests refuse a server already on their port instead of testing it'
   } finally {
     stale.close();
     rmSync(output, { recursive: true, force: true });
+  }
+});
+
+test('Content Collections render rich Markdown/MDX, transform links, exclude drafts, and validate frontmatter', async () => {
+  const checkout = resolve('.');
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-collections-'));
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+      'package.json',
+    ]) {
+      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+    }
+    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    // Add a rich MDX article in Spanish to test MDX + headings h2-h6 + italics + blockquote +
+    // nested list + code block + table + image + locale link prefixing + external link rel + unsafe href.
+    writeFileSync(
+      join(fixture, 'src/content/articles/es/rich-mdx.mdx'),
+      `---
+title: Guía rica en MDX
+description: Prueba de elementos Markdown y MDX.
+publishDate: 2026-10-02
+draft: false
+author: Equipo Editorial
+tags:
+  - mdx
+---
+
+## Sección principal
+
+Texto con *cursiva* y [enlace interno](/contact) y [enlace externo](https://astro.build) y [malo](javascript:alert(1)).
+
+### Subsección H3
+
+#### Nivel H4
+
+##### Nivel H5
+
+###### Nivel H6
+
+> Una cita destacada.
+
+- Elemento padre
+  - Elemento anidado
+
+\`\`\`js
+const ok = true;
+\`\`\`
+
+| Columna | Valor |
+| --- | --- |
+| Estado | Activo |
+
+![Ejemplo](/icon.svg)
+`,
+    );
+
+    // Add a draft article in both locales; it must stay out of routes, sitemap, llms.txt, and rss.xml.
+    for (const locale of locales) {
+      writeFileSync(
+        join(fixture, `src/content/articles/${locale}/secret-draft.md`),
+        `---
+title: Secret Draft ${locale}
+description: Must never be published.
+publishDate: 2026-10-03
+draft: true
+author: Editorial Team
+tags:
+  - internal
+---
+
+Unpublished draft body.
+`,
+      );
+    }
+
+    const runBuild = () =>
+      spawnSync(process.execPath, [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'], {
+        cwd: fixture,
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+
+    const ok = runBuild();
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+
+    const mdxHtml = readFileSync(
+      join(fixture, 'dist/client/es/articles/rich-mdx/index.html'),
+      'utf8',
+    );
+    // H2 TOC entry + headings h2-h6
+    assert.match(mdxHtml, /class="content-toc"/);
+    assert.match(mdxHtml, /href="#secci/);
+    for (const tag of [
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'h6',
+      'em',
+      'blockquote',
+      'pre',
+      'code',
+      'table',
+      'img',
+    ]) {
+      assert.match(mdxHtml, new RegExp(`<${tag}\\b`), `renders <${tag}>`);
+    }
+    // Nested list
+    assert.match(mdxHtml, /<ul>[\s\S]*<ul>[\s\S]*Elemento anidado/);
+    // Accessible table wrapper + scope="col"
+    assert.match(mdxHtml, /class="content-table"[^>]*role="region"[^>]*tabindex="0"/);
+    assert.match(mdxHtml, /<th[^>]*scope="col"/);
+    // Locale prefixing on Spanish internal link, external link attributes, unsafe scheme stripped
+    assert.match(mdxHtml, /href="\/es\/contact"/);
+    assert.match(
+      mdxHtml,
+      /href="https:\/\/astro\.build"[^>]*target="_blank"[^>]*rel="noopener noreferrer"/,
+    );
+    assert.doesNotMatch(mdxHtml, /javascript:alert/);
+
+    // Draft article excluded everywhere
+    assert.ok(!existsSync(join(fixture, 'dist/client/articles/secret-draft/index.html')));
+    assert.ok(!existsSync(join(fixture, 'dist/client/es/articles/secret-draft/index.html')));
+    for (const manifest of ['sitemap.xml', 'llms.txt', 'rss.xml']) {
+      const content = readFileSync(join(fixture, 'dist/client', manifest), 'utf8');
+      assert.doesNotMatch(content, /secret-draft|Secret Draft/, `${manifest} excludes drafts`);
+    }
+    const rss = readFileSync(join(fixture, 'dist/client/rss.xml'), 'utf8');
+    assert.match(rss, /Guía rica en MDX/);
+    assert.match(rss, /<link>https:\/\/example\.invalid\/es\/articles\/rich-mdx<\/link>/);
+
+    // Invalid frontmatter fails the build via Zod schema validation
+    writeFileSync(
+      join(fixture, 'src/content/articles/en/broken.md'),
+      `---
+title: Broken Article
+description: Missing publishDate and author
+---
+
+Body.
+`,
+    );
+    const broken = runBuild();
+    assert.notEqual(broken.status, 0, 'invalid frontmatter must fail build');
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
   }
 });

@@ -11,6 +11,8 @@ import {
   canonical,
   shouldIndex,
   jsonLd,
+  type ArticleJsonLd,
+  type FaqItem,
   type Locale,
   type PageKey,
 } from '../site';
@@ -19,23 +21,65 @@ import Icon from '../components/Icon.astro';
 import consentRecord from '../components/consent-record.js?raw';
 import prePaint from '../components/pre-paint.js?raw';
 import '../styles/global.css';
+interface AlternateLink {
+  locale: Locale;
+  path: string;
+  href: string;
+}
 interface Props {
   locale: Locale;
   page?: PageKey;
   title: string;
   description: string;
   notFound?: boolean;
+  faq?: FaqItem[];
+  canonicalPath?: string;
+  alternates?: AlternateLink[];
+  indexable?: boolean;
+  ogType?: 'website' | 'article';
+  article?: ArticleJsonLd;
 }
-const { locale, page = 'home', title, description, notFound = false } = Astro.props;
+const {
+  locale,
+  page,
+  title,
+  description,
+  notFound = false,
+  faq,
+  canonicalPath,
+  alternates,
+  indexable,
+  ogType = 'website',
+  article,
+} = Astro.props;
+const activePage: PageKey = page ?? 'home';
 const t = messages(locale);
 // The stored-consent rule site-browser.ts imports, as a block-scoped helper for pre-paint.js.
 const prePaintScript = `{${consentRecord.replace(/^export /m, '')}${prePaint}}`;
-const url = canonical(locale, page);
+const url = canonicalPath
+  ? new URL(canonicalPath, site.baseUrl).href
+  : canonical(locale, activePage);
+const resolvedAlternates: AlternateLink[] =
+  alternates ??
+  locales.map((language) => ({
+    locale: language,
+    path: pathFor(language, activePage),
+    href: canonical(language, activePage),
+  }));
+const xDefault =
+  resolvedAlternates.find((alt) => alt.locale === defaultLocale)?.href ??
+  resolvedAlternates[0]?.href ??
+  url;
 // The home page title is the whole <title>; other pages go through the template.
 const fullTitle =
-  page === 'home' && !notFound ? title : site.seo.titleTemplate.replace('%s', title);
+  !canonicalPath && activePage === 'home' && !notFound
+    ? title
+    : site.seo.titleTemplate.replace('%s', title);
 // Typed wide: on a single-language site the filter would otherwise infer `never`.
-const otherLocales: Locale[] = locales.filter((language) => language !== locale);
+const otherLocales: Locale[] = resolvedAlternates
+  .map((alt) => alt.locale)
+  .filter((language) => language !== locale);
+const isIndexed = !notFound && (indexable ?? shouldIndex(activePage));
 // Registered pages link themselves; a message under the column's key names the link,
 // otherwise the page's own title does.
 const navPages = (place: 'main' | 'support') =>
@@ -97,19 +141,17 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
     )}
     <meta
       name="robots"
-      content={
-        !notFound && shouldIndex(page) ? 'index,follow,max-image-preview:large' : 'noindex,nofollow'
-      }
+      content={isIndexed ? 'index,follow,max-image-preview:large' : 'noindex,nofollow'}
     />
     {!notFound && (
       <>
         <link rel="canonical" href={url} />
-        {locales.map((language) => (
-          <link rel="alternate" hreflang={language} href={canonical(language, page)} />
+        {resolvedAlternates.map((alt) => (
+          <link rel="alternate" hreflang={alt.locale} href={alt.href} />
         ))}
-        <link rel="alternate" hreflang="x-default" href={canonical(defaultLocale, page)} />
+        <link rel="alternate" hreflang="x-default" href={xDefault} />
         <meta property="og:url" content={url} />
-        <meta property="og:type" content="website" />
+        <meta property="og:type" content={ogType} />
         <meta property="og:title" content={title} />
         <meta property="og:description" content={description} />
         <meta property="og:site_name" content={site.name} />
@@ -125,10 +167,11 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
         <script
           is:inline
           type="application/ld+json"
-          set:html={jsonLd(locale, page, title, description)}
+          set:html={jsonLd(locale, page, title, description, { faq, article, url })}
         />
       </>
     )}
+    <link rel="alternate" type="application/rss+xml" title={site.name} href="/rss.xml" />
     <link rel="icon" href={site.brandAssets.favicon} />
     {/* Inline so it runs before first paint without a render-blocking request. It applies the
         stored theme and settles the script-only footer controls, the cookie card and the
@@ -150,6 +193,9 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
         then site-browser.ts reveal the right one. */}
     {suggestedLocales.map((language) => {
       const copy = messages(language).languageSuggestion;
+      const href =
+        resolvedAlternates.find((alt) => alt.locale === language)?.path ??
+        pathFor(language, activePage);
       return (
         <section
           class="language-suggestion"
@@ -161,12 +207,7 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
           <div class="language-suggestion-inner">
             <p>
               {copy.message}{' '}
-              <a
-                class="text-link"
-                data-locale-link={language}
-                href={pathFor(language, page)}
-                hreflang={language}
-              >
+              <a class="text-link" data-locale-link={language} href={href} hreflang={language}>
                 {copy.switchAction}
               </a>
             </p>
@@ -182,7 +223,7 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
         </section>
       );
     })}
-    <SiteHeader locale={locale} page={page} notFound={notFound} />
+    <SiteHeader locale={locale} page={page} notFound={notFound} alternates={alternates} />
     {import.meta.env.PUBLIC_APP_ENV !== 'production' && (
       <div class="experiment-strip">
         <p class="wrap">

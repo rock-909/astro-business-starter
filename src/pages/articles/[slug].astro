@@ -1,0 +1,17 @@
+---
+import ArticleDetailPage from '../../components/ArticleDetailPage.astro';
+import { defaultLocale } from '../../site';
+import { getPublishedArticles, type ArticleEntry } from '../../lib/articles';
+
+export const prerender = true;
+export async function getStaticPaths() {
+  const articles = await getPublishedArticles(defaultLocale);
+  return articles.map(({ slug, entry }) => ({
+    params: { slug },
+    props: { slug, entry },
+  }));
+}
+const { slug, entry } = Astro.props as { slug: string; entry: ArticleEntry };
+---
+
+<ArticleDetailPage locale={defaultLocale} slug={slug} entry={entry} />

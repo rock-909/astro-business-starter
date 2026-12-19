@@ -1,0 +1,17 @@
+---
+import ArticleListPage from '../../../components/ArticleListPage.astro';
+import { defaultLocale, locales, type Locale } from '../../../site';
+
+export const prerender = true;
+export function getStaticPaths() {
+  return locales
+    .filter((locale) => locale !== defaultLocale)
+    .map((locale) => ({
+      params: { locale },
+      props: { locale },
+    }));
+}
+const { locale } = Astro.props as { locale: Locale };
+---
+
+<ArticleListPage locale={locale} />
