@@ -1046,18 +1046,20 @@ p {
     justify-content: space-between;
   }
 }
-/* Theme switcher: three 24px icon buttons in a rounded group; the chosen one is raised, the
+/* Theme switcher: three 40px icon buttons in a rounded group; the chosen one is raised, the
    others a step lighter than the footer links and foreground on hover. */
 .theme-switcher {
   display: flex;
   align-items: center;
+  gap: 4px;
+  padding: 2px;
   border-radius: 9999px;
   box-shadow: 0 0 0 1px var(--border);
 }
 .theme-switcher button {
   display: flex;
-  width: 24px;
-  height: 24px;
+  width: 40px;
+  height: 40px;
   align-items: center;
   justify-content: center;
   padding: 0;
@@ -1325,11 +1327,14 @@ input[type='checkbox'] {
   list-style: none;
 }
 .content-toc li + li {
-  margin-top: 8px;
+  margin-top: 2px;
 }
 .content-toc a {
-  display: inline-flex;
-  border-radius: 2px;
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 4px;
+  border-radius: 6px;
   color: var(--muted-foreground);
   font-size: 12px;
   line-height: 16px;
@@ -1349,6 +1354,9 @@ input[type='checkbox'] {
   }
   .static-content.has-toc .content-toc {
     order: 1;
+  }
+  .content-toc a {
+    min-height: 40px;
   }
 }
 /* Page FAQ: every answer visible, no accordion. */
@@ -1616,7 +1624,7 @@ textarea[aria-invalid='true'] {
   gap: 8px;
   max-width: 1080px;
   margin-inline: auto;
-  padding: 6px 12px 6px 24px;
+  padding: 6px 24px;
 }
 .language-suggestion p {
   flex: 1;
@@ -1629,10 +1637,16 @@ textarea[aria-invalid='true'] {
   white-space: nowrap;
 }
 .language-suggestion .button.ghost {
-  width: 32px;
-  height: 32px;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
   padding: 0;
   color: var(--muted-foreground);
+}
+@media (min-width: 1024px) {
+  .language-suggestion-inner {
+    padding-block: 2px;
+  }
 }
 /* Overlays fade in and rise 0.5rem (with reduced motion they only fade, see below). */
 @keyframes overlay-enter {
