@@ -1,4 +1,5 @@
 ---
+import Icon from './Icon.astro';
 import {
   site,
   locales,
@@ -47,24 +48,6 @@ const links = (menu: NavMenu, links: readonly NavMenuLink[]) =>
         }
       : { href: link.href, label: menuLabels(locale, menu).links![link.key]!, external: true },
   );
-// Lucide icon paths (ISC licence), drawn inline so the header needs no icon package.
-const icons = {
-  globe:
-    '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
-  chevron: '<path d="m6 9 6 6 6-6"/>',
-  check: '<path d="M20 6 9 17l-5-5"/>',
-  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
-  close: '<path d="M18 6 6 18M6 6l12 12"/>',
-};
-const svg = {
-  viewBox: '0 0 24 24',
-  fill: 'none',
-  stroke: 'currentColor',
-  'stroke-width': '2',
-  'stroke-linecap': 'round',
-  'stroke-linejoin': 'round',
-  'aria-hidden': 'true',
-} as const;
 ---
 
 <header class="site-header" data-site-header>
@@ -99,7 +82,7 @@ const svg = {
                   data-nav-trigger={menu.key}
                 >
                   {labels.label}
-                  <svg class="chevron" {...svg} set:html={icons.chevron} />
+                  <Icon name="chevron" class="chevron" />
                 </button>
                 {/* In the HTML even when closed, so the links are read without JavaScript. */}
                 <div class="nav-panel" id={`header-nav-panel-${menu.key}`} data-nav-panel>
@@ -155,9 +138,9 @@ const svg = {
             class="header-nav-item"
             aria-label={t.accessibility.language.replace('{language}', languageName(locale))}
           >
-            <svg class="icon" {...svg} set:html={icons.globe} />
+            <Icon name="globe" />
             <span lang={locale}>{languageName(locale)}</span>
-            <svg class="chevron" {...svg} set:html={icons.chevron} />
+            <Icon name="chevron" class="chevron" />
           </summary>
           <ul class="language-panel" aria-label={t.navigation.language}>
             {languages.map((language) =>
@@ -165,7 +148,7 @@ const svg = {
                 <li>
                   <span class="language-option" aria-current="true" lang={language}>
                     {languageName(language)}
-                    <svg class="icon" {...svg} set:html={icons.check} />
+                    <Icon name="check" />
                   </span>
                 </li>
               ) : (
@@ -190,7 +173,7 @@ const svg = {
             the same links into a side drawer instead. */}
         <details class="mobile-fallback" data-mobile-fallback>
           <summary class="icon-button" aria-controls="mobile-navigation">
-            <svg class="icon" {...svg} set:html={icons.menu} />
+            <Icon name="menu" />
             <span class="visually-hidden">{t.accessibility.openMenu}</span>
           </summary>
           <div class="mobile-fallback-panel" data-mobile-fallback-panel>
@@ -218,7 +201,7 @@ const svg = {
                       <details class="mobile-group" name="mobile-navigation-groups">
                         <summary class="mobile-nav-item">
                           {labels.label}
-                          <svg class="icon chevron" {...svg} set:html={icons.chevron} />
+                          <Icon name="chevron" class="icon chevron" />
                         </summary>
                         <div class="mobile-group-body">
                           {menu.groups.map((group) => (
@@ -275,14 +258,14 @@ const svg = {
                     )}
                   >
                     <span class="mobile-language-label">
-                      <svg class="icon" {...svg} set:html={icons.globe} />
+                      <Icon name="globe" />
                       {t.navigation.language}
                     </span>{' '}
                     {/* The space keeps the visible text "Languages English" inside the
                         accessible name (WCAG 2.5.3); flex layout does not render it. */}
                     <span class="mobile-language-label">
                       <span lang={locale}>{languageName(locale)}</span>
-                      <svg class="icon chevron" {...svg} set:html={icons.chevron} />
+                      <Icon name="chevron" class="icon chevron" />
                     </span>
                   </summary>
                   <ul>
@@ -291,7 +274,7 @@ const svg = {
                         {language === locale ? (
                           <span class="mobile-language-option" aria-current="true" lang={language}>
                             {languageName(language)}
-                            <svg class="icon" {...svg} set:html={icons.check} />
+                            <Icon name="check" />
                           </span>
                         ) : (
                           <a
@@ -321,7 +304,7 @@ const svg = {
           aria-controls="mobile-drawer"
           hidden
         >
-          <svg class="icon" {...svg} set:html={icons.menu} />
+          <Icon name="menu" />
           <span class="visually-hidden">{t.accessibility.openMenu}</span>
         </button>
         <dialog
@@ -336,7 +319,7 @@ const svg = {
                 {site.name}
               </span>
               <button type="button" class="icon-button" data-mobile-close autofocus>
-                <svg class="icon" {...svg} set:html={icons.close} />
+                <Icon name="x" />
                 <span class="visually-hidden">{t.accessibility.closeMenu}</span>
               </button>
             </div>
