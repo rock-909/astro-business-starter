@@ -12,7 +12,7 @@ paths:
 
 # UI、语言与同意状态
 
-- **DEFAULT** 原生 HTML 控件、已有组件和 `global.css` token 优先。保持语义标签、可见键盘焦点、错误关联和 status 播报；禁用 JS 时正文和已配置的替代联系方式仍可用，不假称 Turnstile 表单可无 JS 提交。
+- **DEFAULT** 优先复用已有组件和 `global.css` token，有实际需要时也允许引入 UI 框架或组件库。保持语义标签、可见键盘焦点、错误关联和 status 播报；禁用 JS 时正文和已配置的替代联系方式仍可用，不假称 Turnstile 表单可无 JS 提交。
 - **MUST** 颜色只在 `global.css` 的 token 块定义，浅色、`[data-theme='dark']` 与系统深色媒体查询三处一起改；组件用 `var(--…)`，不写裸色值。保留 `prefers-reduced-motion` 全局降级，JS 滚动/动画同样遵守。
 - **MUST** 新增买家界面文字放到每种已登记语言的 messages，各份键集保持一致（`npm test` 拒绝缺键或值类型不一致）；长篇正文按 `content-config.md`。修改临近硬编码文案时顺手归到其现有来源，不全站搬迁无关旧内容。
 - **MUST** 语言切换保持等价路径、query、hash 和未提交字段；pending/失败不能静默丢资料。草稿只含当前允许字段、不含验证 token；存储不可用时给可执行反馈。
