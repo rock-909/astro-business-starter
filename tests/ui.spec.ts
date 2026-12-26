@@ -855,18 +855,25 @@ test('current-page navigation indicators use non-color cues across themes, hover
   }
 
   // Submenu active link indicators (derived site configures navMenus).
-  const firstMenu = site.navMenus[0];
+  const firstMenu = site.navMenus.find((menu) =>
+    menu.groups.some((group) => group.links.some((link) => 'page' in link)),
+  );
   const firstMenuPage = firstMenu?.groups
     .flatMap((group) => group.links)
     .find((link): link is { page: Site['pages'][number]['key'] } => 'page' in link);
   if (firstMenu && firstMenuPage) {
     const labels = site.menuLabels(locale, firstMenu);
-    await page.goto(site.pathFor(locale, firstMenuPage.page));
+    const expectedHref = site.pathFor(locale, firstMenuPage.page);
+    await page.goto(expectedHref);
     await dismissConsent(page, site);
     const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
     const trigger = nav.getByRole('button', { name: labels.label, exact: true });
+    const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
     await trigger.click();
-    const activeSubLink = nav.locator('.nav-sub-link[aria-current="page"]');
+    await expect(panel).toBeVisible();
+    const activeSubLink = panel
+      .locator(`.nav-sub-link[aria-current="page"][href="${expectedHref}"]`)
+      .first();
     const activeSubText = activeSubLink.locator('> span:first-child');
     await expect(activeSubLink).toBeVisible();
     const subResting = await desktopStyle(activeSubText);
@@ -927,7 +934,8 @@ test('current-page navigation indicators use non-color cues across themes, hover
   // Mobile submenu active link indicator.
   if (firstMenu && firstMenuPage) {
     const labels = site.menuLabels(locale, firstMenu);
-    await page.goto(site.pathFor(locale, firstMenuPage.page));
+    const expectedHref = site.pathFor(locale, firstMenuPage.page);
+    await page.goto(expectedHref);
     await dismissConsent(page, site);
     await page
       .getByRole('banner')
@@ -935,8 +943,13 @@ test('current-page navigation indicators use non-color cues across themes, hover
       .click();
     const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
     await expect(drawer).toBeVisible();
-    await drawer.getByText(labels.label, { exact: true }).click();
-    const activeMobileSub = drawer.locator('.mobile-sub-link[aria-current="page"]');
+    const section = drawer.locator('details.mobile-group', {
+      has: page.getByText(labels.label, { exact: true }),
+    });
+    await section.locator(':scope > summary').click();
+    const activeMobileSub = section
+      .locator(`.mobile-sub-link[aria-current="page"][href="${expectedHref}"]`)
+      .first();
     await expect(activeMobileSub).toBeVisible();
     const subMobileStyle = await mobileStyle(activeMobileSub);
     expect(subMobileStyle.borderLeftStyle, 'mobile submenu active border style').toBe('solid');

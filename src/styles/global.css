@@ -263,18 +263,10 @@ summary {
     outline-width: 3px;
   }
 }
-/* Forced colours (Windows high contrast) keep a visible focus ring and current-page cues. */
+/* Forced colours (Windows high contrast) keep a visible ring in the system highlight colour. */
 @media (forced-colors: active) {
   :focus-visible {
     outline: 3px solid Highlight;
-  }
-  .header-nav-item[aria-current='page'],
-  .nav-sub-link[aria-current='page'] > span:first-child {
-    text-decoration-color: CanvasText;
-  }
-  .mobile-nav-item[aria-current='page'],
-  .mobile-sub-link[aria-current='page'] {
-    border-left-color: CanvasText;
   }
 }
 a,
@@ -739,6 +731,17 @@ details[open] > .mobile-nav-item {
   border-start-start-radius: 0;
   border-end-start-radius: 0;
   font-weight: 600;
+}
+/* Placed after all navigation current-page rules so CanvasText is not overridden in the cascade. */
+@media (forced-colors: active) {
+  .header-nav-item[aria-current='page'],
+  .nav-sub-link[aria-current='page'] > span:first-child {
+    text-decoration-color: CanvasText;
+  }
+  .mobile-nav-item[aria-current='page'],
+  .mobile-sub-link[aria-current='page'] {
+    border-left-color: CanvasText;
+  }
 }
 .mobile-cta {
   padding-top: 12px;
