@@ -22,13 +22,13 @@ paths:
 
 | 验证目的 | 现有命令 |
 | --- | --- |
+| 代码格式（Prettier） | `npm run format:check` |
 | 可能缺陷（ESLint，零警告） | `npm run lint` |
 | Astro/应用类型 | `npm run check` |
-| 代码格式（Prettier） | `npm run format:check` |
 | 生成离线测试用构建 | `npm run build:test` |
 | 已构建 Worker 的契约 | `npm test` |
 | 浏览器旅程 | `npm run test:browser` |
-| 行为改动最终综合检查 | `npm run verify` |
+| 行为改动最终综合检查（含 `format:check`） | `npm run verify` |
 | 生产配置前提，模板预期拒绝 | `npm run readiness` |
 
 理由：运行环境、旧构建和 mock 边界都会制造“通过但未证明”。
