@@ -482,6 +482,16 @@ test('native validation keeps fields; verification load failure is explained wit
   await expect(email).toHaveAttribute('aria-invalid', 'true');
   await expect(page.locator('#email-error')).toHaveText(f.errors.email.required);
   await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('+buyer@example.test');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.invalid);
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('buyer@localhost');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.invalid);
+  await expect(status).toContainText(f.errors.fieldSummary);
   await email.fill('buyer@example.test');
   await expect(email).not.toHaveAttribute('aria-invalid', 'true');
   await expect(page.locator('#email-error')).toBeHidden();
@@ -2353,28 +2363,49 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
 });
 
-test('server canonical validation maps an email rejection to localized field and focus', async ({
+test('server canonical validation maps a rejection to localized field and focus', async ({
   page,
   site,
 }) => {
   const locale = secondLocale(site) ?? homeLocale(site);
   const f = form(site, locale);
+  const fullName = page.getByLabel(f.fullName, { exact: true });
   const email = page.getByLabel(f.email, { exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
   await page.goto(contactPath(site, locale));
   await dismissConsent(page, site);
-  await page.getByLabel(f.fullName, { exact: true }).fill('Valid Buyer');
+  await fullName.fill('\u202e');
+  await email.fill('buyer@example.test');
+  const submitted = page.waitForRequest((req) => req.url().includes('/_actions/inquiry'));
+  await submit.click();
+  await submitted;
+  await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByText(f.errors.fullName.invalid, { exact: true })).toBeVisible();
+  await expect(fullName).toBeFocused();
+  await expect(page.locator('[data-form-status] strong')).toHaveText(f.statusPrefix.error);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'error'));
+  await expect(fullName).toHaveValue('\u202e');
+  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+  await expect(submit).toBeEnabled();
+  await fullName.focus();
+  await fullName.fill('Valid Buyer');
+  await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#fullName-error')).toBeHidden();
+  await expect(page.locator('#fullName-error')).toHaveText('');
+  await expect(page.locator('[data-form-status]')).toHaveText('');
+  await expect(fullName).toBeFocused();
+  await expect(submit).toBeEnabled();
   await email.fill('+buyer@example.test');
-  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await submit.click();
   await expect(email).toHaveAttribute('aria-invalid', 'true');
   await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
   await expect(email).toBeFocused();
-  await expect(page.locator('[data-form-status] strong')).toHaveText(f.statusPrefix.error);
-  expect(await calloutColors(page)).toEqual(await toneColors(page, 'error'));
   await expect(email).toHaveValue('+buyer@example.test');
-  const submit = page.getByRole('button', { name: f.submit, exact: true });
-  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
-  await expect(submit).toBeEnabled();
-  await email.focus();
+  await email.fill('-buyer@example.test');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.invalid);
+  await expect(page.locator('[data-form-status]')).toContainText(f.errors.fieldSummary);
   await email.fill('buyer@example.test');
   await expect(email).not.toHaveAttribute('aria-invalid', 'true');
   await expect(page.locator('#email-error')).toBeHidden();

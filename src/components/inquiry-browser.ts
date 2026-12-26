@@ -1,7 +1,7 @@
 import { actions, isInputError } from 'astro:actions';
 import { getAttributionSnapshot } from './attribution';
 import { saveDraft, restoreDraft, clearDraft } from './inquiry-draft';
-import { inquiryLimits } from '../lib/inquiry-limits';
+import { inquiryLimits, isValidBuyerEmail } from '../lib/inquiry-limits';
 import type { Locale } from '../site-routes';
 import type { Messages } from '../site';
 
@@ -95,7 +95,8 @@ function validateField(name: FieldName): boolean {
   } else if (name === 'email') {
     if (!value) message = copy.errors.email.required;
     else if (value.length > inquiryLimits.email) message = copy.errors.email.tooLong;
-    else if (!field.validity.valid) message = copy.errors.email.invalid;
+    else if (!field.validity.valid || !isValidBuyerEmail(value))
+      message = copy.errors.email.invalid;
   } else if (value.length > inquiryLimits.message) {
     message = copy.errors.message.tooLong;
   }

@@ -22,6 +22,7 @@ import {
   ipv4MappedEmbeddedAddress,
 } from '../src/lib/ip-range.ts';
 import { securityHeaders } from '../src/security-headers.ts';
+import { isValidBuyerEmail } from '../src/lib/inquiry-limits.ts';
 
 async function data(response) {
   const text = await response.text();
@@ -854,4 +855,28 @@ test('static hosting and dynamic Worker security headers remain identical', () =
       return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
     });
   assert.deepEqual(Object.fromEntries(staticPolicy), securityHeaders);
+});
+
+test('shared buyer email predicate matches server canonical rules', () => {
+  for (const valid of [
+    'buyer@example.test',
+    'Alex+Quote@EXAMPLE.COM',
+    'a&b#c@example.co.uk',
+    'buyer@example.xn--p1ai',
+  ]) {
+    assert.equal(isValidBuyerEmail(valid), true, valid);
+  }
+  for (const invalid of [
+    '',
+    'bad',
+    'buyer@localhost',
+    '+buyer@example.test',
+    '-buyer@example.test',
+    '=buyer@example.test',
+    '@buyer@example.test',
+    'a..b@example.test',
+    `${'x'.repeat(250)}@example.com`,
+  ]) {
+    assert.equal(isValidBuyerEmail(invalid), false, invalid);
+  }
 });
