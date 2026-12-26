@@ -1793,6 +1793,7 @@ test('holding an enabled button keeps colour feedback and drops active scale onl
       };
     });
   const pressAndRead = async (target: ReturnType<Page['locator']>) => {
+    await target.scrollIntoViewIfNeeded();
     await page.mouse.move(0, 0);
     await settled(page);
     const resting = await readButtonState(target);
