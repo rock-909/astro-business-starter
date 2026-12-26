@@ -1504,9 +1504,6 @@ textarea[aria-invalid='true'] {
 .verification p[data-tone='warning'] {
   color: var(--warning-foreground);
 }
-.verification [data-verification-status]:focus-visible {
-  outline: none;
-}
 .verification-recovery {
   display: flex;
   flex-direction: column;

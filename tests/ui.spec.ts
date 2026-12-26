@@ -2920,6 +2920,7 @@ test('hanging Turnstile script times out cleanly, preserves drafts without stora
     await expect(status).toHaveText('');
     await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
     await expect(submit).toBeEnabled();
+    await expect(submit).toBeFocused();
     expect(scriptRequests).toBe(2);
 
     // All typed draft fields survive in-page retry even with sessionStorage blocked.
@@ -3118,4 +3119,131 @@ test('no-JS keeps Turnstile retry control hidden', async ({ browser, baseURL, si
   await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
   await expect(page.locator('[data-turnstile-recovery]')).toBeHidden();
   await context.close();
+});
+
+test('keyboard Turnstile retry keeps visible focus across loading, re-failure, success, and forced-colors without stealing focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+
+  const assertVisibleFocus = async (
+    target: ReturnType<typeof page.locator>,
+    forcedColors: 'none' | 'active',
+  ) => {
+    await expect(target).toBeFocused();
+    const state = await target.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth),
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    expect(state.focusVisible).toBe(true);
+    expect(state.outlineStyle).not.toBe('none');
+    expect(state.outlineWidth).toBeGreaterThanOrEqual(forcedColors === 'active' ? 3 : 2);
+    expect(state.width).toBeGreaterThan(0);
+    expect(state.height).toBeGreaterThan(0);
+  };
+
+  for (const forcedColors of ['none', 'active'] as const) {
+    await page.emulateMedia({ forcedColors });
+    let nextMode: 'error' | 'hold-then-error' | 'hold-then-ok' = 'error';
+    let releaseHeld: (() => void) | undefined;
+
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      const mode = nextMode;
+      if (mode === 'error') {
+        await route.abort('failed');
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        releaseHeld = resolve;
+      });
+      if (mode === 'hold-then-error') {
+        await route.abort('failed');
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/javascript',
+          body: widgetScript,
+        });
+      }
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+
+    const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const fullNameField = page.getByLabel(f.fullName, { exact: true });
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+
+    // Reach retry button via keyboard Tab from the preceding field.
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    // 1) Loading state -> re-failure state -> next Tab returns to retry button.
+    nextMode = 'hold-then-error';
+    await page.keyboard.press('Enter');
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+
+    releaseHeld?.();
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+    await assertVisibleFocus(status, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    // 2) Loading state -> next Tab reaches privacy link, and user-moved focus is NOT stolen on success.
+    nextMode = 'hold-then-ok';
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    await fullNameField.focus();
+    await expect(fullNameField).toBeFocused();
+    releaseHeld?.();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await expect(fullNameField).toBeFocused();
+
+    // 3) Success while status still holds focus -> focus moves to enabled submit, next Tab reaches privacy link.
+    nextMode = 'error';
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    nextMode = 'hold-then-ok';
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+
+    releaseHeld?.();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+  }
 });

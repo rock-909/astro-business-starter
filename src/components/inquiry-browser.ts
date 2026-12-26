@@ -80,6 +80,25 @@ function setRecoveryVisible(showRetry: boolean, showFallback = showRetry) {
   if (fallbackNote) fallbackNote.hidden = !showFallback;
   if (recovery) recovery.hidden = !(showRetry || (showFallback && Boolean(fallbackNote)));
 }
+function focusVerificationRecoveryTarget() {
+  if (!submit.disabled) {
+    submit.focus();
+    return;
+  }
+  const widgetControl = turnstileSlot.querySelector<HTMLElement>(
+    'iframe, button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+  );
+  if (widgetControl) {
+    widgetControl.focus();
+    return;
+  }
+  if (retryButton && !retryButton.hidden && !retryButton.disabled) {
+    retryButton.focus();
+    return;
+  }
+  const lastField = form.elements.namedItem('message') as HTMLTextAreaElement | null;
+  if (lastField && !lastField.disabled) lastField.focus();
+}
 function removeWidget() {
   if (widget !== undefined) {
     try {
@@ -161,8 +180,10 @@ function renderWidget(currentAttempt: number) {
         clearTurnstileTimers();
         token = value;
         setRecoveryVisible(false);
+        const hadFocus = document.activeElement === verification;
         verificationNote('');
         syncButton();
+        if (hadFocus) focusVerificationRecoveryTarget();
       },
       'before-interactive-callback': () => {
         if (currentAttempt !== attemptId) return;
@@ -172,8 +193,11 @@ function renderWidget(currentAttempt: number) {
         if (
           verification.dataset.tone === 'error' ||
           verification.textContent === copy.turnstile.loading
-        )
+        ) {
+          const hadFocus = document.activeElement === verification;
           verificationNote('');
+          if (hadFocus) focusVerificationRecoveryTarget();
+        }
       },
       'expired-callback': () => {
         if (currentAttempt !== attemptId) return;
@@ -204,7 +228,11 @@ function renderWidget(currentAttempt: number) {
       },
     });
     // The widget is on screen and prompts for itself; only failures need words here.
-    if (verification.textContent === copy.turnstile.loading) verificationNote('');
+    if (verification.textContent === copy.turnstile.loading) {
+      const hadFocus = document.activeElement === verification;
+      verificationNote('');
+      if (hadFocus) focusVerificationRecoveryTarget();
+    }
     if (!lifecycleReceived) {
       readyTimer = setTimeout(() => {
         if (currentAttempt !== attemptId || lifecycleReceived) return;
@@ -274,7 +302,9 @@ retryButton?.addEventListener('click', () => {
   if (pending || !siteKey) return;
   const returnFocus = document.activeElement === retryButton;
   startVerificationAttempt();
-  if (returnFocus) verification.focus();
+  if (!returnFocus) return;
+  if (verification.textContent) verification.focus();
+  else focusVerificationRecoveryTarget();
 });
 if (!siteKey) {
   verificationNote(copy.turnstile.unavailable, 'error');
