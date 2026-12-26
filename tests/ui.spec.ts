@@ -2127,16 +2127,19 @@ test('header logo dark-mode inversion follows site logo configuration across lig
   const logo = page.getByRole('banner').locator('.brand img');
 
   if (logoConfig?.status !== 'ready') {
-    // No logo configured: unchanged across system dark first visit, system dark, manual dark, and light.
+    // No logo configured: unchanged across light, manual dark, and system dark mode.
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.goto(home);
     await dismissConsent(page, site);
     await expect(logo).toHaveCount(0);
-    await themeButton(page, site, locale, 'system').click();
+    await themeButton(page, site, locale, 'light').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await expect(logo).toHaveCount(0);
     await themeButton(page, site, locale, 'dark').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(logo).toHaveCount(0);
-    await themeButton(page, site, locale, 'light').click();
+    await themeButton(page, site, locale, 'system').click();
+    await expect(page.locator('html')).not.toHaveAttribute('data-theme');
     await expect(logo).toHaveCount(0);
     return;
   }
@@ -2149,39 +2152,36 @@ test('header logo dark-mode inversion follows site logo configuration across lig
     route.fulfill({ status: 200, contentType: 'image/svg+xml', body: probeSvg }),
   );
 
-  // System dark mode first visit (on current main, first visit defaults to data-theme="light"; tracked by #75).
+  // Explicitly select light, manual dark, and system dark themes rather than assuming first-visit default policy.
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.goto(home);
   await dismissConsent(page, site);
   if (invertInDark) await expect(logo).not.toHaveAttribute('data-invert-in-dark');
   else await expect(logo).toHaveAttribute('data-invert-in-dark', 'false');
+
+  // Light mode: never inverted.
+  await themeButton(page, site, locale, 'light').click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   await expect(logo).toHaveCSS('filter', 'none');
-  const firstVisit = await sampleLogoRgb(page, logo);
-  if (invertInDark) expect(firstVisit.left.every((c) => c <= 20)).toBe(true);
-  else expectTwoColorPreserved(firstVisit);
+  const light = await sampleLogoRgb(page, logo);
+  if (invertInDark) expect(light.left.every((c) => c <= 20)).toBe(true);
+  else expectTwoColorPreserved(light);
 
-  // System dark mode active: invert by default, preserve when invertInDark is false.
+  // Manual dark mode: invert by default, preserve when invertInDark is false.
+  await themeButton(page, site, locale, 'dark').click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expect(logo).toHaveCSS('filter', invertInDark ? 'invert(1)' : 'none');
+  const manualDark = await sampleLogoRgb(page, logo);
+  if (invertInDark) expect(manualDark.left.every((c) => c >= 235)).toBe(true);
+  else expectTwoColorPreserved(manualDark);
+
+  // System dark mode: invert by default, preserve when invertInDark is false.
   await themeButton(page, site, locale, 'system').click();
   await expect(page.locator('html')).not.toHaveAttribute('data-theme');
   await expect(logo).toHaveCSS('filter', invertInDark ? 'invert(1)' : 'none');
   const systemDark = await sampleLogoRgb(page, logo);
   if (invertInDark) expect(systemDark.left.every((c) => c >= 235)).toBe(true);
   else expectTwoColorPreserved(systemDark);
-
-  // Manual dark mode: invert by default, preserve when invertInDark is false.
-  await themeButton(page, site, locale, 'dark').click();
-  await expect(logo).toHaveCSS('filter', invertInDark ? 'invert(1)' : 'none');
-  const manualDark = await sampleLogoRgb(page, logo);
-  if (invertInDark) expect(manualDark.left.every((c) => c >= 235)).toBe(true);
-  else expectTwoColorPreserved(manualDark);
-
-  // Light mode: never inverted.
-  await themeButton(page, site, locale, 'light').click();
-  await expect(logo).toHaveCSS('filter', 'none');
-  const light = await sampleLogoRgb(page, logo);
-  if (invertInDark) expect(light.left.every((c) => c <= 20)).toBe(true);
-  else expectTwoColorPreserved(light);
 });
 
 test('a built site with brandAssets.logo.invertInDark set to false preserves two-color logo pixels in dark mode', async ({
@@ -2244,28 +2244,27 @@ test('a built site with brandAssets.logo.invertInDark set to false preserves two
     const homeUrl = `${harness.url}${fixtureSite.pathFor(locale, 'home')}`;
     const logo = page.getByRole('banner').locator('.brand img');
 
-    // Fresh visit in system dark mode (real built HTML & SVG served by workerd, zero mocking).
+    // Explicitly select light, manual dark, and system dark themes (real built HTML & SVG served by workerd, zero mocking).
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.goto(homeUrl);
     await dismissConsent(page, fixtureSite);
     await expect(logo).toHaveAttribute('data-invert-in-dark', 'false');
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-    await expect(logo).toHaveCSS('filter', 'none');
-    expectTwoColorPreserved(await sampleLogoRgb(page, logo));
 
-    // System dark mode active: two-color logo keeps original colors.
-    await themeButton(page, fixtureSite, locale, 'system').click();
-    await expect(page.locator('html')).not.toHaveAttribute('data-theme');
+    // Light mode: unaffected, two-color logo keeps original colors.
+    await themeButton(page, fixtureSite, locale, 'light').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await expect(logo).toHaveCSS('filter', 'none');
     expectTwoColorPreserved(await sampleLogoRgb(page, logo));
 
     // Manual dark mode: two-color logo keeps original colors.
     await themeButton(page, fixtureSite, locale, 'dark').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(logo).toHaveCSS('filter', 'none');
     expectTwoColorPreserved(await sampleLogoRgb(page, logo));
 
-    // Light mode: unaffected, two-color logo keeps original colors.
-    await themeButton(page, fixtureSite, locale, 'light').click();
+    // System dark mode: two-color logo keeps original colors.
+    await themeButton(page, fixtureSite, locale, 'system').click();
+    await expect(page.locator('html')).not.toHaveAttribute('data-theme');
     await expect(logo).toHaveCSS('filter', 'none');
     expectTwoColorPreserved(await sampleLogoRgb(page, logo));
   } finally {
