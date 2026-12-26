@@ -16,8 +16,9 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 import { createServer } from 'vite';
-import { assertValidSiteConfig } from '../src/site-schema.ts';
+import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.ts';
 import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import {
   launchEnv,
@@ -35,7 +36,56 @@ const identity = JSON.parse(
 // Owner-rewritten copy for every template phrase a derived site must replace before launch,
 // plus its own share image and Worker name.
 const launchCopy = 'Owner approved copy';
-const contentLocales = (root) => readdirSync(join(root, 'src/content'));
+const unwrapTypeExpression = (node) => {
+  while (
+    ts.isAsExpression(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isParenthesizedExpression(node)
+  ) {
+    node = node.expression;
+  }
+  return node;
+};
+// Enabled locales in declared order from a checkout/fixture's `src/site-routes.ts`,
+// ignoring disabled locale directories that may remain on disk under `src/content/`.
+const contentLocales = (root) => {
+  const routesPath = join(root, 'src/site-routes.ts');
+  const source = ts.createSourceFile(
+    routesPath,
+    readFileSync(routesPath, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let table;
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'localeTable' &&
+      node.initializer
+    ) {
+      table = unwrapTypeExpression(node.initializer);
+      return;
+    }
+    if (!table) ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!table || !ts.isObjectLiteralExpression(table)) {
+    throw new Error(`Cannot read localeTable object literal from ${routesPath}`);
+  }
+  const enabled = table.properties.map((prop) => {
+    if (
+      !ts.isPropertyAssignment(prop) ||
+      (!ts.isIdentifier(prop.name) && !ts.isStringLiteral(prop.name))
+    ) {
+      throw new Error(`Unsupported localeTable entry in ${routesPath}`);
+    }
+    return prop.name.text;
+  });
+  if (!enabled.length)
+    throw new Error(`localeTable in ${routesPath} must define at least one locale`);
+  return enabled;
+};
 const rewriteTemplateLeaves = (node, path = '') => {
   for (const [key, value] of Object.entries(node)) {
     const leaf = path ? `${path}.${key}` : key;
@@ -84,6 +134,7 @@ function writeLaunchCopy(root) {
 function launchFixture() {
   const fixture = mkdtempSync(join(tmpdir(), 'astro-copy-'));
   cpSync(resolve('src/content'), join(fixture, 'src/content'), { recursive: true });
+  cpSync(resolve('src/site-routes.ts'), join(fixture, 'src/site-routes.ts'));
   cpSync(resolve('public'), join(fixture, 'public'), { recursive: true });
   cpSync(resolve('wrangler.jsonc'), join(fixture, 'wrangler.jsonc'));
   writeLaunchCopy(fixture);
@@ -141,20 +192,116 @@ const productionPrerequisites = {
 };
 
 test('every registered language defines the same message keys with the same value shapes', () => {
-  // Copy is typed from EN only, so a missing key in another language would pass `npm run check`.
+  // Validate every enabled language against the executable message contract and keep key shapes equal.
   const shapes = (value, path = '') =>
     value && typeof value === 'object'
       ? Object.entries(value).flatMap(([key, child]) => shapes(child, `${path}/${key}`))
       : [`${path}: ${typeof value}`];
-  const [reference, ...others] = locales.map((locale) => ({
-    locale,
-    keys: shapes(
-      JSON.parse(
-        readFileSync(new URL(`../src/content/${locale}/messages.json`, import.meta.url), 'utf8'),
-      ),
-    ).sort(),
-  }));
+  const [reference, ...others] = locales.map((locale) => {
+    const raw = JSON.parse(
+      readFileSync(new URL(`../src/content/${locale}/messages.json`, import.meta.url), 'utf8'),
+    );
+    assertValidMessages(locale, raw);
+    return { locale, keys: shapes(raw).sort() };
+  });
   for (const { locale, keys } of others) assert.deepEqual(keys, reference.keys, locale);
+});
+
+test('message contract rejects missing keys and wrong types across bilingual and en-less single-locale sites', async () => {
+  const sampleLocale = locales[0];
+  const sample = JSON.parse(
+    readFileSync(new URL(`../src/content/${sampleLocale}/messages.json`, import.meta.url), 'utf8'),
+  );
+  // Optional siteDescription may be omitted; configured navigation.menus are preserved.
+  const withMenus = structuredClone(sample);
+  delete withMenus.navigation.siteDescription;
+  withMenus.navigation.menus = {
+    products: {
+      label: 'Products',
+      groups: { machines: 'Machines' },
+      links: { catalogue: 'Catalogue' },
+    },
+  };
+  assert.deepEqual(
+    assertValidMessages(sampleLocale, withMenus).navigation.menus,
+    withMenus.navigation.menus,
+  );
+  // Direct schema negative checks: missing required key and wrong value type.
+  const missingKey = structuredClone(sample);
+  delete missingKey.inquiry.form.privacyNotice;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, missingKey),
+    /Invalid messages[\s\S]*privacyNotice/,
+  );
+  const wrongType = structuredClone(sample);
+  wrongType.inquiry.form.privacyNotice = 123;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, wrongType),
+    /Invalid messages[\s\S]*privacyNotice/,
+  );
+  // Real src/site.ts load: simultaneous deletion or type mutation across all enabled locales fails.
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-messages-'));
+  try {
+    cpSync(resolve('src'), join(fixture, 'src'), { recursive: true });
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    const mutateAll = (mutate) => {
+      for (const locale of locales) {
+        const file = join(fixture, `src/content/${locale}/messages.json`);
+        const copy = JSON.parse(readFileSync(file, 'utf8'));
+        mutate(copy);
+        writeFileSync(file, JSON.stringify(copy));
+      }
+    };
+    mutateAll((copy) => {
+      delete copy.inquiry.form.privacyNotice;
+    });
+    await assert.rejects(loadSite(fixture), /Invalid messages[\s\S]*privacyNotice/);
+    mutateAll((copy) => {
+      copy.inquiry.form.privacyNotice = 123;
+    });
+    await assert.rejects(loadSite(fixture), /Invalid messages[\s\S]*privacyNotice/);
+    // Single-locale site without en: valid es passes, missing required key in es fails.
+    const nonEnLocale = locales.find((locale) => locale !== 'en') ?? sampleLocale;
+    if (existsSync(join(fixture, 'src/content/en')) && nonEnLocale !== 'en') {
+      rmSync(join(fixture, 'src/content/en'), { recursive: true, force: true });
+    }
+    const routesFile = join(fixture, 'src/site-routes.ts');
+    const singleLocaleTable = JSON.stringify(
+      { [nonEnLocale]: { name: nonEnLocale, ogLocale: 'es_ES' } },
+      null,
+      2,
+    );
+    writeFileSync(
+      routesFile,
+      readFileSync(routesFile, 'utf8').replace(
+        /export const localeTable = \{[\s\S]*?\} as const/,
+        `export const localeTable = ${singleLocaleTable} as const`,
+      ),
+    );
+    const dataFile = join(fixture, 'src/site-data.json');
+    const siteData = JSON.parse(readFileSync(dataFile, 'utf8'));
+    siteData.readiness.legalReviewed = { [nonEnLocale]: false };
+    writeFileSync(dataFile, JSON.stringify(siteData));
+    const singleMsgFile = join(fixture, `src/content/${nonEnLocale}/messages.json`);
+    const freshSingle = JSON.parse(
+      readFileSync(new URL(`../src/content/${nonEnLocale}/messages.json`, import.meta.url), 'utf8'),
+    );
+    writeFileSync(singleMsgFile, JSON.stringify(freshSingle));
+    const loaded = await loadSite(fixture);
+    assert.equal(
+      loaded.messages(nonEnLocale).inquiry.form.privacyNotice,
+      freshSingle.inquiry.form.privacyNotice,
+    );
+    delete freshSingle.inquiry.form.privacyNotice;
+    writeFileSync(singleMsgFile, JSON.stringify(freshSingle));
+    const escapedLocale = nonEnLocale.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await assert.rejects(
+      loadSite(fixture),
+      new RegExp(`Invalid messages for "${escapedLocale}"[\\s\\S]*privacyNotice`),
+    );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test('header submenus need registered pages, https links and labels in every language', () => {
@@ -1274,6 +1421,36 @@ test('readiness rejects the starter share image as a launch share image', () => 
       ),
       ['brandAssets.ogImage /starter-share.png is still the template share image'],
     );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('readiness fixture locale detection follows enabled site-routes locales and order even with disabled content directories on disk', () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-locales-'));
+  try {
+    mkdirSync(join(fixture, 'src/content/en'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/es'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/zz-disabled'), { recursive: true });
+    const writeRoutes = (entries) =>
+      writeFileSync(
+        join(fixture, 'src/site-routes.ts'),
+        `export const localeTable = {\n${entries}\n} as const satisfies Record<string, { name: string; ogLocale: string }>;\n`,
+      );
+    writeRoutes("  en: { name: 'English', ogLocale: 'en_US' },");
+    assert.deepEqual(contentLocales(fixture), ['en']);
+    writeRoutes("  es: { name: 'Español', ogLocale: 'es_ES' },");
+    assert.deepEqual(contentLocales(fixture), ['es']);
+    writeRoutes(
+      "  es: { name: 'Español', ogLocale: 'es_ES' },\n  en: { name: 'English', ogLocale: 'en_US' },",
+    );
+    assert.deepEqual(contentLocales(fixture), ['es', 'en']);
+    writeRoutes(
+      "  en: { name: 'English', ogLocale: 'en_US' },\n  'fr-CA': { name: 'Français (Canada)', ogLocale: 'fr_CA' },",
+    );
+    assert.deepEqual(contentLocales(fixture), ['en', 'fr-CA']);
+    writeRoutes('');
+    assert.throws(() => contentLocales(fixture), /must define at least one locale/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
