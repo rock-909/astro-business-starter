@@ -6,8 +6,7 @@
   root.dataset.js = '';
   try {
     const theme = localStorage.getItem('theme');
-    if (theme === 'dark') root.dataset.theme = theme;
-    else if (theme === 'system') delete root.dataset.theme;
+    if (theme === 'light' || theme === 'dark') root.dataset.theme = theme;
   } catch {}
   try {
     if (!storedConsent(localStorage.getItem('cookie-consent'))) root.dataset.consentPending = '';

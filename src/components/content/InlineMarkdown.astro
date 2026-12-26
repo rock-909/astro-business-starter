@@ -1,38 +1,26 @@
 ---
-import { defaultLocale, localeOfPath, localizedPath, type Locale } from '../../site-routes';
+import { messages, type Locale } from '../../site';
+import { INLINE_LINK_PATTERN, resolveInlineLink } from './inline-markdown';
 interface Props {
   text: string;
   locale: Locale;
 }
 const { text, locale } = Astro.props;
+const opensInNewTab = messages(locale).accessibility.opensInNewTab;
 const tokens: { text: string; bold: boolean; href?: string; external?: boolean }[] = [];
-function linkHref(href: string): string | undefined {
-  // eslint-disable-next-line no-control-regex -- rejects control characters in links on purpose
-  if (/[\\\u0000-\u0020]/u.test(href) || href.startsWith('//')) return;
-  if (/^https?:\/\//i.test(href)) return href;
-  if (!href.startsWith('/')) return;
-  // Files and links that already name a language stay as written.
-  if (
-    /^\/[^?#]*\.[a-z0-9]+(?:[?#]|$)/i.test(href) ||
-    locale === defaultLocale ||
-    localeOfPath(href.replace(/[?#].*$/s, '')) !== defaultLocale
-  )
-    return href;
-  return localizedPath(locale, href);
-}
 for (const part of text.split(/(\*\*[^*]+\*\*)/g)) {
   if (!part) continue;
-  const bold = part.startsWith('**') && part.endsWith('**');
+  const bold = /^\*\*[^*]+\*\*$/.test(part);
   const inner = bold ? part.slice(2, -2) : part;
   let offset = 0;
-  for (const match of inner.matchAll(/\[([^\]]+)\]\((\/[^\s)]*|https?:\/\/[^\s)]+)\)/g)) {
+  for (const match of inner.matchAll(INLINE_LINK_PATTERN)) {
     if (match.index > offset) tokens.push({ text: inner.slice(offset, match.index), bold });
-    const href = linkHref(match[2]!);
+    const resolved = resolveInlineLink(match[2]!, locale);
     tokens.push({
-      text: href ? match[1]! : match[0],
+      text: resolved ? match[1]! : match[0],
       bold,
-      href,
-      external: !!href && !href.startsWith('/'),
+      href: resolved?.href,
+      external: resolved?.external ?? false,
     });
     offset = match.index + match[0].length;
   }
@@ -50,7 +38,14 @@ for (const part of text.split(/(\*\*[^*]+\*\*)/g)) {
           target={token.external ? '_blank' : undefined}
           rel={token.external ? 'noopener noreferrer' : undefined}
         >
-          {token.text}
+          {token.external ? (
+            <>
+              {token.text} <span aria-hidden="true">↗</span>
+              <span class="visually-hidden">({opensInNewTab})</span>
+            </>
+          ) : (
+            token.text
+          )}
         </a>
       ) : (
         token.text
@@ -63,7 +58,14 @@ for (const part of text.split(/(\*\*[^*]+\*\*)/g)) {
       target={token.external ? '_blank' : undefined}
       rel={token.external ? 'noopener noreferrer' : undefined}
     >
-      {token.text}
+      {token.external ? (
+        <>
+          {token.text} <span aria-hidden="true">↗</span>
+          <span class="visually-hidden">({opensInNewTab})</span>
+        </>
+      ) : (
+        token.text
+      )}
     </a>
   ) : (
     token.text

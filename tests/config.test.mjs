@@ -16,9 +16,10 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 import { createServer } from 'vite';
-import { assertValidSiteConfig } from '../src/site-schema.ts';
-import { locales, navMenuIssues } from '../src/site-routes.ts';
+import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.ts';
+import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import {
   launchEnv,
   readinessIssues,
@@ -26,7 +27,7 @@ import {
   templateOnlyKeys,
 } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
-import { derivedRoot, minimalPng } from './derived-site.mjs';
+import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
 
 const identity = JSON.parse(
@@ -35,7 +36,56 @@ const identity = JSON.parse(
 // Owner-rewritten copy for every template phrase a derived site must replace before launch,
 // plus its own share image and Worker name.
 const launchCopy = 'Owner approved copy';
-const contentLocales = (root) => readdirSync(join(root, 'src/content'));
+const unwrapTypeExpression = (node) => {
+  while (
+    ts.isAsExpression(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isParenthesizedExpression(node)
+  ) {
+    node = node.expression;
+  }
+  return node;
+};
+// Enabled locales in declared order from a checkout/fixture's `src/site-routes.ts`,
+// ignoring disabled locale directories that may remain on disk under `src/content/`.
+const contentLocales = (root) => {
+  const routesPath = join(root, 'src/site-routes.ts');
+  const source = ts.createSourceFile(
+    routesPath,
+    readFileSync(routesPath, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let table;
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'localeTable' &&
+      node.initializer
+    ) {
+      table = unwrapTypeExpression(node.initializer);
+      return;
+    }
+    if (!table) ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!table || !ts.isObjectLiteralExpression(table)) {
+    throw new Error(`Cannot read localeTable object literal from ${routesPath}`);
+  }
+  const enabled = table.properties.map((prop) => {
+    if (
+      !ts.isPropertyAssignment(prop) ||
+      (!ts.isIdentifier(prop.name) && !ts.isStringLiteral(prop.name))
+    ) {
+      throw new Error(`Unsupported localeTable entry in ${routesPath}`);
+    }
+    return prop.name.text;
+  });
+  if (!enabled.length)
+    throw new Error(`localeTable in ${routesPath} must define at least one locale`);
+  return enabled;
+};
 const rewriteTemplateLeaves = (node, path = '') => {
   for (const [key, value] of Object.entries(node)) {
     const leaf = path ? `${path}.${key}` : key;
@@ -84,6 +134,7 @@ function writeLaunchCopy(root) {
 function launchFixture() {
   const fixture = mkdtempSync(join(tmpdir(), 'astro-copy-'));
   cpSync(resolve('src/content'), join(fixture, 'src/content'), { recursive: true });
+  cpSync(resolve('src/site-routes.ts'), join(fixture, 'src/site-routes.ts'));
   cpSync(resolve('public'), join(fixture, 'public'), { recursive: true });
   cpSync(resolve('wrangler.jsonc'), join(fixture, 'wrangler.jsonc'));
   writeLaunchCopy(fixture);
@@ -141,20 +192,116 @@ const productionPrerequisites = {
 };
 
 test('every registered language defines the same message keys with the same value shapes', () => {
-  // Copy is typed from EN only, so a missing key in another language would pass `npm run check`.
+  // Validate every enabled language against the executable message contract and keep key shapes equal.
   const shapes = (value, path = '') =>
     value && typeof value === 'object'
       ? Object.entries(value).flatMap(([key, child]) => shapes(child, `${path}/${key}`))
       : [`${path}: ${typeof value}`];
-  const [reference, ...others] = locales.map((locale) => ({
-    locale,
-    keys: shapes(
-      JSON.parse(
-        readFileSync(new URL(`../src/content/${locale}/messages.json`, import.meta.url), 'utf8'),
-      ),
-    ).sort(),
-  }));
+  const [reference, ...others] = locales.map((locale) => {
+    const raw = JSON.parse(
+      readFileSync(new URL(`../src/content/${locale}/messages.json`, import.meta.url), 'utf8'),
+    );
+    assertValidMessages(locale, raw);
+    return { locale, keys: shapes(raw).sort() };
+  });
   for (const { locale, keys } of others) assert.deepEqual(keys, reference.keys, locale);
+});
+
+test('message contract rejects missing keys and wrong types across bilingual and en-less single-locale sites', async () => {
+  const sampleLocale = locales[0];
+  const sample = JSON.parse(
+    readFileSync(new URL(`../src/content/${sampleLocale}/messages.json`, import.meta.url), 'utf8'),
+  );
+  // Optional siteDescription may be omitted; configured navigation.menus are preserved.
+  const withMenus = structuredClone(sample);
+  delete withMenus.navigation.siteDescription;
+  withMenus.navigation.menus = {
+    products: {
+      label: 'Products',
+      groups: { machines: 'Machines' },
+      links: { catalogue: 'Catalogue' },
+    },
+  };
+  assert.deepEqual(
+    assertValidMessages(sampleLocale, withMenus).navigation.menus,
+    withMenus.navigation.menus,
+  );
+  // Direct schema negative checks: missing required key and wrong value type.
+  const missingKey = structuredClone(sample);
+  delete missingKey.inquiry.form.privacyNotice;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, missingKey),
+    /Invalid messages[\s\S]*privacyNotice/,
+  );
+  const wrongType = structuredClone(sample);
+  wrongType.inquiry.form.privacyNotice = 123;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, wrongType),
+    /Invalid messages[\s\S]*privacyNotice/,
+  );
+  // Real src/site.ts load: simultaneous deletion or type mutation across all enabled locales fails.
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-messages-'));
+  try {
+    cpSync(resolve('src'), join(fixture, 'src'), { recursive: true });
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    const mutateAll = (mutate) => {
+      for (const locale of locales) {
+        const file = join(fixture, `src/content/${locale}/messages.json`);
+        const copy = JSON.parse(readFileSync(file, 'utf8'));
+        mutate(copy);
+        writeFileSync(file, JSON.stringify(copy));
+      }
+    };
+    mutateAll((copy) => {
+      delete copy.inquiry.form.privacyNotice;
+    });
+    await assert.rejects(loadSite(fixture), /Invalid messages[\s\S]*privacyNotice/);
+    mutateAll((copy) => {
+      copy.inquiry.form.privacyNotice = 123;
+    });
+    await assert.rejects(loadSite(fixture), /Invalid messages[\s\S]*privacyNotice/);
+    // Single-locale site without en: valid es passes, missing required key in es fails.
+    const nonEnLocale = locales.find((locale) => locale !== 'en') ?? sampleLocale;
+    if (existsSync(join(fixture, 'src/content/en')) && nonEnLocale !== 'en') {
+      rmSync(join(fixture, 'src/content/en'), { recursive: true, force: true });
+    }
+    const routesFile = join(fixture, 'src/site-routes.ts');
+    const singleLocaleTable = JSON.stringify(
+      { [nonEnLocale]: { name: nonEnLocale, ogLocale: 'es_ES' } },
+      null,
+      2,
+    );
+    writeFileSync(
+      routesFile,
+      readFileSync(routesFile, 'utf8').replace(
+        /export const localeTable = \{[\s\S]*?\} as const/,
+        `export const localeTable = ${singleLocaleTable} as const`,
+      ),
+    );
+    const dataFile = join(fixture, 'src/site-data.json');
+    const siteData = JSON.parse(readFileSync(dataFile, 'utf8'));
+    siteData.readiness.legalReviewed = { [nonEnLocale]: false };
+    writeFileSync(dataFile, JSON.stringify(siteData));
+    const singleMsgFile = join(fixture, `src/content/${nonEnLocale}/messages.json`);
+    const freshSingle = JSON.parse(
+      readFileSync(new URL(`../src/content/${nonEnLocale}/messages.json`, import.meta.url), 'utf8'),
+    );
+    writeFileSync(singleMsgFile, JSON.stringify(freshSingle));
+    const loaded = await loadSite(fixture);
+    assert.equal(
+      loaded.messages(nonEnLocale).inquiry.form.privacyNotice,
+      freshSingle.inquiry.form.privacyNotice,
+    );
+    delete freshSingle.inquiry.form.privacyNotice;
+    writeFileSync(singleMsgFile, JSON.stringify(freshSingle));
+    const escapedLocale = nonEnLocale.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await assert.rejects(
+      loadSite(fixture),
+      new RegExp(`Invalid messages for "${escapedLocale}"[\\s\\S]*privacyNotice`),
+    );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test('header submenus need registered pages, https links and labels in every language', () => {
@@ -278,11 +425,11 @@ test('optional company facts are validated and consumed without requiring an org
     appType: 'custom',
   });
   try {
-    const { site, jsonLd } = await server.ssrLoadModule('/src/site.ts');
+    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
     for (const company of [undefined, {}, { established: 2000 }, { name: '' }]) {
       assertValidSiteConfig({ ...identity, company });
       site.company = company;
-      const graph = JSON.parse(jsonLd('en', 'home', 'Title', 'Description'))['@graph'];
+      const graph = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))['@graph'];
       assert.ok(!graph.some((item) => item['@type'] === 'Organization'));
     }
     const company = {
@@ -299,9 +446,9 @@ test('optional company facts are validated and consumed without requiring an org
     assert.deepEqual(parsed.readiness, identity.readiness);
     assert.equal(parsed.unknown, undefined);
     site.company = parsed.company;
-    const organization = JSON.parse(jsonLd('en', 'home', 'Title', 'Description'))['@graph'].find(
-      (item) => item['@type'] === 'Organization',
-    );
+    const organization = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))[
+      '@graph'
+    ].find((item) => item['@type'] === 'Organization');
     assert.equal(organization.name, company.name);
     assert.equal(organization.address.addressLocality, 'Madrid');
     assert.equal(organization.foundingDate, '2000');
@@ -317,11 +464,11 @@ test('jsonLd stays inert inside a script element and round-trips hostile names',
     appType: 'custom',
   });
   try {
-    const { site, jsonLd } = await server.ssrLoadModule('/src/site.ts');
+    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
     const hostile = `A&B "Co" 'Ltd' <b>x</b> </script><script>alert(1)</script>\u2028`;
     site.name = hostile;
     site.company = { name: hostile };
-    const output = jsonLd('en', 'contact', hostile, hostile);
+    const output = jsonLd(defaultLocale, 'contact', hostile, hostile);
     for (const raw of ['<', '>', '&', '\u2028']) {
       assert.ok(!output.includes(raw), `raw ${JSON.stringify(raw)} in JSON-LD`);
     }
@@ -411,7 +558,7 @@ test('readiness rejects template copy wherever it renders and accepts owner-rewr
       messages.home.description = starter;
       messages.home.metadata.description = starter;
       messages['structured-data'].website.description = starter;
-      messages.navigation.siteDescription = starter;
+      messages.navigation.contactSales = starter;
       // Only rendered in states readiness already blocks, or not template copy at all.
       messages.experiment.label = starter;
       messages.inquiry.form.referenceLabel = 'Reference';
@@ -430,7 +577,7 @@ test('readiness rejects template copy wherever it renders and accepts owner-rewr
           `${locale}/messages home.description still contains template copy`,
           `${locale}/messages home.metadata.description still contains template copy`,
           `${locale}/messages structured-data.website.description still contains template copy`,
-          `${locale}/messages navigation.siteDescription still contains template copy`,
+          `${locale}/messages navigation.contactSales still contains template copy`,
           `${locale}/contact metadata.seo.title still contains template copy`,
           `${locale}/contact metadata.seo.description still contains template copy`,
           `${locale}/contact content still contains template copy`,
@@ -795,7 +942,9 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
             // On-demand routes import the site config in workerd, where module-scope time is 1970.
             const h = await startHarness({ root: fixture });
             try {
-              for (const path of ['/missing', '/es/missing'])
+              for (const path of locales.map(
+                (locale) => `${pathFor(locale, 'home').replace(/\/$/, '')}/missing`,
+              ))
                 assert.equal(
                   (await h.mf.dispatchFetch(`http://localhost${path}`)).status,
                   404,
@@ -884,6 +1033,339 @@ test('the build refuses a page FAQ with an empty answer or that is not a list', 
   }
 });
 
+test('build and readiness reject blank metadata.title on enabled non-home pages while leaving home and unenabled content unaffected', async () => {
+  const fixture = launchFixture();
+  try {
+    cpSync(resolve('src/site.ts'), join(fixture, 'src/site.ts'));
+    cpSync(resolve('src/site-routes.ts'), join(fixture, 'src/site-routes.ts'));
+    cpSync(resolve('src/site-schema.ts'), join(fixture, 'src/site-schema.ts'));
+    cpSync(resolve('src/site-data.json'), join(fixture, 'src/site-data.json'));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    // Unenabled page and unenabled locale with blank titles must not block build or readiness.
+    // Pick keys not occupied by the checkout's registry so derived sites with e.g. a `draft`
+    // page do not get overwritten.
+    const registeredPageKeys = new Set(registeredPages.map(({ key }) => key));
+    let unenabledPage = 'unregistered-draft';
+    for (
+      let i = 0;
+      registeredPageKeys.has(unenabledPage) ||
+      existsSync(join(fixture, `src/content/${locales[0]}/${unenabledPage}.ts`));
+      i += 1
+    ) {
+      unenabledPage = `unregistered-draft-${i}`;
+    }
+    const registeredLocaleKeys = new Set(locales);
+    let unenabledLocale = 'zz';
+    for (
+      let i = 0;
+      registeredLocaleKeys.has(unenabledLocale) ||
+      existsSync(join(fixture, `src/content/${unenabledLocale}`));
+      i += 1
+    ) {
+      unenabledLocale = `zz-${i}`;
+    }
+    writeFileSync(
+      join(fixture, `src/content/${locales[0]}/${unenabledPage}.ts`),
+      `export default ${JSON.stringify({
+        metadata: { title: '', updatedAt: '2026-10-25', seo: { description: 'Draft' } },
+        content: 'Draft',
+      })};`,
+    );
+    mkdirSync(join(fixture, `src/content/${unenabledLocale}`), { recursive: true });
+    writeFileSync(
+      join(fixture, `src/content/${unenabledLocale}/contact.ts`),
+      `export default ${JSON.stringify({
+        metadata: { title: '   ', updatedAt: '2026-10-25', seo: { description: 'Unused' } },
+        content: 'Unused',
+      })};`,
+    );
+
+    assert.deepEqual(
+      readinessIssues(productionPrerequisites, launchIdentity, pathToFileURL(`${fixture}/`)),
+      [],
+    );
+    await loadSite(fixture);
+
+    for (const locale of locales) {
+      for (const page of ['contact', 'privacy']) {
+        const file = join(fixture, `src/content/${locale}/${page}.ts`);
+        const original = readFileSync(file, 'utf8');
+        try {
+          for (const blank of ['', '   ']) {
+            writeFileSync(
+              file,
+              `export default ${JSON.stringify({
+                metadata: {
+                  title: blank,
+                  updatedAt: '2026-10-25',
+                  seo: { title: 'Valid SEO', description: launchCopy },
+                },
+                content: launchCopy,
+              })};`,
+            );
+            await assert.rejects(
+              loadSite(fixture),
+              new RegExp(
+                `src/content/${locale}/${page}\\.ts: metadata\\.title must be non-empty text`,
+              ),
+            );
+            // Readiness uses require() per path; check via a fresh copy for each blank value.
+            const readyCheck = launchFixture();
+            try {
+              writeFileSync(
+                join(readyCheck, `src/content/${locale}/${page}.ts`),
+                `export default ${JSON.stringify({
+                  metadata: {
+                    title: blank,
+                    updatedAt: '2026-10-25',
+                    seo: { title: 'Valid SEO', description: launchCopy },
+                  },
+                  content: launchCopy,
+                })};`,
+              );
+              assert.deepEqual(
+                readinessIssues(
+                  productionPrerequisites,
+                  launchIdentity,
+                  pathToFileURL(`${readyCheck}/`),
+                ),
+                [`${locale}/${page} metadata.title must contain nonblank text`],
+              );
+            } finally {
+              rmSync(readyCheck, { recursive: true, force: true });
+            }
+          }
+          // Restoring a valid non-empty title succeeds again.
+          writeFileSync(file, original);
+          const loaded = await loadSite(fixture);
+          assert.equal(loaded.pageContent(locale, page).metadata.title, page);
+        } finally {
+          writeFileSync(file, original);
+        }
+      }
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('optional metadata.seo.title falls back to localized metadata.title without home fallback or duplicated brand name', async () => {
+  const checkout = resolve('.');
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-seo-title-'));
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+      'package.json',
+    ]) {
+      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+    }
+    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    // Freeze only the local fixture's brand/template and three regression pages so an owner
+    // checkout's custom titleTemplate, &-bearing copy, or extra pages (e.g. about/product) still verify.
+    const fixtureBrand = 'Fixture Brand';
+    const fixtureSite = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
+    fixtureSite.name = fixtureBrand;
+    fixtureSite.seo = {
+      ...fixtureSite.seo,
+      titleTemplate: `%s | ${fixtureBrand}`,
+      defaultTitle: `Home | ${fixtureBrand}`,
+    };
+    writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(fixtureSite, null, 2));
+
+    const titlesByLocale = {
+      en: {
+        contactTitle: 'Direct Contact & Support',
+        privacyTitle: 'Privacy Notice',
+        termsTitle: 'Terms',
+        termsSeoTitle: 'Commercial Terms & Conditions',
+      },
+      es: {
+        contactTitle: 'Contacto Directo y Soporte',
+        privacyTitle: 'Aviso de Privacidad',
+        termsTitle: 'Términos',
+        termsSeoTitle: 'Condiciones Comerciales',
+      },
+    };
+    const frozenTitles = (locale) => titlesByLocale[locale] ?? titlesByLocale.en;
+
+    for (const locale of locales) {
+      const titles = frozenTitles(locale);
+      // Omitted metadata.seo.title
+      writeFileSync(
+        join(fixture, `src/content/${locale}/contact.ts`),
+        `import type { ContentPage } from '../../site';\nexport default ${JSON.stringify({
+          metadata: {
+            title: titles.contactTitle,
+            updatedAt: '2026-10-25',
+            seo: { description: 'Contact description' },
+          },
+          content: 'Contact body',
+        })} satisfies ContentPage;\n`,
+      );
+      // Whitespace-only metadata.seo.title
+      writeFileSync(
+        join(fixture, `src/content/${locale}/privacy.ts`),
+        `import type { ContentPage } from '../../site';\nexport default ${JSON.stringify({
+          metadata: {
+            title: titles.privacyTitle,
+            updatedAt: '2026-10-25',
+            seo: { title: '   ', description: 'Privacy description' },
+          },
+          content: 'Privacy body',
+        })} satisfies ContentPage;\n`,
+      );
+      // Explicit valid metadata.seo.title
+      writeFileSync(
+        join(fixture, `src/content/${locale}/terms.ts`),
+        `import type { ContentPage } from '../../site';\nexport default ${JSON.stringify({
+          metadata: {
+            title: titles.termsTitle,
+            updatedAt: '2026-10-25',
+            seo: { title: titles.termsSeoTitle, description: 'Terms description' },
+          },
+          content: 'Terms body',
+        })} satisfies ContentPage;\n`,
+      );
+    }
+
+    const env = {
+      ...process.env,
+      PUBLIC_APP_ENV: 'experiment',
+      ASTRO_TELEMETRY_DISABLED: '1',
+      WRANGLER_SEND_METRICS: 'false',
+      WRANGLER_HIDE_BANNER: 'true',
+      npm_config_offline: 'true',
+      npm_config_update_notifier: 'false',
+    };
+    const build = spawnSync(
+      process.execPath,
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    assert.ifError(build.error);
+    assert.equal(build.status, 0, build.stdout + build.stderr);
+
+    const { site, pages, pathFor, canonical, messages, pageContent } = await loadSite(fixture, env);
+    const built = (file) => readFileSync(join(fixture, 'dist/client', file), 'utf8');
+    const llms = built('llms.txt');
+    const htmlText = (html, tag) => {
+      const match = html.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+      assert.ok(match, `missing <${tag}>`);
+      return decodeHtml(match[1].replace(/<[^>]+>/g, '')).trim();
+    };
+    const metaContent = (html, attr, value) => {
+      const match = html.match(
+        new RegExp(
+          `<meta\\b[^>]*\\b${attr}="${value}"[^>]*\\bcontent="([^"]*)"|<meta\\b[^>]*\\bcontent="([^"]*)"[^>]*\\b${attr}="${value}"`,
+          'i',
+        ),
+      );
+      assert.ok(match, `missing <meta ${attr}="${value}">`);
+      return decodeHtml(match[1] ?? match[2]);
+    };
+
+    for (const locale of locales) {
+      const titles = frozenTitles(locale);
+      const frozenExpected = {
+        contact: { h1: titles.contactTitle, seoBase: titles.contactTitle },
+        privacy: { h1: titles.privacyTitle, seoBase: titles.privacyTitle },
+        terms: { h1: titles.termsTitle, seoBase: titles.termsSeoTitle },
+      };
+      const homeTitle = (messages(locale).home.metadata.title || site.seo.defaultTitle).trim();
+
+      // Home page stays unaffected; decode HTML text so real copy with & matches cleanly.
+      const homeHtml = built(join(pathFor(locale, 'home'), 'index.html').slice(1));
+      assert.equal(htmlText(homeHtml, 'title'), homeTitle);
+      assert.equal(htmlText(homeHtml, 'h1'), messages(locale).home.title.trim());
+
+      for (const { key, sitemap } of pages.filter((p) => p.key !== 'home')) {
+        const html = built(join(pathFor(locale, key), 'index.html').slice(1));
+        const h1 = htmlText(html, 'h1');
+        const titleTag = htmlText(html, 'title');
+        const ogTitle = metaContent(html, 'property', 'og:title');
+        const twitterTitle = metaContent(html, 'name', 'twitter:title');
+        const ld = JSON.parse(
+          html.match(/<script\b[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/i)[1],
+        );
+        const webPage = ld['@graph'].find((item) => item['@type'] === 'WebPage');
+
+        const content = pageContent(locale, key);
+        const expectedH1 = content.metadata.title.trim();
+        const expectedBase =
+          (typeof content.metadata.seo?.title === 'string'
+            ? content.metadata.seo.title.trim()
+            : '') || expectedH1;
+
+        assert.ok(h1.length > 0, `${locale}/${key} must not render an empty <h1>`);
+        assert.equal(h1, expectedH1, `${locale}/${key} <h1> must match metadata.title`);
+
+        if (key in frozenExpected) {
+          assert.equal(expectedH1, frozenExpected[key].h1);
+          assert.equal(expectedBase, frozenExpected[key].seoBase);
+          assert.equal(
+            titleTag.split(fixtureBrand).length - 1,
+            1,
+            `${locale}/${key} <title> must not duplicate brand name: ${titleTag}`,
+          );
+        }
+
+        assert.equal(titleTag, site.seo.titleTemplate.replace('%s', expectedBase));
+        assert.equal(ogTitle, expectedBase);
+        assert.equal(twitterTitle, expectedBase);
+        assert.equal(webPage.name, expectedBase);
+
+        if (sitemap) {
+          const expectedUrl = canonical(locale, key);
+          assert.ok(
+            llms
+              .split('\n')
+              .some((line) => line.startsWith(`- [${expectedBase}](${expectedUrl}):`)),
+            `llms.txt should list ${locale}/${key} (${expectedUrl}) with its resolved SEO title`,
+          );
+        }
+      }
+    }
+
+    // Real Astro build must fail when an enabled non-home page has whitespace-only metadata.title.
+    rmSync(join(fixture, 'dist'), { recursive: true, force: true });
+    writeFileSync(
+      join(fixture, `src/content/${locales[0]}/contact.ts`),
+      `export default ${JSON.stringify({
+        metadata: {
+          title: '   ',
+          updatedAt: '2026-10-25',
+          seo: { title: 'Contact', description: 'Contact description' },
+        },
+        content: 'Contact body',
+      })};\n`,
+    );
+    const failedBuild = spawnSync(
+      process.execPath,
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    assert.notEqual(failedBuild.status, 0, 'build must fail on whitespace-only metadata.title');
+    assert.match(
+      failedBuild.stdout + failedBuild.stderr,
+      new RegExp(`src/content/${locales[0]}/contact\\.ts: metadata\\.title must be non-empty text`),
+    );
+    assert.ok(
+      !existsSync(
+        join(fixture, 'dist/client', pathFor(locales[0], 'contact').slice(1), 'index.html'),
+      ),
+    );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 // Runs on the derived-site fixture build (`npm run build:test`), which configures a logo
 // and social links the template leaves empty.
 test('a derived site with its own logo and social links renders them without template leftovers', async () => {
@@ -904,6 +1386,7 @@ test('a derived site with its own logo and social links renders them without tem
       brand,
       new RegExp(`<img src="${escape(logo.horizontal)}"[^>]*alt="${escape(site.name)}"`),
     );
+    assert.doesNotMatch(brand, /data-invert-in-dark/, file);
     assert.doesNotMatch(html, /brand-mark/, file);
     // Social links read as brand names; the arrow is decorative and the new tab is announced.
     const spoken = (href) => {
@@ -938,6 +1421,36 @@ test('readiness rejects the starter share image as a launch share image', () => 
       ),
       ['brandAssets.ogImage /starter-share.png is still the template share image'],
     );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('readiness fixture locale detection follows enabled site-routes locales and order even with disabled content directories on disk', () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-locales-'));
+  try {
+    mkdirSync(join(fixture, 'src/content/en'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/es'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/zz-disabled'), { recursive: true });
+    const writeRoutes = (entries) =>
+      writeFileSync(
+        join(fixture, 'src/site-routes.ts'),
+        `export const localeTable = {\n${entries}\n} as const satisfies Record<string, { name: string; ogLocale: string }>;\n`,
+      );
+    writeRoutes("  en: { name: 'English', ogLocale: 'en_US' },");
+    assert.deepEqual(contentLocales(fixture), ['en']);
+    writeRoutes("  es: { name: 'Español', ogLocale: 'es_ES' },");
+    assert.deepEqual(contentLocales(fixture), ['es']);
+    writeRoutes(
+      "  es: { name: 'Español', ogLocale: 'es_ES' },\n  en: { name: 'English', ogLocale: 'en_US' },",
+    );
+    assert.deepEqual(contentLocales(fixture), ['es', 'en']);
+    writeRoutes(
+      "  en: { name: 'English', ogLocale: 'en_US' },\n  'fr-CA': { name: 'Français (Canada)', ogLocale: 'fr_CA' },",
+    );
+    assert.deepEqual(contentLocales(fixture), ['en', 'fr-CA']);
+    writeRoutes('');
+    assert.throws(() => contentLocales(fixture), /must define at least one locale/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
@@ -979,5 +1492,1131 @@ test('browser tests refuse a server already on their port instead of testing it'
   } finally {
     stale.close();
     rmSync(output, { recursive: true, force: true });
+  }
+});
+
+const frozenSiteRoutes = ({
+  localeTableCode,
+  extraPagesCode = '',
+  navMenusCode = '[]',
+  exportNavMenus = true,
+  termsPageCode = "{ key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false }",
+}) => `export const localeTable = ${localeTableCode} as const satisfies Record<string, { name: string; ogLocale: string }>;
+export type Locale = keyof typeof localeTable;
+export const locales = Object.keys(localeTable) as [Locale, ...Locale[]];
+export const defaultLocale = locales[0];
+export type PageKind = 'home' | 'contact' | 'legal' | 'content';
+export const pages = [
+  { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+  { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+  { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+  ${termsPageCode},${extraPagesCode ? `\n  ${extraPagesCode}` : ''}
+] as const satisfies readonly {
+  key: string;
+  path: string;
+  kind: PageKind;
+  nav?: 'main' | 'support';
+  sitemap: boolean;
+}[];
+export type PageKey = (typeof pages)[number]['key'];
+export type NavMenuLink = { page: PageKey } | { key: string; href: string; external: true };
+export interface NavMenu {
+  key: string;
+  groups: readonly { key: string; links: readonly NavMenuLink[] }[];
+}
+${exportNavMenus ? 'export ' : ''}const navMenus: readonly NavMenu[] = ${navMenusCode};
+const menuKey = /^[a-z][a-z0-9-]*$/;
+export function navMenuIssues(
+  locale: string,
+  messages: unknown,
+  menus: readonly NavMenu[] = navMenus,
+): string[] {
+  const issues: string[] = [];
+  const text = (value: unknown) => typeof value === 'string' && value.trim() !== '';
+  type Labels = {
+    label?: unknown;
+    groups?: Record<string, unknown>;
+    links?: Record<string, unknown>;
+  };
+  const labels = (messages as { navigation?: { menus?: Record<string, Labels> } } | null)
+    ?.navigation?.menus;
+  const seen = new Set<string>();
+  for (const menu of menus) {
+    const where = \`navigation.menus.\${menu.key}\`;
+    if (!menuKey.test(menu.key) || seen.has(menu.key))
+      issues.push(\`Submenu key "\${menu.key}" must be unique lowercase letters, digits and -\`);
+    seen.add(menu.key);
+    if (!menu.groups.length) issues.push(\`Submenu \${menu.key} needs at least one group\`);
+    const own = labels?.[menu.key];
+    if (!text(own?.label)) issues.push(\`\${locale}/messages \${where}.label is missing\`);
+    for (const group of menu.groups) {
+      if (!group.links.length) issues.push(\`Submenu group \${menu.key}.\${group.key} has no links\`);
+      if (!text(own?.groups?.[group.key]))
+        issues.push(\`\${locale}/messages \${where}.groups.\${group.key} is missing\`);
+      for (const link of group.links) {
+        if ('page' in link) {
+          if (!pages.some(({ key }) => key === link.page))
+            issues.push(\`Submenu \${menu.key} links unregistered page "\${link.page}"\`);
+          continue;
+        }
+        let https = false;
+        try {
+          https = new URL(link.href).protocol === 'https:';
+        } catch {
+          /* Reported below. */
+        }
+        if (!https) issues.push(\`Submenu link \${menu.key}.\${link.key} must be an https URL\`);
+        if (!text(own?.links?.[link.key]))
+          issues.push(\`\${locale}/messages \${where}.links.\${link.key} is missing\`);
+      }
+    }
+  }
+  return issues;
+}
+export function localizedPath(locale: Locale, path: string): string {
+  return locale === defaultLocale ? path : \`/\${locale}\${path === '/' ? '' : path}\`;
+}
+export function localeOfPath(pathname: string): Locale {
+  return (
+    locales.find(
+      (locale) =>
+        locale !== defaultLocale &&
+        (pathname === \`/\${locale}\` || pathname.startsWith(\`/\${locale}/\`)),
+    ) ?? defaultLocale
+  );
+}
+export function unlocalizedPath(pathname: string): string {
+  const prefix = localizedPath(localeOfPath(pathname), '/');
+  return prefix === '/' ? pathname : pathname.slice(prefix.length) || '/';
+}
+`;
+
+test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es locales, and single-language sites', async (suite) => {
+  // Deep-clone the active default locale's dictionary only for untested required message fields
+  // (keeping compatibility with full-schema message validation), while overriding all tested
+  // navigation, home, cookie, structured-data, and inquiry fields with independent frozen values.
+  const baseMessages = JSON.parse(
+    readFileSync(new URL(`../src/content/${locales[0]}/messages.json`, import.meta.url), 'utf8'),
+  );
+  const frozenMessages = (menus = {}, source = baseMessages) => {
+    const copy = structuredClone(source);
+    delete copy.navigation?.menus;
+    copy.cookie = { ...copy.cookie, rejectAll: 'Reject all' };
+    copy['structured-data'] = {
+      ...copy['structured-data'],
+      website: {
+        ...copy['structured-data']?.website,
+        description: 'Frozen site',
+      },
+    };
+    copy.navigation = {
+      ...copy.navigation,
+      home: 'Home',
+      contactSales: 'Start an inquiry',
+      language: 'Languages',
+      siteDescription: 'Frozen site',
+      ...(Object.keys(menus).length > 0 ? { menus: structuredClone(menus) } : {}),
+    };
+    copy.home = {
+      ...copy.home,
+      metadata: {
+        ...copy.home?.metadata,
+        title: 'Frozen home',
+        description: 'Frozen home description',
+      },
+      title: 'Frozen home',
+      description: 'Frozen home description',
+    };
+    copy.inquiry = {
+      ...copy.inquiry,
+      form: {
+        ...copy.inquiry?.form,
+        fullName: 'Full name',
+        submit: 'Send inquiry',
+        statusPrefix: {
+          ...copy.inquiry?.form?.statusPrefix,
+          success: 'Done:',
+          error: 'Error:',
+        },
+      },
+    };
+    return copy;
+  };
+
+  // Independent frozen input tree so these regression tests never depend on the current
+  // checkout's locales, empty navMenus, content files, or site-routes formatting.
+  const makeFrozenSite = ({
+    siteLocales,
+    localeTableCode,
+    extraPagesCode = '',
+    extraPagesByLocale = {},
+    navMenusCode = '[]',
+    exportNavMenus = true,
+    menusByLocale = {},
+    typeSourceLocale = siteLocales[0] ?? 'en',
+    ensureTypeSourceImport = false,
+  }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'astro-derived-unit-'));
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, 'public'), { recursive: true });
+    mkdirSync(join(dir, 'scripts'), { recursive: true });
+    const sourceSiteTs = readFileSync(resolve('src/site.ts'), 'utf8');
+    const typeImportPattern =
+      /^import type defaultMessages from ['"]\.\/content\/[^'"]+\/messages\.json['"];$/m;
+    const siteTs = typeImportPattern.test(sourceSiteTs)
+      ? sourceSiteTs.replace(
+          typeImportPattern,
+          `import type defaultMessages from './content/${typeSourceLocale}/messages.json';`,
+        )
+      : ensureTypeSourceImport
+        ? `import type _fixtureMessagesType from './content/${typeSourceLocale}/messages.json';\n${sourceSiteTs}`
+        : sourceSiteTs;
+    writeFileSync(join(dir, 'src/site.ts'), siteTs);
+    cpSync(resolve('src/site-schema.ts'), join(dir, 'src/site-schema.ts'));
+    writeFileSync(
+      join(dir, 'src/site-routes.ts'),
+      frozenSiteRoutes({ localeTableCode, extraPagesCode, navMenusCode, exportNavMenus }),
+    );
+    writeFileSync(
+      join(dir, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          name: 'Frozen Test Site',
+          description: 'Frozen synthetic site for derived-site fixture tests',
+          contact: { email: 'sales@frozen.example.com' },
+          social: { twitter: '', linkedin: '' },
+          brandAssets: { ogImage: '/opengraph-image.png', favicon: '/icon.svg' },
+          readiness: {
+            ownerConfirmedIdentity: false,
+            legalReviewed: Object.fromEntries(siteLocales.map((locale) => [locale, false])),
+          },
+          seo: {
+            titleTemplate: '%s | Frozen Test Site',
+            defaultTitle: 'Frozen Test Site',
+            defaultDescription: 'Frozen synthetic site description.',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    for (const locale of siteLocales) {
+      mkdirSync(join(dir, `src/content/${locale}`), { recursive: true });
+      writeFileSync(
+        join(dir, `src/content/${locale}/messages.json`),
+        JSON.stringify(frozenMessages(menusByLocale[locale]), null, 2),
+      );
+      for (const page of ['contact', 'privacy', 'terms'])
+        writePage(dir, locale, page, `Frozen ${locale} ${page} copy.`);
+      for (const [pageKey, title] of Object.entries(extraPagesByLocale[locale] ?? {}))
+        writeFileSync(
+          join(dir, `src/content/${locale}/${pageKey}.ts`),
+          `export default ${JSON.stringify(
+            {
+              metadata: {
+                title,
+                updatedAt: '2026-10-01',
+                seo: { title, description: `${title} description.` },
+              },
+              content: `## ${title}\n\nOwner-written ${pageKey} copy.`,
+            },
+            null,
+            2,
+          )};\n`,
+        );
+    }
+    writeFileSync(join(dir, 'astro.config.mjs'), 'export default {};\n');
+    writeFileSync(join(dir, 'wrangler.jsonc'), '{ "name": "frozen-test" }\n');
+    writeFileSync(join(dir, 'tsconfig.json'), '{}\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'dir');
+    return dir;
+  };
+
+  await suite.test(
+    'appends to multi-line navMenus while preserving existing menus and labels',
+    async () => {
+      const ownerMenus = { products: { label: 'Products', groups: { valves: 'Valves' } } };
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        navMenusCode: `[
+  // Owner-defined submenu
+  {
+    key: 'products',
+    groups: [
+      { key: 'valves', links: [{ page: 'contact' }] },
+    ],
+  },
+]`,
+        menusByLocale: { en: ownerMenus, es: ownerMenus },
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        const loaded = await loadSite(derived);
+        assert.deepEqual(loaded.locales, ['en']);
+        assert.deepEqual(
+          loaded.navMenus.map((menu) => menu.key),
+          ['products', 'resources'],
+        );
+        assert.equal(loaded.menuLabels('en', loaded.navMenus[0]).label, 'Products');
+        assert.equal(loaded.menuLabels('en', loaded.navMenus[1]).label, 'Resources');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'reuses existing company page at /about without duplicating routes and points fixture navMenus to company',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        extraPagesCode:
+          "{ key: 'company', path: '/about', kind: 'content', nav: 'main', sitemap: true },",
+        extraPagesByLocale: {
+          en: { company: 'Company Profile' },
+          es: { company: 'Perfil de Empresa' },
+        },
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        assert.equal(existsSync(join(derived, 'src/content/en/about.ts')), false);
+        assert.equal(existsSync(join(derived, 'src/content/en/company.ts')), true);
+        const loaded = await loadSite(derived);
+        assert.deepEqual(loaded.locales, ['en']);
+        const aboutPathPages = loaded.pages.filter((page) => page.path === '/about');
+        assert.equal(aboutPathPages.length, 1);
+        assert.equal(aboutPathPages[0].key, 'company');
+        assert.equal(
+          loaded.pages.some((page) => page.key === 'about'),
+          false,
+        );
+        const uniquePaths = new Set(loaded.pages.map((page) => page.path));
+        assert.equal(uniquePaths.size, loaded.pages.length);
+        assert.equal(loaded.pageContent('en', 'company').metadata.title, 'Company Profile');
+        const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
+        assert.ok(fixtureMenu, 'fixture resources menu is added');
+        const pageLinks = fixtureMenu.groups.flatMap((group) =>
+          group.links.filter((link) => 'page' in link).map((link) => link.page),
+        );
+        assert.deepEqual(pageLinks, ['company', 'terms']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test('avoids menu key collision when resources is already configured', async () => {
+    const ownerMenus = {
+      resources: { label: 'Owner Resources', groups: { docs: 'Docs' } },
+    };
+    const dir = makeFrozenSite({
+      siteLocales: ['en', 'es'],
+      localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+      navMenusCode: `[
+  { key: 'resources', groups: [{ key: 'docs', links: [{ page: 'contact' }] }] }
+]`,
+      menusByLocale: { en: ownerMenus, es: ownerMenus },
+    });
+    try {
+      const derived = writeDerivedSite(dir);
+      const loaded = await loadSite(derived);
+      assert.deepEqual(
+        loaded.navMenus.map((menu) => menu.key),
+        ['resources', 'fixture-resources'],
+      );
+      assert.equal(loaded.menuLabels('en', loaded.navMenus[0]).label, 'Owner Resources');
+      assert.equal(loaded.menuLabels('en', loaded.navMenus[1]).label, 'Resources');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await suite.test(
+    'dynamically drops the last non-default locale and injects menu labels into all kept locales',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'fr', 'zh'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  fr: { name: 'Français', ogLocale: 'fr_FR' },
+  zh: { name: '中文', ogLocale: 'zh_CN' },
+}`,
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        assert.equal(existsSync(join(derived, 'src/content/zh')), false);
+        assert.equal(existsSync(join(derived, 'src/content/fr/about.ts')), true);
+        const loaded = await loadSite(derived);
+        assert.deepEqual(loaded.locales, ['en', 'fr']);
+        assert.equal(loaded.menuLabels('en', loaded.navMenus[0]).label, 'Resources');
+        assert.equal(loaded.menuLabels('fr', loaded.navMenus[0]).label, 'Resources');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'rewrites removed-locale Messages type import in derived copy for es,en bilingual sites',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['es', 'en'],
+        localeTableCode: `{
+  es: { name: 'Español', ogLocale: 'es_ES' },
+  en: { name: 'English', ogLocale: 'en_US' },
+}`,
+        typeSourceLocale: 'en',
+        ensureTypeSourceImport: true,
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        assert.equal(existsSync(join(derived, 'src/content/en')), false);
+        assert.equal(existsSync(join(derived, 'src/content/es/about.ts')), true);
+        const derivedSiteTs = readFileSync(join(derived, 'src/site.ts'), 'utf8');
+        assert.doesNotMatch(derivedSiteTs, /\.\/content\/en\/messages\.json/);
+        assert.match(derivedSiteTs, /\.\/content\/es\/messages\.json/);
+        assert.equal(existsSync(join(derived, 'src/content/es/messages.json')), true);
+        const loaded = await loadSite(derived);
+        assert.deepEqual(loaded.locales, ['es']);
+        assert.equal(loaded.menuLabels('es', loaded.navMenus[0]).label, 'Resources');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'skips locale removal on single-language en-only and zh-only sites and keeps navMenuIssues valid',
+    async () => {
+      for (const [locale, name, ogLocale] of [
+        ['en', 'English', 'en_US'],
+        ['zh', '中文', 'zh_CN'],
+      ]) {
+        const dir = makeFrozenSite({
+          siteLocales: [locale],
+          localeTableCode: `{\n  ${locale}: { name: '${name}', ogLocale: '${ogLocale}' },\n}`,
+        });
+        try {
+          const derived = writeDerivedSite(dir);
+          assert.equal(existsSync(join(derived, `src/content/${locale}/about.ts`)), true);
+          const loaded = await loadSite(derived);
+          assert.deepEqual(loaded.locales, [locale]);
+          assert.equal(loaded.menuLabels(locale, loaded.navMenus[0]).label, 'Resources');
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    },
+  );
+
+  await suite.test(
+    'fails loudly if site-routes.ts is missing navMenus or has an empty localeTable',
+    () => {
+      const missingNavMenusDir = makeFrozenSite({
+        siteLocales: ['en'],
+        localeTableCode: `{ en: { name: 'English', ogLocale: 'en_US' } }`,
+        exportNavMenus: false,
+      });
+      const emptyLocalesDir = makeFrozenSite({
+        siteLocales: ['en'],
+        localeTableCode: '{}',
+      });
+      try {
+        assert.throws(() => writeDerivedSite(missingNavMenusDir), /cannot find exported navMenus/);
+        assert.throws(() => writeDerivedSite(emptyLocalesDir), /at least one locale/);
+      } finally {
+        rmSync(missingNavMenusDir, { recursive: true, force: true });
+        rmSync(emptyLocalesDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'frozenMessages preserves untested nested fields and isolates separate calls',
+    () => {
+      const syntheticSource = structuredClone(baseMessages);
+      syntheticSource.navigation.menus = {
+        stale: { label: 'Stale', groups: { g: 'G' } },
+      };
+      syntheticSource['structured-data'].extraSection = { note: 'keep-section' };
+      syntheticSource['structured-data'].website.extraWebsiteField = 'keep-website';
+      syntheticSource.home.metadata.extraMetadataField = 'keep-metadata';
+      syntheticSource.inquiry.form.statusPrefix.extraPrefix = 'keep-prefix';
+
+      const callerMenus = {
+        products: { label: 'Products', groups: { valves: 'Valves' } },
+      };
+      const first = frozenMessages(callerMenus, syntheticSource);
+      const second = frozenMessages({}, syntheticSource);
+
+      assert.equal(first.inquiry.form.statusPrefix.success, 'Done:');
+      assert.equal(first.inquiry.form.statusPrefix.error, 'Error:');
+      assert.equal(first.inquiry.form.statusPrefix.extraPrefix, 'keep-prefix');
+      assert.equal(first['structured-data'].website.description, 'Frozen site');
+      assert.equal(first['structured-data'].website.extraWebsiteField, 'keep-website');
+      assert.equal(first['structured-data'].extraSection.note, 'keep-section');
+      assert.equal(first.home.metadata.title, 'Frozen home');
+      assert.equal(first.home.metadata.description, 'Frozen home description');
+      assert.equal(first.home.metadata.extraMetadataField, 'keep-metadata');
+      assert.equal(first.navigation.menus.products.label, 'Products');
+      assert.equal(first.navigation.menus.stale, undefined);
+      assert.equal(second.navigation.menus, undefined);
+
+      first.inquiry.form.statusPrefix.extraPrefix = 'mutated';
+      first['structured-data'].website.extraWebsiteField = 'mutated';
+      first['structured-data'].extraSection.note = 'mutated';
+      first.home.metadata.extraMetadataField = 'mutated';
+      first.navigation.menus.products.label = 'Mutated';
+
+      assert.equal(second.inquiry.form.statusPrefix.extraPrefix, 'keep-prefix');
+      assert.equal(second['structured-data'].website.extraWebsiteField, 'keep-website');
+      assert.equal(second['structured-data'].extraSection.note, 'keep-section');
+      assert.equal(second.home.metadata.extraMetadataField, 'keep-metadata');
+      assert.equal(syntheticSource.inquiry.form.statusPrefix.extraPrefix, 'keep-prefix');
+      assert.equal(callerMenus.products.label, 'Products');
+    },
+  );
+});
+
+// Frozen independent copy ensures unknown-outcome email selection stays tested even if
+// a derived checkout sets identical or overlapping unknown / unknownNoEmail strings.
+test('inquiry form selects unknownNoEmail only when contact email is unset, and unknown when configured', async () => {
+  const frozenUnknown = 'Frozen unknown with email fallback: email us at the address on this page.';
+  const frozenUnknownNoEmail = 'Frozen unknown without email fallback: please try again shortly.';
+  const checkout = resolve('.');
+  for (const [email, expected, unexpected] of [
+    ['', frozenUnknownNoEmail, frozenUnknown],
+    ['sales@supplier.co.uk', frozenUnknown, frozenUnknownNoEmail],
+  ]) {
+    const fixture = mkdtempSync(join(tmpdir(), 'astro-unknown-copy-'));
+    try {
+      for (const name of [
+        'src',
+        'public',
+        'scripts',
+        'astro.config.mjs',
+        'wrangler.jsonc',
+        'tsconfig.json',
+        'package.json',
+      ]) {
+        cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+      }
+      symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+      writeFileSync(
+        join(fixture, 'src/site-data.json'),
+        JSON.stringify({ ...identity, contact: { ...identity.contact, email } }),
+      );
+      for (const locale of contentLocales(fixture)) {
+        const file = join(fixture, `src/content/${locale}/messages.json`);
+        const messages = JSON.parse(readFileSync(file, 'utf8'));
+        messages.inquiry.form.unknown = frozenUnknown;
+        messages.inquiry.form.unknownNoEmail = frozenUnknownNoEmail;
+        writeFileSync(file, JSON.stringify(messages));
+      }
+      const env = {
+        ...process.env,
+        ASTRO_TELEMETRY_DISABLED: '1',
+        WRANGLER_SEND_METRICS: 'false',
+        WRANGLER_HIDE_BANNER: 'true',
+        npm_config_offline: 'true',
+        npm_config_update_notifier: 'false',
+      };
+      delete env.PUBLIC_APP_ENV;
+      delete env.PUBLIC_SITE_URL;
+      const result = spawnSync(
+        process.execPath,
+        [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+        { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      );
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      const { locales: fixtureLocales, pathFor } = await loadSite(fixture, env);
+      for (const locale of fixtureLocales) {
+        const file = join(pathFor(locale, 'contact'), 'index.html').slice(1);
+        const html = readFileSync(join(fixture, 'dist/client', file), 'utf8');
+        const rawCopy = html.match(/data-copy="([^"]*)"/)?.[1];
+        assert.ok(rawCopy, `${file} renders data-copy`);
+        const copy = JSON.parse(decodeHtml(rawCopy));
+        assert.equal(copy.unknown, expected, `${email || 'empty email'} (${locale})`);
+        assert.notEqual(copy.unknown, unexpected, `${email || 'empty email'} (${locale})`);
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  }
+});
+
+test('brandAssets.logo.invertInDark is optional boolean and controls header data-invert-in-dark attribute', () => {
+  const baseLogo = { status: 'ready', horizontal: '/brand/logo.svg', width: 160, height: 40 };
+  const withLogo = (logo) => ({
+    ...identity,
+    brandAssets: { ...identity.brandAssets, logo },
+  });
+  assert.equal(assertValidSiteConfig(withLogo(baseLogo)).brandAssets.logo.invertInDark, undefined);
+  assert.equal(
+    assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: true })).brandAssets.logo
+      .invertInDark,
+    true,
+  );
+  assert.equal(
+    assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: false })).brandAssets.logo
+      .invertInDark,
+    false,
+  );
+  for (const invalid of ['false', 0, null])
+    assert.throws(
+      () => assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: invalid })),
+      /invertInDark/,
+    );
+
+  // Actual checkout build matches its own brandAssets.logo configuration.
+  const checkoutHtml = readFileSync(resolve('dist/client/index.html'), 'utf8');
+  if (identity.brandAssets.logo?.status === 'ready') {
+    const brand = checkoutHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(brand, /<img\b[^>]*\bsrc="[^"]+"/);
+    if (identity.brandAssets.logo.invertInDark === false)
+      assert.match(brand, /data-invert-in-dark="false"/);
+    else assert.doesNotMatch(brand, /data-invert-in-dark/);
+  } else {
+    assert.doesNotMatch(checkoutHtml, /<a class="brand"/);
+  }
+
+  // Independent frozen fixture builds verify all three fixed cases (no-logo, default, false)
+  // regardless of how the top-level checkout configures brandAssets.logo.
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-invert-'));
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+    writeFileSync(
+      join(fixture, 'public/brand/logo.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>\n',
+    );
+    const buildFixture = (siteData) => {
+      writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(siteData, null, 2));
+      const build = spawnSync(
+        process.execPath,
+        [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+        {
+          cwd: fixture,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PUBLIC_APP_ENV: 'experiment',
+            PUBLIC_SITE_URL: 'https://example.invalid',
+            ASTRO_TELEMETRY_DISABLED: '1',
+            WRANGLER_SEND_METRICS: 'false',
+          },
+        },
+      );
+      assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
+      return readFileSync(join(fixture, 'dist/client/index.html'), 'utf8');
+    };
+
+    // 1. Fixed no-logo fixture renders no brand link.
+    const { logo: _omitted, ...brandAssetsWithoutLogo } = identity.brandAssets;
+    const noLogoHtml = buildFixture({ ...identity, brandAssets: brandAssetsWithoutLogo });
+    assert.doesNotMatch(noLogoHtml, /<a class="brand"/);
+
+    // 2. Fixed default (invertInDark omitted) ready logo omits data-invert-in-dark.
+    const defaultLogoHtml = buildFixture(withLogo(baseLogo));
+    const defaultBrand = defaultLogoHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(defaultBrand, /<img[^>]*src="\/brand\/logo\.svg"/);
+    assert.doesNotMatch(defaultBrand, /data-invert-in-dark/);
+
+    // 3. Fixed invertInDark: false ready logo emits data-invert-in-dark="false".
+    const noInvertHtml = buildFixture(withLogo({ ...baseLogo, invertInDark: false }));
+    const noInvertBrand = noInvertHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(
+      noInvertBrand,
+      /<img[^>]*src="\/brand\/logo\.svg"[^>]*data-invert-in-dark="false"/,
+    );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('custom footer navigation and support labels are preserved, fall back when omitted, and reject wrong types', async () => {
+  const sampleLocale = locales[0];
+  const sample = JSON.parse(
+    readFileSync(new URL(`../src/content/${sampleLocale}/messages.json`, import.meta.url), 'utf8'),
+  );
+
+  // Direct schema checks: required keys stay mandatory, extra string keys are preserved,
+  // wrong types are rejected, and unrelated unknown keys stay stripped.
+  const withCustomLabels = structuredClone(sample);
+  withCustomLabels.footer.sections.navigation.about = 'About us';
+  withCustomLabels.footer.sections.support.shipping = 'Shipping';
+  withCustomLabels.footer.columns.unexpected = 'Should be stripped';
+  const parsed = assertValidMessages(sampleLocale, withCustomLabels);
+  assert.equal(parsed.footer.sections.navigation.about, 'About us');
+  assert.equal(parsed.footer.sections.support.shipping, 'Shipping');
+  assert.equal(parsed.footer.columns.unexpected, undefined);
+
+  for (const [section, key] of [
+    ['navigation', 'home'],
+    ['navigation', 'contact'],
+    ['support', 'privacy'],
+    ['support', 'terms'],
+  ]) {
+    const missingRequired = structuredClone(sample);
+    delete missingRequired.footer.sections[section][key];
+    assert.throws(
+      () => assertValidMessages(sampleLocale, missingRequired),
+      new RegExp(`Invalid messages[\\s\\S]*${key}`),
+      `missing required footer.sections.${section}.${key}`,
+    );
+  }
+
+  for (const [section, key, badValue] of [
+    ['navigation', 'about', 123],
+    ['support', 'shipping', { label: 'Shipping' }],
+  ]) {
+    const wrongType = structuredClone(sample);
+    wrongType.footer.sections[section][key] = badValue;
+    assert.throws(
+      () => assertValidMessages(sampleLocale, wrongType),
+      new RegExp(`Invalid messages[\\s\\S]*${key}`),
+      `wrong type for footer.sections.${section}.${key}`,
+    );
+  }
+
+  // Real Astro build in a self-owned minimal fixture that owns its own src/site-routes.ts,
+  // src/site-data.json, and src/content/ files rather than mutating or injecting routes into
+  // arbitrary consumer checkout content.
+  const fixtureLocales = ['en', 'es'];
+  const customPages = {
+    'fixture-main': { title: 'Our workshop', label: 'About us' },
+    constructor: { title: 'Construction Services', label: 'Builders' },
+    'fixture-support': { title: 'Shipping & Delivery', label: 'Shipping' },
+  };
+  const localeTitle = (locale, key) => `${customPages[key].title} (${locale})`;
+  const env = {
+    ...process.env,
+    PUBLIC_APP_ENV: 'experiment',
+    PUBLIC_SITE_URL: 'https://example.invalid',
+    ASTRO_TELEMETRY_DISABLED: '1',
+    WRANGLER_SEND_METRICS: 'false',
+    WRANGLER_HIDE_BANNER: 'true',
+    npm_config_offline: 'true',
+    npm_config_update_notifier: 'false',
+  };
+  const buildFixture = (fixtureRoot) => {
+    const result = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      { cwd: fixtureRoot, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  };
+  const footerLinkLabel = (html, href) => {
+    const footer = html.match(/<footer class="site-footer"[\s\S]*?<\/footer>/)?.[0] ?? '';
+    const escapedHref = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = footer.match(
+      new RegExp(`<a class="footer-link"[^>]*href="${escapedHref}"[^>]*>([\\s\\S]*?)<\\/a>`),
+    );
+    assert.ok(match, `footer renders link for ${href}`);
+    return decodeHtml(match[1].replace(/\s+/g, ' ').trim());
+  };
+  const createFooterLabelsFixture = (sourceRoot = resolve('.')) => {
+    const fixture = mkdtempSync(join(tmpdir(), 'astro-footer-labels-'));
+    const excludedSrcPaths = new Set([
+      resolve(sourceRoot, 'src/content'),
+      resolve(sourceRoot, 'src/site-routes.ts'),
+      resolve(sourceRoot, 'src/site-data.json'),
+    ]);
+    cpSync(resolve(sourceRoot, 'src'), join(fixture, 'src'), {
+      recursive: true,
+      filter: (source) => !excludedSrcPaths.has(source),
+    });
+    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(sourceRoot, name), join(fixture, name), { recursive: true });
+    mkdirSync(join(fixture, 'public'), { recursive: true });
+    writeFileSync(join(fixture, 'public/opengraph-image.png'), minimalPng);
+    writeFileSync(
+      join(fixture, 'public/icon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123"/></svg>\n',
+    );
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    // Self-owned minimal route registry with multiline property-order-independent `terms`
+    // (`path` before `key`) and fixed fixture pages including `constructor`.
+    writeFileSync(
+      join(fixture, 'src/site-routes.ts'),
+      frozenSiteRoutes({
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        termsPageCode: `{
+    path: '/terms',
+    key: 'terms',
+    kind: 'legal',
+    nav: 'support',
+    sitemap: false,
+  }`,
+        extraPagesCode: [
+          "{ key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'constructor', path: '/constructor', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false },",
+        ].join('\n  '),
+      }),
+    );
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          name: 'Frozen Footer Fixture',
+          description: 'Self-owned minimal fixture for footer label rendering tests',
+          contact: { email: 'sales@frozen.example.com' },
+          social: { twitter: '', linkedin: '' },
+          brandAssets: { ogImage: '/opengraph-image.png', favicon: '/icon.svg' },
+          readiness: {
+            ownerConfirmedIdentity: false,
+            legalReviewed: Object.fromEntries(fixtureLocales.map((locale) => [locale, false])),
+          },
+          seo: {
+            titleTemplate: '%s | Frozen Footer Fixture',
+            defaultTitle: 'Frozen Footer Fixture',
+            defaultDescription: 'Self-owned minimal fixture description.',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    for (const locale of fixtureLocales) {
+      mkdirSync(join(fixture, `src/content/${locale}`), { recursive: true });
+      const msgs = structuredClone(sample);
+      delete msgs.navigation?.menus;
+      msgs.footer.sections.navigation = {
+        home: sample.footer.sections.navigation.home,
+        contact: sample.footer.sections.navigation.contact,
+      };
+      msgs.footer.sections.support = {
+        privacy: sample.footer.sections.support.privacy,
+        terms: sample.footer.sections.support.terms,
+      };
+      writeFileSync(join(fixture, `src/content/${locale}/messages.json`), JSON.stringify(msgs));
+      for (const page of ['contact', 'privacy', 'terms'])
+        writePage(fixture, locale, page, `Frozen ${locale} ${page} copy.`);
+      for (const key of Object.keys(customPages)) {
+        const title = localeTitle(locale, key);
+        writeFileSync(
+          join(fixture, `src/content/${locale}/${key}.ts`),
+          `export default ${JSON.stringify({
+            metadata: {
+              title,
+              updatedAt: '2026-10-25',
+              seo: { title, description: `${title} description` },
+            },
+            content: `## ${title}\n\nDetails for ${title}.`,
+          })};`,
+        );
+      }
+    }
+    return fixture;
+  };
+  const setFooterOverrides = (fixtureRoot, overrides) => {
+    for (const locale of fixtureLocales) {
+      const msgFile = join(fixtureRoot, `src/content/${locale}/messages.json`);
+      const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
+      for (const section of ['navigation', 'support']) {
+        for (const [key, value] of Object.entries(overrides[section] ?? {})) {
+          if (value === undefined) delete msgs.footer.sections[section][key];
+          else msgs.footer.sections[section][key] = value;
+        }
+      }
+      writeFileSync(msgFile, JSON.stringify(msgs));
+    }
+  };
+
+  const fixture = createFooterLabelsFixture();
+  try {
+    // 1. Dedicated custom labels configured in messages.json render in actual footer HTML,
+    // always testing `constructor` directly alongside normal `navigation` and `support` keys.
+    setFooterOverrides(fixture, {
+      navigation: {
+        'fixture-main': customPages['fixture-main'].label,
+        constructor: customPages.constructor.label,
+      },
+      support: {
+        'fixture-support': customPages['fixture-support'].label,
+      },
+    });
+    buildFixture(fixture);
+    const { pathFor } = await loadSite(fixture, env);
+    for (const locale of fixtureLocales) {
+      const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+        customPages['fixture-main'].label,
+        `${locale} main custom footer label`,
+      );
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'constructor')),
+        customPages.constructor.label,
+        `${locale} constructor custom footer label`,
+      );
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+        customPages['fixture-support'].label,
+        `${locale} support custom footer label`,
+      );
+    }
+
+    // 2. Omitting custom labels falls back to each locale's metadata.title in actual footer HTML,
+    // without resolving inherited Object.prototype properties such as `constructor`.
+    setFooterOverrides(fixture, {
+      navigation: { 'fixture-main': undefined, constructor: undefined },
+      support: { 'fixture-support': undefined },
+    });
+    buildFixture(fixture);
+    for (const locale of fixtureLocales) {
+      const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+        localeTitle(locale, 'fixture-main'),
+        `${locale} main fallback to metadata.title`,
+      );
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'constructor')),
+        localeTitle(locale, 'constructor'),
+        `${locale} constructor fallback to metadata.title`,
+      );
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+        localeTitle(locale, 'fixture-support'),
+        `${locale} support fallback to metadata.title`,
+      );
+    }
+
+    // 3. Empty and whitespace-only custom labels in both sections fall back to each locale's
+    // metadata.title rather than rendering an empty focusable link.
+    for (const [kind, blankValue] of [
+      ['empty', ''],
+      ['whitespace-only', '   '],
+    ]) {
+      setFooterOverrides(fixture, {
+        navigation: { 'fixture-main': blankValue, constructor: blankValue },
+        support: { 'fixture-support': blankValue },
+      });
+      buildFixture(fixture);
+      for (const locale of fixtureLocales) {
+        const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
+        const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
+        assert.equal(
+          footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+          localeTitle(locale, 'fixture-main'),
+          `${locale} main ${kind} label falls back to metadata.title`,
+        );
+        assert.equal(
+          footerLinkLabel(html, pathFor(locale, 'constructor')),
+          localeTitle(locale, 'constructor'),
+          `${locale} constructor ${kind} label falls back to metadata.title`,
+        );
+        assert.equal(
+          footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+          localeTitle(locale, 'fixture-support'),
+          `${locale} support ${kind} label falls back to metadata.title`,
+        );
+      }
+    }
+
+    // 4. Non-string custom footer labels are rejected by src/site.ts loading.
+    for (const [section, key] of [
+      ['navigation', 'fixture-main'],
+      ['navigation', 'constructor'],
+      ['support', 'fixture-support'],
+    ]) {
+      setFooterOverrides(fixture, {
+        navigation: { 'fixture-main': undefined, constructor: undefined },
+        support: { 'fixture-support': undefined },
+      });
+      setFooterOverrides(fixture, { [section]: { [key]: 42 } });
+      await assert.rejects(
+        loadSite(fixture, env),
+        new RegExp(`Invalid messages[\\s\\S]*${key}`),
+        `loadSite rejects non-string footer.sections.${section}.${key}`,
+      );
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+
+  // 5. Conflict immunity & consumer-page preservation proof: even when a non-English consumer
+  // checkout (with no `src/content/en` directory) already defines a prior
+  // `{ key: 'builder', path: '/constructor' }` entry, preexisting `fixture-main` / `/fixture-main`
+  // and `fixture-support` / `/fixture-support` pages, an existing `constructor` key, and multiline
+  // `path`-before-`key` route entries, the self-owned footer fixture builds cleanly without
+  // collisions and leaves every consumer file untouched.
+  const consumerCheckout = mkdtempSync(join(tmpdir(), 'astro-footer-consumer-'));
+  let isolatedFromConsumer;
+  try {
+    const consumerExcludedSrcPaths = new Set([
+      resolve('src/content'),
+      resolve('src/site-routes.ts'),
+      resolve('src/site-data.json'),
+    ]);
+    cpSync(resolve('src'), join(consumerCheckout, 'src'), {
+      recursive: true,
+      filter: (source) => !consumerExcludedSrcPaths.has(source),
+    });
+    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(consumerCheckout, name), { recursive: true });
+    const consumerLocale = 'es';
+    mkdirSync(join(consumerCheckout, `src/content/${consumerLocale}`), { recursive: true });
+    const consumerRoutesPath = join(consumerCheckout, 'src/site-routes.ts');
+    writeFileSync(
+      consumerRoutesPath,
+      frozenSiteRoutes({
+        localeTableCode: `{
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        termsPageCode: `{
+    path: '/terms',
+    key: 'terms',
+    kind: 'legal',
+    nav: 'support',
+    sitemap: false,
+  }`,
+        extraPagesCode: [
+          "{ key: 'builder', path: '/constructor', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false },",
+          "{ key: 'constructor', path: '/custom-constructor', kind: 'content', nav: 'main', sitemap: true },",
+        ].join('\n  '),
+      }),
+    );
+    const consumerDataPath = join(consumerCheckout, 'src/site-data.json');
+    const consumerDataText = JSON.stringify(
+      {
+        name: 'Consumer Non-English Fixture',
+        description: 'Self-contained non-English consumer checkout fixture',
+        contact: { email: 'sales@consumer.example.com' },
+        social: { twitter: '', linkedin: '' },
+        brandAssets: { ogImage: '/opengraph-image.png', favicon: '/icon.svg' },
+        readiness: {
+          ownerConfirmedIdentity: false,
+          legalReviewed: { [consumerLocale]: false },
+        },
+        seo: {
+          titleTemplate: '%s | Consumer Non-English Fixture',
+          defaultTitle: 'Consumer Non-English Fixture',
+          defaultDescription: 'Self-contained non-English consumer checkout fixture description.',
+        },
+      },
+      null,
+      2,
+    );
+    writeFileSync(consumerDataPath, consumerDataText);
+    const consumerPages = {
+      builder: 'Door configurator',
+      'fixture-main': 'Consumer main page',
+      'fixture-support': 'Consumer support page',
+      constructor: 'Consumer constructor page',
+    };
+    const consumerSnapshot = new Map([
+      [consumerRoutesPath, readFileSync(consumerRoutesPath, 'utf8')],
+      [consumerDataPath, consumerDataText],
+    ]);
+    for (const page of ['contact', 'privacy', 'terms']) {
+      writePage(consumerCheckout, consumerLocale, page, `Consumer ${consumerLocale} ${page} copy.`);
+      const pageFile = join(consumerCheckout, `src/content/${consumerLocale}/${page}.ts`);
+      consumerSnapshot.set(pageFile, readFileSync(pageFile, 'utf8'));
+    }
+    for (const [key, title] of Object.entries(consumerPages)) {
+      const pageFile = join(consumerCheckout, `src/content/${consumerLocale}/${key}.ts`);
+      const body = `export default ${JSON.stringify({
+        metadata: { title, updatedAt: '2026-10-25', seo: { title, description: `${title} copy` } },
+        content: `## ${title}\n\nConsumer content for ${key}.`,
+      })};\n`;
+      writeFileSync(pageFile, body);
+      consumerSnapshot.set(pageFile, body);
+    }
+    const consumerMessagesPath = join(
+      consumerCheckout,
+      `src/content/${consumerLocale}/messages.json`,
+    );
+    const consumerMsgs = structuredClone(sample);
+    consumerMsgs.footer.sections.navigation.builder = 'Configurator';
+    consumerMsgs.footer.sections.navigation['fixture-main'] = 'Consumer main';
+    consumerMsgs.footer.sections.navigation.constructor = 'Consumer constructor';
+    consumerMsgs.footer.sections.support['fixture-support'] = 'Consumer support';
+    const consumerMsgsText = JSON.stringify(consumerMsgs, null, 2);
+    writeFileSync(consumerMessagesPath, consumerMsgsText);
+    consumerSnapshot.set(consumerMessagesPath, consumerMsgsText);
+
+    isolatedFromConsumer = createFooterLabelsFixture(consumerCheckout);
+    setFooterOverrides(isolatedFromConsumer, {
+      navigation: {
+        'fixture-main': customPages['fixture-main'].label,
+        constructor: customPages.constructor.label,
+      },
+      support: {
+        'fixture-support': customPages['fixture-support'].label,
+      },
+    });
+    buildFixture(isolatedFromConsumer);
+    const { pathFor: consumerIsolatedPathFor } = await loadSite(isolatedFromConsumer, env);
+    for (const locale of fixtureLocales) {
+      const indexFile = join(consumerIsolatedPathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(isolatedFromConsumer, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'fixture-main')),
+        customPages['fixture-main'].label,
+      );
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'constructor')),
+        customPages.constructor.label,
+      );
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'fixture-support')),
+        customPages['fixture-support'].label,
+      );
+    }
+
+    setFooterOverrides(isolatedFromConsumer, {
+      navigation: { 'fixture-main': undefined, constructor: undefined },
+      support: { 'fixture-support': undefined },
+    });
+    buildFixture(isolatedFromConsumer);
+    for (const locale of fixtureLocales) {
+      const indexFile = join(consumerIsolatedPathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(isolatedFromConsumer, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'constructor')),
+        localeTitle(locale, 'constructor'),
+      );
+    }
+
+    for (const [filePath, expectedContent] of consumerSnapshot) {
+      assert.equal(
+        readFileSync(filePath, 'utf8'),
+        expectedContent,
+        `consumer file remains unchanged: ${filePath}`,
+      );
+    }
+  } finally {
+    if (isolatedFromConsumer) rmSync(isolatedFromConsumer, { recursive: true, force: true });
+    rmSync(consumerCheckout, { recursive: true, force: true });
   }
 });

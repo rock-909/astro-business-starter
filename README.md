@@ -24,13 +24,14 @@ npx playwright install chromium
 npm run verify
 ```
 
-`verify` 依次运行 ESLint、类型检查、测试构建、真实 workerd Action 测试和浏览器测试。只替换 Turnstile、Resend、Airtable、Upstash 与 GA 的外部边界，不替换应用 Action。**测试构建含公开 widget 测试配置，不得部署。**
+`verify` 依次运行格式检查、ESLint、类型检查、测试构建、真实 workerd Action 测试和浏览器测试。只替换 Turnstile、Resend、Airtable、Upstash 与 GA 的外部边界，不替换应用 Action。**测试构建含公开 widget 测试配置，不得部署。**
 
 已有 Chromium 时可指定 `CHROMIUM_PATH=/absolute/path/to/chromium npm run verify`。人名、邮箱、token 和 provider ID 都是合成测试数据。
 
 `build:test` 同时构建模板和 `tests/derived-site.mjs` 描述的派生站夹具（配置了联系方式、Logo、社交链接并改写了文案，去掉了西语、加了一个通用 About 页面和一个页头二级菜单，并对它单独运行 `astro check`），workerd 与浏览器测试对两份构建都运行；期望的页面、语言和文案从各自的 `src/site.ts` 与 messages 读取，所以派生站改文案、改页面、改语言不会让测试误报。浏览器测试使用本地 `127.0.0.1:4173`–`4176`（模板应用与控制服务、派生站应用与控制服务）；同一台机器并行运行多个工作副本时用 `TEST_PORT=<起始端口>` 整体移开。控制服务不进入应用构建。端口上已有服务时，本地默认直接报错而不复用，以免测到别的工作副本或旧构建；确认它服务当前构建后才可用 `PLAYWRIGHT_REUSE_EXISTING_SERVER=true` 复用。
 
 ```sh
+npm run format:check
 npm run lint
 npm run check
 npm run build:test
@@ -38,7 +39,7 @@ npm test
 npm run test:browser
 ```
 
-ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式只归 Prettier 管。代码格式由 Prettier 检查，不在 `verify` 内：`npm run format` 改写格式，`npm run format:check` 只检查；CI 在 `verify` 前运行后者。
+ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式只归 Prettier 管。`npm run format` 改写格式，`npm run format:check` 只检查（已包含在 `verify` 首位）。
 
 验证结果和明确未验证的范围见 [ACCEPTANCE.md](ACCEPTANCE.md)。
 
@@ -67,7 +68,7 @@ ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式�
   3. 导航文字默认用页面标题。`npm test` 会打开每个页面里的每个站内链接，没登记的页面在这里报 404。
 - **加页头二级菜单**：在 `src/site-routes.ts` 的 `navMenus` 里写分组和链接（已登记的页面，或新标签页打开的 https 外链），每种语言在 `messages.json` 的 `navigation.menus` 下写菜单名、分组名和外链文字；注释里有完整示例。宽屏是整宽面板，手机在抽屉里折叠展开。缺文字或链到没登记的页面时构建失败，`npm run readiness` 也会列出。
 - **去掉一种语言**（如西语）：删掉 `src/site-routes.ts` 里 `localeTable` 的 `es` 那一行，移走 `src/content/es/`，再从 `src/site-data.json` 的 `readiness.legalReviewed` 删掉 `es`（留着会被配置校验拒绝）。只剩一种语言时不显示语言切换，hreflang、og:locale 和 sitemap 只列剩下的语言，旧的 `/es/...` 网址返回 404。
-- **增加一种语言**：在 `localeTable` 加一行（`name` 是语言自己的名字，语言菜单里显示它；`ogLocale`），把 `src/content/en/` 复制成 `src/content/<代码>/` 并全部翻译，在 `legalReviewed` 加上这个语言。它的网址在 `/<代码>` 下。第一个语言是默认语言，不加前缀；文案类型以英文 `messages.json` 为准，如果去掉英语，要把 `src/site.ts` 里 `Messages` 的类型来源改成新的默认语言。
+- **增加一种语言**：在 `localeTable` 加一行（`name` 是语言自己的名字，语言菜单里显示它；`ogLocale`），把 `src/content/en/` 复制成 `src/content/<代码>/` 并全部翻译，在 `legalReviewed` 加上这个语言。它的网址在 `/<代码>` 下。第一个语言是默认语言，不加前缀；每种启用语言的 `messages.json` 都按 `src/site-schema.ts` 中的 `messagesSchema` 校验，去掉英语无需修改 `src/site.ts`。
 - **改主题色**：`src/styles/global.css` 的浅色、`[data-theme='dark']` 和系统深色三块一起改。`npm run test:browser` 会检查两个深色块一致，以及主要文字与背景在两种主题下对比度至少 4.5:1。
 - **定视觉方向**：设计规则、方向环节和审查清单见 [DESIGN.md](DESIGN.md) 指向的 `docs/design/`。
 

@@ -47,6 +47,8 @@
   --muted: var(--neutral-4);
   --muted-foreground: var(--neutral-11);
   --border: var(--neutral-6);
+  /* Interactive control border: >= 3:1 non-text contrast on page, card, popover, and muted surfaces. */
+  --control-border: oklch(0.6 0.007 248);
   /* The lightest grey that still passes 3:1 non-text contrast (3.23 on white, 3.05 on cards). */
   --input: oklch(0.65 0.006 248);
   --ring: var(--brand-11);
@@ -75,9 +77,12 @@
   --button-primary-bg: var(--brand-11);
   --button-primary-fg: var(--primary-foreground);
   --button-primary-hover-bg: var(--brand-12);
+  --button-primary-disabled-bg: var(--neutral-3);
+  --button-primary-disabled-fg: var(--neutral-11);
+  --button-primary-disabled-border: var(--neutral-7);
   /* Outline buttons are secondary actions: neutral text and a light grey border. */
   --button-outline-fg: var(--foreground);
-  --button-outline-border: var(--neutral-7);
+  --button-outline-border: var(--control-border);
   --button-outline-hover-bg: var(--muted);
   /* In-content links keep a grey underline as the non-colour cue; it turns foreground on hover. */
   --link-underline: color-mix(in oklab, var(--muted-foreground) 70%, transparent);
@@ -107,7 +112,6 @@
     'Source Han Sans SC', 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
     sans-serif;
   font-family: var(--font-sans), var(--font-chinese);
-  font-size: 16px;
   line-height: 1.5;
   background: var(--background);
   color: var(--foreground);
@@ -138,6 +142,8 @@
   --neutral-10: oklch(0.6 0.008 248);
   --neutral-11: oklch(0.64 0.008 248);
   --neutral-12: oklch(0.9328 0.0025 228.7857);
+  /* Interactive control border: >= 3:1 non-text contrast on page, popover, and muted surfaces. */
+  --control-border: oklch(0.55 0.007 248);
   /* Input boundary: 3.47:1 on the near-black page, 3.22:1 on cards. */
   --input: oklch(0.52 0.007 248);
   /* Cards, menus and the cookie card sit one step above the near-black page. */
@@ -148,6 +154,9 @@
   /* Dark primary buttons use the bright step 9 with near-black text. */
   --button-primary-bg: var(--brand-9);
   --button-primary-hover-bg: var(--brand-10);
+  --button-primary-disabled-bg: var(--neutral-4);
+  --button-primary-disabled-fg: oklch(0.84 0.006 248);
+  --button-primary-disabled-border: var(--neutral-8);
   --success-muted: oklch(0.22 0.03 155);
   --success-border: oklch(0.34 0.05 155);
   --success-foreground: oklch(0.82 0.08 155);
@@ -185,6 +194,8 @@
     --neutral-10: oklch(0.6 0.008 248);
     --neutral-11: oklch(0.64 0.008 248);
     --neutral-12: oklch(0.9328 0.0025 228.7857);
+    /* Interactive control border: >= 3:1 non-text contrast on page, popover, and muted surfaces. */
+    --control-border: oklch(0.55 0.007 248);
     /* Input boundary: 3.47:1 on the near-black page, 3.22:1 on cards. */
     --input: oklch(0.52 0.007 248);
     /* Cards, menus and the cookie card sit one step above the near-black page. */
@@ -195,6 +206,9 @@
     /* Dark primary buttons use the bright step 9 with near-black text. */
     --button-primary-bg: var(--brand-9);
     --button-primary-hover-bg: var(--brand-10);
+    --button-primary-disabled-bg: var(--neutral-4);
+    --button-primary-disabled-fg: oklch(0.84 0.006 248);
+    --button-primary-disabled-border: var(--neutral-8);
     --success-muted: oklch(0.22 0.03 155);
     --success-border: oklch(0.34 0.05 155);
     --success-foreground: oklch(0.82 0.08 155);
@@ -207,8 +221,11 @@
   }
 }
 @media (prefers-contrast: more) {
-  :root {
+  :root,
+  :root[data-theme='dark'],
+  :root:not([data-theme='light']):not([data-theme='dark']) {
     --border: var(--neutral-9);
+    --control-border: var(--foreground);
     --ring: var(--brand-12);
   }
 }
@@ -333,7 +350,7 @@ html:not([data-js]) :is([data-open-consent-item], [data-theme-switcher]) {
   padding: 8px 16px;
   background: var(--background);
   color: var(--foreground);
-  border: 2px solid var(--border);
+  border: 2px solid var(--control-border);
   border-radius: 4px;
   transform: translateY(-200%);
 }
@@ -344,7 +361,7 @@ html:not([data-js]) :is([data-open-consent-item], [data-theme-switcher]) {
   display: flex;
   align-items: center;
   gap: 12px;
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 650;
   letter-spacing: -0.025em;
 }
@@ -406,6 +423,9 @@ html {
   height: 32px;
   filter: var(--logo-filter);
 }
+.site-header .brand img[data-invert-in-dark='false'] {
+  filter: none;
+}
 .header-nav {
   grid-column: 2;
   display: none;
@@ -438,21 +458,30 @@ html {
   gap: 8px;
   min-width: 0;
 }
-/* Top-level items: grey, the current page and the hovered or open item in foreground,
-   never underlined. Hovering or opening another item turns the current one grey. */
+/* Top-level items: grey, the current page and the hovered or open item in foreground.
+   The current page keeps a 2px bottom underline and semibold weight even when another
+   item is hovered or expanded (WCAG 1.4.1 / 1.4.11). */
 .header-nav-item {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 32px;
+  height: var(--control-height-sm);
   padding: 0 12px;
   border: 0;
   border-radius: var(--control-radius);
   background: none;
   color: var(--muted-foreground);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 500;
   white-space: nowrap;
+}
+.header-nav-item[aria-current='page'] {
+  font-weight: 600;
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: currentColor;
+  text-underline-offset: 6px;
+  text-decoration-skip-ink: none;
 }
 .header-nav-item:is([aria-current='page'], [aria-expanded='true']),
 [data-header-nav] > li:hover > .header-nav-item {
@@ -529,7 +558,7 @@ summary::-webkit-details-marker {
 }
 .nav-group-heading {
   color: var(--muted-foreground);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 .nav-group ul {
   display: flex;
@@ -542,8 +571,8 @@ summary::-webkit-details-marker {
   gap: 4px;
   border-radius: 2px;
   color: var(--foreground);
-  font-size: 20px;
-  line-height: 32px;
+  font-size: 1.25rem;
+  line-height: 2rem;
 }
 /* Hover draws a thin light line under the text only, never under the ↗. */
 .nav-sub-link > span:first-child {
@@ -553,12 +582,21 @@ summary::-webkit-details-marker {
 .nav-sub-link:hover > span:first-child {
   text-decoration-color: var(--nav-link-underline);
 }
+.nav-sub-link[aria-current='page'] {
+  font-weight: 600;
+}
+.nav-sub-link[aria-current='page'] > span:first-child {
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: currentColor;
+  text-decoration-skip-ink: none;
+}
 /* Language menu: a globe button with a rounded list; the current language has a check. */
 .language-menu {
   position: relative;
   display: none;
   align-items: center;
-  height: 40px;
+  height: var(--control-height);
 }
 .language-menu > summary {
   gap: 6px;
@@ -603,7 +641,7 @@ summary::-webkit-details-marker {
   padding: 8px 12px;
   border-radius: 6px;
   color: var(--muted-foreground);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 500;
 }
 .language-option .icon {
@@ -666,12 +704,19 @@ summary::-webkit-details-marker {
   padding: 0 12px;
   border-radius: var(--control-radius);
   color: var(--muted-foreground);
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 500;
 }
 .mobile-nav-item:is(:hover, [aria-current='page']),
 details[open] > .mobile-nav-item {
   color: var(--foreground);
+}
+.mobile-nav-item[aria-current='page'] {
+  padding-left: 9px;
+  border-left: 3px solid currentColor;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  font-weight: 600;
 }
 .mobile-group-body {
   display: flex;
@@ -682,7 +727,7 @@ details[open] > .mobile-nav-item {
 .mobile-group-heading {
   margin-bottom: 8px;
   color: var(--muted-foreground);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 500;
 }
 .mobile-group-body ul {
@@ -698,15 +743,34 @@ details[open] > .mobile-nav-item {
   padding: 0 12px;
   border-radius: var(--control-radius);
   color: var(--foreground);
-  font-size: 16px;
+  font-size: 1rem;
+}
+.mobile-sub-link[aria-current='page'] {
+  padding-left: 9px;
+  border-left: 3px solid currentColor;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  font-weight: 600;
+}
+/* Placed after all navigation current-page rules so CanvasText is not overridden in the cascade. */
+@media (forced-colors: active) {
+  .header-nav-item[aria-current='page'],
+  .nav-sub-link[aria-current='page'] > span:first-child {
+    text-decoration-color: CanvasText;
+  }
+  .mobile-nav-item[aria-current='page'],
+  .mobile-sub-link[aria-current='page'] {
+    border-left-color: CanvasText;
+  }
 }
 .mobile-cta {
   padding-top: 12px;
 }
 .mobile-cta .button {
   width: 100%;
-  height: 44px;
-  font-size: 16px;
+  height: auto;
+  min-height: 2.75rem;
+  font-size: 1rem;
 }
 .mobile-language {
   /* 16px plus the 4px the reference site's stacked navigation adds between blocks. */
@@ -733,7 +797,7 @@ details[open] > .mobile-nav-item {
   padding: 0 12px 0 36px;
   border-radius: var(--control-radius);
   color: var(--muted-foreground);
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 500;
 }
 .mobile-language-option:is(:hover, :focus-visible, [aria-current='true']) {
@@ -809,11 +873,11 @@ html.drawer-open {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 40px;
+  min-height: var(--control-height);
 }
 .drawer-title {
   overflow: hidden;
-  font-size: 16px;
+  font-size: 1rem;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -852,29 +916,29 @@ h2 {
 }
 /* Page title and section scale from the reference site: 32/36px and 24/28px, semibold. */
 h1 {
-  font-size: 32px;
+  font-size: 2rem;
   line-height: 1.25;
   font-weight: 600;
   margin-bottom: 16px;
   max-width: 850px;
 }
 h2 {
-  font-size: 24px;
+  font-size: 1.5rem;
   line-height: 1.25;
   letter-spacing: -0.025em;
   font-weight: 600;
 }
 h3 {
-  font-size: 18px;
+  font-size: 1.125rem;
   line-height: 1.55;
   font-weight: 600;
 }
 @media (min-width: 768px) {
   h1 {
-    font-size: 36px;
+    font-size: 2.25rem;
   }
   h2 {
-    font-size: 28px;
+    font-size: 1.75rem;
   }
 }
 p {
@@ -896,8 +960,8 @@ p {
   color: var(--button-primary-fg);
   border: 0;
   border-radius: var(--button-radius);
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -924,7 +988,10 @@ p {
   scale: 0.98;
 }
 .button:disabled {
-  pointer-events: none;
+  opacity: 1;
+  background: var(--button-primary-disabled-bg);
+  color: var(--button-primary-disabled-fg);
+  border: 1px solid var(--button-primary-disabled-border);
 }
 .button.small {
   height: var(--button-height-sm);
@@ -952,8 +1019,8 @@ p {
 }
 .footer-title {
   margin: 0;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   font-weight: 500;
   letter-spacing: normal;
   color: var(--foreground);
@@ -979,8 +1046,8 @@ p {
   gap: 8px;
   margin: 0;
   padding: 4px 0;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   color: var(--muted-foreground);
 }
 .footer-contact p .icon {
@@ -1011,8 +1078,8 @@ p {
   border: 0;
   border-radius: 6px;
   background: none;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   text-align: left;
   color: var(--muted-foreground);
 }
@@ -1031,8 +1098,8 @@ p {
 }
 .footer-bottom p {
   margin: 0;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   color: var(--muted-foreground);
 }
 @media (min-width: 640px) {
@@ -1046,22 +1113,24 @@ p {
     justify-content: space-between;
   }
 }
-/* Theme switcher: three 24px icon buttons in a rounded group; the chosen one is raised, the
+/* Theme switcher: three 40px icon buttons in a rounded group; the chosen one is raised, the
    others a step lighter than the footer links and foreground on hover. */
 .theme-switcher {
   display: flex;
   align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border: 1px solid var(--control-border);
   border-radius: 9999px;
-  box-shadow: 0 0 0 1px var(--border);
 }
 .theme-switcher button {
   display: flex;
-  width: 24px;
-  height: 24px;
+  width: 40px;
+  height: 40px;
   align-items: center;
   justify-content: center;
   padding: 0;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 9999px;
   background: transparent;
   color: var(--theme-switch-icon);
@@ -1072,9 +1141,8 @@ p {
 .theme-switcher button[aria-pressed='true'] {
   background: var(--popover);
   color: var(--foreground);
-  box-shadow:
-    0 0 0 1px var(--border),
-    var(--shadow-xs);
+  border-color: var(--foreground);
+  box-shadow: var(--shadow-xs);
 }
 /* Cookie card: full width on the bottom edge of a phone with a top border only; a floating
    480px card from 640px (bottom right), at the bottom left from 1024px. */
@@ -1100,15 +1168,15 @@ html[data-consent-pending] .cookie-banner[hidden] {
   color: var(--popover-foreground);
   border-top: 1px solid var(--border);
   box-shadow: var(--shadow);
-  /* Short viewports (400% zoom, landscape phones) scroll inside the card instead of cutting it off. */
-  max-height: 100dvh;
+  /* Cap the sticky card below half the viewport so focused controls stay clear of both bars. */
+  max-height: 45dvh;
   overflow-y: auto;
   animation: overlay-enter 200ms var(--ease-out-strong);
 }
 .cookie-banner p {
   margin: 0;
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
   color: var(--muted-foreground);
 }
 .cookie-actions {
@@ -1116,10 +1184,6 @@ html[data-consent-pending] .cookie-banner[hidden] {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 16px;
-}
-/* Customize is last in the DOM (next to its options) but shown first. */
-.cookie-customize {
-  order: -1;
 }
 /* Reject and allow are equally easy: two equal columns at least as wide as the longer label. */
 .cookie-decisions {
@@ -1147,7 +1211,7 @@ html[data-consent-pending] .cookie-banner[hidden] {
   align-items: center;
   gap: 8px;
   min-height: 44px;
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 input[type='checkbox'] {
   width: 16px;
@@ -1160,8 +1224,8 @@ input[type='checkbox'] {
   background: var(--warning-muted);
   color: var(--warning-foreground);
   border-bottom: 1px solid var(--warning-border);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
 }
 .experiment-strip p {
   margin-block: 0;
@@ -1184,7 +1248,7 @@ input[type='checkbox'] {
 .page-description {
   max-width: 672px;
   margin: 0;
-  font-size: 16px;
+  font-size: 1rem;
   line-height: 1.625;
   color: var(--muted-foreground);
   text-wrap: pretty;
@@ -1236,8 +1300,8 @@ input[type='checkbox'] {
 }
 /* Body copy: 16px grey paragraphs at 72ch, foreground headings and emphasis. */
 .prose {
-  font-size: 16px;
-  line-height: 28px;
+  font-size: 1rem;
+  line-height: 1.75rem;
   color: var(--muted-foreground);
   overflow-wrap: anywhere;
 }
@@ -1261,8 +1325,8 @@ input[type='checkbox'] {
 }
 .prose h3 {
   margin: 24px 0 0;
-  font-size: 18px;
-  line-height: 28px;
+  font-size: 1.125rem;
+  line-height: 1.75rem;
 }
 .prose h2,
 .prose h3 {
@@ -1280,8 +1344,8 @@ input[type='checkbox'] {
 .content-table table {
   border-collapse: collapse;
   width: 100%;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
 }
 .content-table th,
 .content-table td {
@@ -1308,13 +1372,13 @@ input[type='checkbox'] {
   border-radius: var(--card-radius);
   background: var(--card);
   color: var(--card-foreground);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 .content-toc h2 {
   margin: 0 0 12px;
   color: var(--muted-foreground);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   font-weight: 600;
   letter-spacing: 0.025em;
   text-transform: uppercase;
@@ -1325,22 +1389,25 @@ input[type='checkbox'] {
   list-style: none;
 }
 .content-toc li + li {
-  margin-top: 8px;
+  margin-top: 2px;
 }
 .content-toc a {
-  display: inline-flex;
-  border-radius: 2px;
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 4px;
+  border-radius: 6px;
   color: var(--muted-foreground);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
 }
 .content-toc a:is(:hover, :active) {
   color: var(--foreground);
 }
 @media (min-width: 640px) {
   .content-toc a {
-    font-size: 14px;
-    line-height: 20px;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
   }
 }
 @media (min-width: 1024px) {
@@ -1349,6 +1416,9 @@ input[type='checkbox'] {
   }
   .static-content.has-toc .content-toc {
     order: 1;
+  }
+  .content-toc a {
+    min-height: 40px;
   }
 }
 /* Page FAQ: every answer visible, no accordion. */
@@ -1361,27 +1431,27 @@ input[type='checkbox'] {
 }
 .page-faq h3 {
   margin: 24px 0 0;
-  font-size: 18px;
-  line-height: 28px;
+  font-size: 1.125rem;
+  line-height: 1.75rem;
 }
 .page-faq p {
   max-width: 72ch;
   margin: 8px 0 0;
-  font-size: 16px;
-  line-height: 28px;
+  font-size: 1rem;
+  line-height: 1.75rem;
   color: var(--muted-foreground);
   white-space: pre-line;
 }
 @media (min-width: 768px) {
   .page-faq h2 {
-    font-size: 28px;
+    font-size: 1.75rem;
   }
 }
 /* Contact details: a small heading and the configured links, nothing else. */
 .contact-methods {
   margin-top: 24px;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
 }
 .contact-methods h2 {
   margin: 0 0 12px;
@@ -1425,12 +1495,12 @@ input[type='checkbox'] {
 .field label {
   display: block;
   margin-bottom: 8px;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   color: var(--foreground);
 }
 .optional {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--muted-foreground);
 }
 input:not([type='checkbox']),
@@ -1444,13 +1514,13 @@ select {
   border-radius: var(--control-radius);
   background: var(--background);
   color: var(--foreground);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 textarea {
   display: block;
   height: auto;
   padding-block: 8px;
-  line-height: 24px;
+  line-height: 1.5rem;
   resize: vertical;
 }
 input[aria-invalid='true'],
@@ -1460,11 +1530,37 @@ textarea[aria-invalid='true'] {
 .field-hint,
 .field-error {
   margin: 8px 0 0;
-  font-size: 12px;
-  line-height: 20px;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
 }
 .field-hint {
   color: var(--muted-foreground);
+}
+.field-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+  margin-top: 8px;
+}
+.field-meta .field-hint {
+  margin: 0;
+  min-width: 0;
+}
+.field-counter {
+  margin: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+.field-counter[data-tone='warning'] {
+  color: var(--warning-foreground);
+}
+.field-counter[data-tone='error'] {
+  color: var(--error-foreground);
 }
 .field-error {
   color: var(--error-foreground);
@@ -1478,14 +1574,17 @@ textarea[aria-invalid='true'] {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-/* Nothing to show (no widget slot content, no note): no gap either. */
-[data-inquiry-form] > .verification:has([data-turnstile]:empty):has(p:empty) {
+/* Nothing to show (no widget slot content, no note, no recovery): no gap either. */
+[data-inquiry-form]
+  > .verification:has([data-turnstile]:empty):has([data-verification-status]:empty):not(
+    :has([data-turnstile-recovery]:not([hidden]))
+  ) {
   margin-top: 0;
 }
 .verification p {
   margin: 0;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   color: var(--muted-foreground);
 }
 .verification p:not(:empty) {
@@ -1501,6 +1600,25 @@ textarea[aria-invalid='true'] {
 .verification p[data-tone='warning'] {
   color: var(--warning-foreground);
 }
+.verification-recovery {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 12px;
+}
+.verification-retry {
+  min-height: 44px;
+  height: auto;
+  max-width: 100%;
+  padding: 10px 16px;
+  white-space: normal;
+  text-align: center;
+}
+.verification .verification-fallback {
+  margin-top: 0;
+  overflow-wrap: anywhere;
+}
 /* Status callouts in four tones; the Done:/Error: prefix keeps the outcome readable without colour. */
 .form-status:not(:empty) {
   padding: 16px;
@@ -1508,8 +1626,8 @@ textarea[aria-invalid='true'] {
   border-radius: var(--control-radius);
   background: var(--info-muted);
   color: var(--info-foreground);
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   overflow-wrap: anywhere;
 }
 .form-status strong {
@@ -1530,14 +1648,10 @@ textarea[aria-invalid='true'] {
   background: var(--error-muted);
   color: var(--error-foreground);
 }
-/* The status box takes focus to be read out; its tone border already frames it. */
-.form-status:focus-visible {
-  outline: none;
-}
 [data-inquiry-form] > .privacy-notice {
   margin: 20px 0 0;
-  font-size: 12px;
-  line-height: 20px;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
   color: var(--muted-foreground);
 }
 /* No-JS and mailbox notes: quiet cards like the reference site's static fallback. */
@@ -1548,8 +1662,8 @@ textarea[aria-invalid='true'] {
   border-radius: var(--card-radius);
   background: var(--card);
   color: var(--muted-foreground);
-  font-size: 14px;
-  line-height: 24px;
+  font-size: 0.875rem;
+  line-height: 1.5rem;
 }
 .inquiry > .fallback {
   margin: 24px 0 0;
@@ -1578,8 +1692,7 @@ textarea[aria-invalid='true'] {
     align-self: flex-end;
     bottom: 20px;
     margin: 4px 20px 20px;
-    width: 480px;
-    max-height: calc(100dvh - 40px);
+    width: min(30rem, calc(100% - 40px));
     gap: 12px;
     padding: 16px;
     border: 1px solid var(--border);
@@ -1594,11 +1707,42 @@ textarea[aria-invalid='true'] {
   }
   .cookie-customize[aria-expanded='true'] {
     background: var(--muted);
+    border-color: var(--foreground);
+  }
+}
+@media (forced-colors: active) {
+  .theme-switcher {
+    border-color: ButtonBorder;
+  }
+  .theme-switcher button[aria-pressed='true'] {
+    background: SelectedItem;
+    color: SelectedItemText;
+    border-color: SelectedItem;
+  }
+  .cookie-customize[aria-expanded='true'] {
+    border-color: Highlight;
   }
 }
 @media (min-width: 1024px) {
   .cookie-banner {
     align-self: flex-start;
+  }
+}
+/* Short viewports (400% zoom, landscape phones): keep header and cookie card in normal flow so
+   focused controls are never obscured by stacked sticky bars (WCAG 2.4.11 / F110). */
+@media (max-height: 480px) {
+  html,
+  html:has([data-cookie-banner]:not([hidden])) {
+    scroll-padding-top: 0;
+    scroll-padding-bottom: 0;
+  }
+  .site-header,
+  .cookie-banner {
+    position: static;
+  }
+  .cookie-banner {
+    max-height: none;
+    overflow-y: visible;
   }
 }
 /* Language suggestion: a quiet full-width bar above the header, in the page flow like the
@@ -1616,23 +1760,29 @@ textarea[aria-invalid='true'] {
   gap: 8px;
   max-width: 1080px;
   margin-inline: auto;
-  padding: 6px 12px 6px 24px;
+  padding: 6px 24px;
 }
 .language-suggestion p {
   flex: 1;
   min-width: 0;
   margin: 0;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
 }
 .language-suggestion .text-link {
   white-space: nowrap;
 }
 .language-suggestion .button.ghost {
-  width: 32px;
-  height: 32px;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
   padding: 0;
   color: var(--muted-foreground);
+}
+@media (min-width: 1024px) {
+  .language-suggestion-inner {
+    padding-block: 2px;
+  }
 }
 /* Overlays fade in and rise 0.5rem (with reduced motion they only fade, see below). */
 @keyframes overlay-enter {
@@ -1655,19 +1805,19 @@ textarea[aria-invalid='true'] {
 }
 .not-found-code {
   margin: 0;
-  font-size: 60px;
+  font-size: 3.75rem;
   line-height: 1;
   font-weight: 700;
   color: var(--muted-foreground);
 }
 .not-found-text h1 {
   margin: 0 0 12px;
-  font-size: 24px;
-  line-height: 32px;
+  font-size: 1.5rem;
+  line-height: 2rem;
 }
 .not-found-text p {
   margin: 0;
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1.625;
   color: var(--muted-foreground);
 }
@@ -1692,6 +1842,9 @@ textarea[aria-invalid='true'] {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+  .button:not(:disabled):active {
+    scale: none;
   }
   /* Short fades stay; only the movement goes: the drawer no longer slides and overlays
      no longer rise. */

@@ -40,13 +40,7 @@ const tocLabel = messages(locale).legal.tableOfContents;
       if (block.kind === 'paragraph')
         return (
           <p>
-            {block.emphasized ? (
-              <strong>
-                <InlineMarkdown text={block.text} locale={locale} />
-              </strong>
-            ) : (
-              <InlineMarkdown text={block.text} locale={locale} />
-            )}
+            <InlineMarkdown text={block.text} locale={locale} />
           </p>
         );
       if (block.kind === 'list') {

@@ -52,8 +52,7 @@
   "navigation": {
     "home": "Home",
     "contactSales": "Start an inquiry",
-    "language": "Languages",
-    "siteDescription": "A neutral Inquiry site reference."
+    "language": "Languages"
   },
   "footer": {
     "columns": {
@@ -93,12 +92,22 @@
       "email": "Email address",
       "message": "Message",
       "messageHint": "Share your requirement, timing, market or any useful context.",
+      "messageCounter": "{count} / {max}",
       "submit": "Send inquiry",
       "submitting": "Sending…",
+      "submitHelper": {
+        "verificationLoading": "Waiting for security verification to load.",
+        "verificationRequired": "Complete security verification to enable sending.",
+        "verificationExpired": "Complete security verification again to enable sending.",
+        "verificationUnavailable": "Security verification is unavailable right now.",
+        "submitting": "Sending your inquiry…",
+        "cooldown": "Wait about a minute before sending another inquiry."
+      },
       "success": "Received. The team can review your inquiry and respond with the next useful step or the details still needed.",
       "referenceLabel": "Reference",
       "statusPrefix": {
         "success": "Done:",
+        "warning": "Notice:",
         "error": "Error:"
       },
       "privacyNotice": "By submitting this form, you agree to our {privacy} and {terms}.",
@@ -107,8 +116,9 @@
       "contactAriaLabel": "Contact inquiry",
       "turnstile": {
         "loading": "Loading security check…",
-        "unavailable": "Security verification is temporarily unavailable. Try again in a few minutes, or email us at the address on this page.",
-        "loadFailed": "Security check did not load. Reload the page, or email us at the address on this page.",
+        "unavailable": "Security verification is temporarily unavailable. Retry loading the security check or try again in a few minutes.",
+        "loadFailed": "Security check did not load. Retry loading the security check or reload the page.",
+        "retry": "Retry security check",
         "expired": "Security verification expired. Please complete it again.",
         "rescueAfterEmail": "Include your requirement and contact details."
       },
@@ -134,6 +144,7 @@
       },
       "website": "Website",
       "unknown": "We could not confirm the result. Your inquiry may have been received. Your details are kept below; retrying may create a duplicate. You can retry with a new verification, or if you don't hear back, email us at the address on this page.",
+      "unknownNoEmail": "We could not confirm the result. Your inquiry may have been received. Your details are kept below; retrying may create a duplicate. You can retry with a new verification.",
       "localePending": "Wait for the inquiry result before switching language.",
       "localeStorageUnavailable": "Your browser cannot preserve this draft across a language change. Copy or clear your details before switching."
     }

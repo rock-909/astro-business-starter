@@ -1,14 +1,11 @@
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { resolve, sep } from 'node:path';
 import { readFileSync, readdirSync } from 'node:fs';
+import { defaultLocale } from '../src/site-routes.ts';
 const require = createRequire(import.meta.url);
 // Use the EXACT Miniflare/workerd shipped by the pinned Wrangler/adapter, not a
-// second, older simulator. This supported conversion bridges Miniflare 5's API.
-const {
-  Miniflare,
-  convertV4MiniflareOptions,
-  Response: MFResponse,
-} = createRequire(require.resolve('wrangler'))('miniflare');
+// second, older simulator.
+const { Miniflare, Response: MFResponse } = createRequire(require.resolve('wrangler'))('miniflare');
 
 export const fixtureEnv = {
   APP_ENV: 'test',
@@ -56,28 +53,32 @@ export async function startHarness({
   // not a hand-copied one, so bindings, limits and asset options match; unset asset
   // options keep Cloudflare's defaults.
   const deployed = JSON.parse(readFileSync(resolve(server, 'wrangler.json'), 'utf8'));
-  const ratelimits = Object.fromEntries(
-    deployed.ratelimits.map(({ name, namespace_id, simple }) => [
-      name,
-      {
-        namespace_id,
-        simple: { ...simple, limit: nativeLimit === 'deployed' ? simple.limit : nativeLimit },
-      },
-    ]),
-  );
-  const state = defaultState();
-  const mf = new Miniflare(
-    convertV4MiniflareOptions({
-      name: 'astro-business-starter-test',
-      modulesRoot: server,
-      modules: [
+  const env = {
+    ...Object.fromEntries(
+      Object.entries({ ...fixtureEnv, ...bindings }).map(([name, value]) => [
+        name,
+        typeof value === 'string' ? { type: 'text', value } : { type: 'json', value },
+      ]),
+    ),
+    ...Object.fromEntries(
+      deployed.ratelimits.map(({ name, namespace_id, simple }) => [
+        name,
         {
-          type: 'ESModule',
-          path: resolve(server, 'test-transport.mjs'),
-          // Node fetch refuses mismatched Content-Length. Set it inside workerd,
-          // then invoke the unchanged generated entry and registered Action.
-          // This virtual module exists only in the test harness, never the build.
-          contents: `
+          type: 'rate-limit',
+          namespace: namespace_id,
+          simple: { ...simple, limit: nativeLimit === 'deployed' ? simple.limit : nativeLimit },
+        },
+      ]),
+    ),
+    ASSETS: { type: 'assets' },
+  };
+  const modules = {
+    'test-transport.mjs': {
+      type: 'esm',
+      // Node fetch refuses mismatched Content-Length. Set it inside workerd,
+      // then invoke the unchanged generated entry and registered Action.
+      // This virtual module exists only in the test harness, never the build.
+      contents: `
           import app from './entry.mjs';
           export default { async fetch(request, env, context) {
             if (request.headers.has('x-test-content-length')) {
@@ -89,107 +90,162 @@ export async function startHarness({
             // Makes a platform API throw a plain Error so the unchanged handler
             // meets an unexpected (non-ActionError) exception.
             const fault = request.headers.get('x-test-platform-fault');
-            if (!fault) return app.fetch(request, env, context);
+            const fetchFault = request.headers.get('x-test-fetch-fault');
+            if (!fault && !fetchFault) return app.fetch(request, env, context);
             const getRandomValues = crypto.getRandomValues;
-            crypto.getRandomValues = () => { throw new Error(fault); };
+            const origFetch = globalThis.fetch;
+            if (fault) {
+              crypto.getRandomValues = () => { throw new Error(fault); };
+            }
+            if (fetchFault) {
+              globalThis.fetch = (input, init) => {
+                const target = typeof input === 'string' ? input : input?.url || '';
+                if (/api\\.(resend|airtable)\\.com/.test(target)) {
+                  return Promise.reject(new TypeError(fetchFault));
+                }
+                return origFetch(input, init);
+              };
+            }
             try {
               return await app.fetch(request, env, context);
             } finally {
               crypto.getRandomValues = getRandomValues;
+              globalThis.fetch = origFetch;
             }
           }};
         `,
+    },
+    ...Object.fromEntries(
+      readdirSync(server, { recursive: true })
+        .filter((path) => path.endsWith('.mjs') && !path.startsWith('.'))
+        .map((path) => [
+          path.split(sep).join('/'),
+          { type: 'esm', contents: readFileSync(resolve(server, path), 'utf8') },
+        ]),
+    ),
+  };
+  const state = defaultState();
+  const mf = new Miniflare({
+    host: '127.0.0.1',
+    port,
+    cf: false,
+    enableDevRegistry: false,
+    // Worker console lines, for asserting log categories (never buyer data).
+    handleStructuredLogs: ({ level, message }) => state.logs.push({ level, message }),
+    workers: [
+      {
+        config: {
+          name: 'astro-business-starter-test',
+          compatibilityDate: deployed.compatibility_date,
+          compatibilityFlags: deployed.compatibility_flags,
+          manifest: {
+            mainModule: 'test-transport.mjs',
+            modulesRoot: server,
+            modules,
+          },
+          env,
+          assets: {
+            directory: resolve(root, 'dist/client'),
+            hasUserWorker: true,
+            htmlHandling: deployed.assets?.html_handling ?? 'auto-trailing-slash',
+            notFoundHandling: deployed.assets?.not_found_handling ?? 'none',
+          },
         },
-        ...readdirSync(server, { recursive: true })
-          .filter((path) => path.endsWith('.mjs') && !path.startsWith('.'))
-          .map((path) => ({
-            type: 'ESModule',
-            path: resolve(server, path),
-          })),
-      ],
-      compatibilityDate: deployed.compatibility_date,
-      compatibilityFlags: deployed.compatibility_flags,
-      host: '127.0.0.1',
-      port,
-      cf: false,
-      bindings: { ...fixtureEnv, ...bindings },
-      ratelimits,
-      // Worker console lines, for asserting log categories (never buyer data).
-      handleStructuredLogs: ({ level, message }) => state.logs.push({ level, message }),
-      assets: {
-        directory: resolve(root, 'dist/client'),
-        binding: 'ASSETS',
-        routerConfig: { has_user_worker: true },
-        assetConfig: {
-          html_handling: deployed.assets?.html_handling ?? 'auto-trailing-slash',
-          not_found_handling: deployed.assets?.not_found_handling ?? 'none',
+        dev: {
+          outboundService: {
+            type: 'fetcher',
+            handler: async (request) => {
+              const url = new URL(request.url);
+              const raw = await request.text();
+              const call = {
+                url: request.url,
+                method: request.method,
+                headers: Object.fromEntries(request.headers),
+                body: raw,
+                at: Date.now(),
+              };
+              state.calls.push(call);
+              if (url.origin === 'https://rate-limit.invalid' && url.pathname === '/multi-exec') {
+                if (state.rate === 'throw') throw new Error('fixture boundary unavailable');
+                if (state.rate === 'malformed') return json({ bad: true });
+                return json([
+                  { result: state.rateCount },
+                  { result: 1 },
+                  { result: state.rateTtl },
+                ]);
+              }
+              if (
+                url.origin === 'https://challenges.cloudflare.com' &&
+                url.pathname === '/turnstile/v0/siteverify'
+              ) {
+                if (state.turnstile === 'throw') throw new Error('fixture boundary unavailable');
+                if (state.turnstile === 'malformed') return new MFResponse('bad json');
+                if (state.turnstile === 'reject')
+                  return json({
+                    success: false,
+                    'error-codes': ['invalid-input-response'],
+                  });
+                if (state.turnstile === 'unavailable')
+                  return json({ success: false, 'error-codes': ['internal-error'] });
+                return json({
+                  success: true,
+                  ...(state.turnstile !== 'missing-host'
+                    ? {
+                        hostname:
+                          state.turnstile === 'wrong-host' ? 'attacker.invalid' : 'example.invalid',
+                      }
+                    : {}),
+                  ...(state.turnstile !== 'missing-action'
+                    ? {
+                        action:
+                          state.turnstile === 'wrong-action' ? 'other_action' : 'product_inquiry',
+                      }
+                    : {}),
+                });
+              }
+              const provider =
+                url.origin === 'https://api.resend.com' && url.pathname === '/emails'
+                  ? 'email'
+                  : url.origin === 'https://api.airtable.com' &&
+                      url.pathname === '/v0/appFixture/Leads'
+                    ? 'airtable'
+                    : null;
+              if (!provider) throw new Error('Unexpected outbound request blocked by test harness');
+              if (state.onDelivery) await state.onDelivery(provider);
+              if (state.delay) await new Promise((resolve) => setTimeout(resolve, state.delay));
+              if (state[provider] === 'throw')
+                throw new Error('fixture response lost after acceptance');
+              if (state[provider] === 'redirect')
+                return new MFResponse('', {
+                  status: 302,
+                  headers: { location: 'https://redirect.invalid/steal-token' },
+                });
+              if (state[provider] === 'reject') return json({ error: 'rejected' }, 503);
+              if (state[provider] === 'reject-sensitive')
+                return new MFResponse(
+                  `Unauthorized token=${provider === 'email' ? fixtureEnv.RESEND_API_KEY : fixtureEnv.AIRTABLE_API_KEY} email=secret.buyer@example.com`,
+                  { status: 401, headers: { 'content-type': 'text/plain' } },
+                );
+              if (state[provider] === 'malformed-json')
+                return new MFResponse(
+                  `<html>provider raw html ${provider === 'email' ? fixtureEnv.RESEND_API_KEY : fixtureEnv.AIRTABLE_API_KEY}</html>`,
+                  { status: 200, headers: { 'content-type': 'text/html' } },
+                );
+              if (state[provider] === 'missing-id')
+                return json(provider === 'email' ? {} : { records: [{}] });
+              if (state[provider] === 'blank-id')
+                return json(provider === 'email' ? { id: ' ' } : { records: [{ id: ' ' }] });
+              return json(
+                provider === 'email'
+                  ? { id: 'fixture-email-id' }
+                  : { records: [{ id: 'recFixture' }] },
+              );
+            },
+          },
         },
       },
-      outboundService: async (request) => {
-        const url = new URL(request.url);
-        const raw = await request.text();
-        const call = {
-          url: request.url,
-          method: request.method,
-          headers: Object.fromEntries(request.headers),
-          body: raw,
-          at: Date.now(),
-        };
-        state.calls.push(call);
-        if (url.origin === 'https://rate-limit.invalid' && url.pathname === '/multi-exec') {
-          if (state.rate === 'throw') throw new Error('fixture boundary unavailable');
-          if (state.rate === 'malformed') return json({ bad: true });
-          return json([{ result: state.rateCount }, { result: 1 }, { result: state.rateTtl }]);
-        }
-        if (
-          url.origin === 'https://challenges.cloudflare.com' &&
-          url.pathname === '/turnstile/v0/siteverify'
-        ) {
-          if (state.turnstile === 'throw') throw new Error('fixture boundary unavailable');
-          if (state.turnstile === 'malformed') return new MFResponse('bad json');
-          if (state.turnstile === 'reject')
-            return json({
-              success: false,
-              'error-codes': ['invalid-input-response'],
-            });
-          if (state.turnstile === 'unavailable')
-            return json({ success: false, 'error-codes': ['internal-error'] });
-          return json({
-            success: true,
-            ...(state.turnstile !== 'missing-host'
-              ? {
-                  hostname:
-                    state.turnstile === 'wrong-host' ? 'attacker.invalid' : 'example.invalid',
-                }
-              : {}),
-            ...(state.turnstile !== 'missing-action'
-              ? {
-                  action: state.turnstile === 'wrong-action' ? 'other_action' : 'product_inquiry',
-                }
-              : {}),
-          });
-        }
-        const provider =
-          url.origin === 'https://api.resend.com' && url.pathname === '/emails'
-            ? 'email'
-            : url.origin === 'https://api.airtable.com' && url.pathname === '/v0/appFixture/Leads'
-              ? 'airtable'
-              : null;
-        if (!provider) throw new Error('Unexpected outbound request blocked by test harness');
-        if (state.onDelivery) await state.onDelivery(provider);
-        if (state.delay) await new Promise((resolve) => setTimeout(resolve, state.delay));
-        if (state[provider] === 'throw') throw new Error('fixture response lost after acceptance');
-        if (state[provider] === 'reject') return json({ error: 'rejected' }, 503);
-        if (state[provider] === 'missing-id')
-          return json(provider === 'email' ? {} : { records: [{}] });
-        if (state[provider] === 'blank-id')
-          return json(provider === 'email' ? { id: ' ' } : { records: [{ id: ' ' }] });
-        return json(
-          provider === 'email' ? { id: 'fixture-email-id' } : { records: [{ id: 'recFixture' }] },
-        );
-      },
-    }),
-  );
+    ],
+  });
   await mf.ready;
   return { mf, state, url: String(await mf.ready), close: () => mf.dispose() };
 }
@@ -198,7 +254,7 @@ export const validInput = {
   fullName: 'Alex Buyer',
   email: 'alex+quote@example.com',
   message: 'First line\nSecond line',
-  locale: 'en',
+  locale: defaultLocale,
   turnstileToken: 'fixture-token',
 };
 export async function action(harness, payload = validInput, options = {}) {

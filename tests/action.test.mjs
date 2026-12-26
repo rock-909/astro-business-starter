@@ -15,6 +15,7 @@ import {
 import { derivedRoot } from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
 import { readinessIssues } from '../scripts/readiness.mjs';
+import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import {
   ipv4ToInteger,
   ipv6ToBigInt,
@@ -22,6 +23,14 @@ import {
   ipv4MappedEmbeddedAddress,
 } from '../src/lib/ip-range.ts';
 import { securityHeaders } from '../src/security-headers.ts';
+import { isValidBuyerEmail } from '../src/lib/inquiry-limits.ts';
+import { locales as siteLocales, localizedPath } from '../src/site-routes.ts';
+
+function invalidLocale(activeLocales) {
+  let candidate = 'zz-invalid';
+  while (activeLocales.includes(candidate)) candidate += '-x';
+  return candidate;
+}
 
 async function data(response) {
   const text = await response.text();
@@ -104,10 +113,14 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
           { fullName: '' },
           { fullName: 'x'.repeat(101) },
           { email: 'bad' },
+          { email: '+buyer@example.test' },
+          { email: '-buyer@example.test' },
+          { email: '=buyer@example.test' },
+          { email: 'buyer@localhost' },
           { email: 'x'.repeat(250) + '@example.com' },
           { message: 'x'.repeat(2001) },
           { message: 123 },
-          { locale: 'fr' },
+          { locale: invalidLocale(siteLocales) },
           { gclid: 'has spaces' },
           { utmSource: 'x'.repeat(257) },
         ]) {
@@ -117,7 +130,7 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
           const error = await data(response);
           const detail = JSON.parse(error.message);
           assert.equal(detail.code, 'INQUIRY_VALIDATION_FAILED');
-          assert.ok(detail.fields.length);
+          assert.deepEqual(detail.fields, Object.keys(patch));
           assert.equal(h.state.calls.length, 1);
           assert.equal(deliveries(h.state).length, 0);
         }
@@ -212,8 +225,7 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
       'native ?_action= form calls on on-demand routes are refused before any processing',
       async () => {
         for (const path of [
-          '/missing?_action=inquiry',
-          '/es/missing?_action=inquiry',
+          ...siteLocales.map((locale) => `${localizedPath(locale, '/missing')}?_action=inquiry`),
           '/api/health?_action=inquiry',
         ]) {
           reset();
@@ -442,6 +454,7 @@ test('absent production credentials/test secret cannot enable a verification byp
   for (const bindings of [
     { TURNSTILE_SECRET_KEY: '' },
     { TURNSTILE_SECRET_KEY: '1x0000000000000000000000000000000AA' },
+    { TURNSTILE_SECRET_KEY: ' 1x0000000000000000000000000000000AA ' },
     { TURNSTILE_ALLOWED_HOSTS: '', PUBLIC_SITE_URL: '' },
     { TURNSTILE_ALLOWED_HOSTS: '*.example.invalid' },
   ]) {
@@ -497,6 +510,190 @@ test('rate-limit misconfiguration is logged apart from storage outages and still
     } finally {
       await h.close();
     }
+  }
+});
+
+test('acceptance_unconfirmed logs emit only referenceId and fixed reason enum across all failure modes without leaking sensitive data', async () => {
+  const validReferenceIdPattern = 'INQ-[0-9a-z]+-[0-9a-f]{8}';
+  const exactUnconfirmedPattern = (channel, expectedReason) =>
+    new RegExp(
+      `^inquiry\\.${channel}_acceptance_unconfirmed \\{ referenceId: '(${validReferenceIdPattern})', reason: '${expectedReason}' \\}$`,
+    );
+  const validUnconfirmedLogLine = new RegExp(
+    `^(inquiry\\.(?:email|airtable)_acceptance_unconfirmed \\{ referenceId: ')(${validReferenceIdPattern})(', reason: '(?:configuration|http_status|invalid_response|network|timeout)' \\})$`,
+  );
+
+  // 1. Missing configuration for each channel independently (partial success) and both (503).
+  for (const [bindings, expectedStatus, expectedEmailReason, expectedAirtableReason] of [
+    [{ RESEND_API_KEY: '' }, 200, 'configuration', null],
+    [{ RESEND_FROM_EMAIL: '' }, 200, 'configuration', null],
+    [{ INQUIRY_TO_EMAIL: '' }, 200, 'configuration', null],
+    [{ AIRTABLE_API_KEY: '' }, 200, null, 'configuration'],
+    [{ AIRTABLE_BASE_ID: '' }, 200, null, 'configuration'],
+    [{ AIRTABLE_TABLE_NAME: '' }, 200, null, 'configuration'],
+    [{ RESEND_API_KEY: '', AIRTABLE_API_KEY: '' }, 503, 'configuration', 'configuration'],
+  ]) {
+    const h = await startHarness({ bindings });
+    try {
+      const response = await action(h);
+      assert.equal(response.status, expectedStatus);
+      const body = await data(response);
+      if (expectedStatus === 503) assert.equal(body.message, 'DELIVERY_UNCONFIRMED');
+      if (expectedEmailReason) {
+        const emailLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+        assert.equal(emailLogs.length, 1);
+        const match = emailLogs[0].match(exactUnconfirmedPattern('email', expectedEmailReason));
+        assert.ok(match, emailLogs[0]);
+        if (expectedStatus === 200) assert.equal(match[1], body.referenceId);
+      }
+      if (expectedAirtableReason) {
+        const airtableLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+        assert.equal(airtableLogs.length, 1);
+        const match = airtableLogs[0].match(
+          exactUnconfirmedPattern('airtable', expectedAirtableReason),
+        );
+        assert.ok(match, airtableLogs[0]);
+        if (expectedStatus === 200) assert.equal(match[1], body.referenceId);
+      }
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 2. HTTP status (3xx/4xx/5xx), invalid response (malformed JSON / missing ID / blank ID),
+  //    network errors, and sensitive data non-leakage on both channels.
+  const h = await startHarness();
+  try {
+    const sensitiveInput = {
+      ...validInput,
+      fullName: 'Canary Buyer',
+      email: 'secret.buyer@example.com',
+      message: 'Private quote 998877',
+    };
+    const forbiddenSensitiveSubstrings = [
+      fixtureEnv.RESEND_API_KEY,
+      fixtureEnv.AIRTABLE_API_KEY,
+      'secret.buyer@example.com',
+      'Canary Buyer',
+      'Private quote 998877',
+      'Unauthorized',
+      'Upstream failure',
+      'provider raw html',
+      'steal-token',
+    ];
+    const forbiddenStatusSubstrings = ['401', '503', '302'];
+    const assertNoLogLeakage = (logs, label) => {
+      for (const { message } of logs) {
+        for (const forbidden of forbiddenSensitiveSubstrings)
+          assert.ok(
+            !message.includes(forbidden),
+            `${label}: log must not contain "${forbidden}": ${message}`,
+          );
+        // Exclude bare status digits only when they appear inside a strictly validated
+        // random referenceId on an exact two-field acceptance_unconfirmed log line.
+        const statusCheckTarget = message.replace(validUnconfirmedLogLine, '$1INQ-REDACTED$3');
+        for (const statusCode of forbiddenStatusSubstrings)
+          assert.ok(
+            !statusCheckTarget.includes(statusCode),
+            `${label}: log must not contain status "${statusCode}": ${message}`,
+          );
+      }
+    };
+
+    // Synthetic valid referenceIds containing 401/503/302 must pass, while extra status
+    // fields, malformed referenceIds, or raw provider error text must still fail.
+    assert.doesNotThrow(() =>
+      assertNoLogLeakage(
+        [
+          {
+            message:
+              "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-m5401503-302a401b', reason: 'http_status' }",
+          },
+          {
+            message:
+              "inquiry.airtable_acceptance_unconfirmed { referenceId: 'INQ-m5302401-503f302c', reason: 'http_status' }",
+          },
+        ],
+        'synthetic-valid-ref',
+      ),
+    );
+    for (const leakyMessage of [
+      "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-m5401503-302a401b', reason: 'http_status', status: 503 }",
+      "inquiry.airtable_acceptance_unconfirmed { referenceId: 'INQ-m5abcdef-12345678', reason: 'http_status', status: 401 }",
+      "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-m5abcdef-12345678', reason: 'http_status' } 302",
+      'provider returned 503 Unauthorized',
+      `provider error: ${fixtureEnv.RESEND_API_KEY}`,
+      "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-BAD-503', reason: 'http_status' }",
+    ]) {
+      assert.throws(
+        () => assertNoLogLeakage([{ message: leakyMessage }], 'synthetic-leaky'),
+        /log must not contain/,
+        `expected leakage check to fail for: ${leakyMessage}`,
+      );
+    }
+
+    for (const [mode, expectedReason] of [
+      ['reject', 'http_status'],
+      ['reject-sensitive', 'http_status'],
+      ['redirect', 'http_status'],
+      ['malformed-json', 'invalid_response'],
+      ['missing-id', 'invalid_response'],
+      ['blank-id', 'invalid_response'],
+    ]) {
+      Object.assign(h.state, defaultState(), { email: mode, airtable: mode });
+      const response = await action(h, sensitiveInput);
+      assert.equal(response.status, 503, mode);
+      assert.equal((await data(response)).message, 'DELIVERY_UNCONFIRMED', mode);
+      // No automatic retries: exactly 1 outbound attempt per channel.
+      assert.equal(deliveries(h.state).length, 2, mode);
+
+      const emailLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+      const airtableLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+      assert.equal(emailLogs.length, 1, mode);
+      assert.equal(airtableLogs.length, 1, mode);
+      const emailMatch = emailLogs[0].match(exactUnconfirmedPattern('email', expectedReason));
+      const airtableMatch = airtableLogs[0].match(
+        exactUnconfirmedPattern('airtable', expectedReason),
+      );
+      assert.ok(emailMatch, `${mode} email: ${emailLogs[0]}`);
+      assert.ok(airtableMatch, `${mode} airtable: ${airtableLogs[0]}`);
+      assert.equal(emailMatch[1], airtableMatch[1], `${mode} shared referenceId`);
+
+      assertNoLogLeakage(h.state.logs, mode);
+    }
+
+    // 3. Real fetch() network rejection inside workerd (without leaking exception text).
+    Object.assign(h.state, defaultState());
+    const networkResponse = await action(h, sensitiveInput, {
+      headers: {
+        'x-test-fetch-fault': `Upstream failure Bearer ${fixtureEnv.RESEND_API_KEY} ${fixtureEnv.AIRTABLE_API_KEY} secret.buyer@example.com`,
+      },
+    });
+    assert.equal(networkResponse.status, 503);
+    assert.equal((await data(networkResponse)).message, 'DELIVERY_UNCONFIRMED');
+    const emailNetworkLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+    const airtableNetworkLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+    assert.equal(emailNetworkLogs.length, 1);
+    assert.equal(airtableNetworkLogs.length, 1);
+    assert.match(emailNetworkLogs[0], exactUnconfirmedPattern('email', 'network'));
+    assert.match(airtableNetworkLogs[0], exactUnconfirmedPattern('airtable', 'network'));
+    assertNoLogLeakage(h.state.logs, 'network');
+
+    // 4. Timeout classification on both channels (runs in parallel, ~5s total).
+    Object.assign(h.state, defaultState(), { delay: 5200 });
+    const timeoutResponse = await action(h, sensitiveInput);
+    assert.equal(timeoutResponse.status, 503);
+    assert.equal((await data(timeoutResponse)).message, 'DELIVERY_UNCONFIRMED');
+    assert.equal(deliveries(h.state).length, 2);
+    const emailTimeoutLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+    const airtableTimeoutLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+    assert.equal(emailTimeoutLogs.length, 1);
+    assert.equal(airtableTimeoutLogs.length, 1);
+    assert.match(emailTimeoutLogs[0], exactUnconfirmedPattern('email', 'timeout'));
+    assert.match(airtableTimeoutLogs[0], exactUnconfirmedPattern('airtable', 'timeout'));
+    assertNoLogLeakage(h.state.logs, 'timeout');
+  } finally {
+    await h.close();
   }
 });
 
@@ -725,8 +922,8 @@ for (const root of ['.', derivedRoot]) {
         assert.ok(!client.includes(key), `${key} binding name must not enter browser code`);
       }
       assert.equal(h.state.calls.length, 0);
-      // The Action accepts exactly the registered languages; a removed one is invalid input.
-      for (const locale of new Set([...locales, 'es', 'fr'])) {
+      // The Action accepts exactly the registered languages; a removed or unknown one is invalid input.
+      for (const locale of new Set([...locales, ...siteLocales, invalidLocale(locales)])) {
         const response = await action(h, { ...validInput, locale });
         assert.equal(response.status, locales.includes(locale) ? 200 : 400, locale);
       }
@@ -742,7 +939,10 @@ test('unconfirmed identity, unreviewed legal copy and missing credentials fail r
     {},
     {
       ...identity,
-      readiness: { ownerConfirmedIdentity: false, legalReviewed: { en: false, es: false } },
+      readiness: {
+        ownerConfirmedIdentity: false,
+        legalReviewed: Object.fromEntries(siteLocales.map((locale) => [locale, false])),
+      },
     },
   );
   assert.ok(issues.some((issue) => issue.includes('owner')));
@@ -766,7 +966,7 @@ test('readiness rejects present but malformed delivery/rate/public configuration
       contact: { email: 'not-an-email' },
       readiness: {
         ownerConfirmedIdentity: true,
-        legalReviewed: { en: true, es: true },
+        legalReviewed: Object.fromEntries(siteLocales.map((locale) => [locale, true])),
       },
     },
   );
@@ -798,6 +998,29 @@ test('readiness reads TURNSTILE_ALLOWED_HOSTS the way the Worker does', () => {
   assert.deepEqual(hostIssues('supplier.co.uk;www.supplier.co.uk'), []);
   assert.equal(hostIssues('supplier.co.uk, *.supplier.co.uk').length, 1);
   assert.equal(hostIssues('www.supplier.co.uk').length, 1);
+});
+
+test('readiness rejects Turnstile test secret keys the way the Worker does', () => {
+  const testKeyIssue = 'Turnstile test keys are not production credentials';
+  for (const secret of [
+    '1x0000000000000000000000000000000AA',
+    ' 1x0000000000000000000000000000000AA ',
+    '2x0000000000000000000000000000000AA',
+    '3x0000000000000000000000000000000AA',
+  ]) {
+    assert.equal(isTurnstileTestSecret(secret), true, JSON.stringify(secret));
+    assert.ok(
+      readinessIssues({ TURNSTILE_SECRET_KEY: secret }).includes(testKeyIssue),
+      JSON.stringify(secret),
+    );
+  }
+  for (const secret of ['', '1x0000000000000000000AA', '0x4AAAAAArealProductionSecretKey123']) {
+    assert.equal(isTurnstileTestSecret(secret), false, JSON.stringify(secret));
+    assert.ok(
+      !readinessIssues({ TURNSTILE_SECRET_KEY: secret }).includes(testKeyIssue),
+      JSON.stringify(secret),
+    );
+  }
 });
 
 test('IP parsing retains strict segments, compression and embedded IPv4', () => {
@@ -843,15 +1066,200 @@ test('IP parsing retains strict segments, compression and embedded IPv4', () => 
   );
 });
 
+function parseHeadersBlocks(content) {
+  const blocks = new Map();
+  let currentRoute = null;
+  for (const [index, line] of content.split(/\r?\n/).entries()) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^[ \t]/.test(line)) {
+      if (currentRoute === null)
+        throw new Error(`_headers line ${index + 1}: header defined before any route block`);
+      const separator = trimmed.indexOf(':');
+      const name = separator > 0 ? trimmed.slice(0, separator).trim() : '';
+      const value = separator > 0 ? trimmed.slice(separator + 1).trim() : '';
+      if (separator <= 0 || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) || !value)
+        throw new Error(`_headers line ${index + 1}: malformed header line`);
+      blocks.get(currentRoute).push([name, value]);
+      continue;
+    }
+    if (!/^(?:\/\S*|https?:\/\/\S+)$/.test(trimmed))
+      throw new Error(`_headers line ${index + 1}: malformed route line`);
+    currentRoute = trimmed;
+    if (!blocks.has(currentRoute)) blocks.set(currentRoute, []);
+  }
+  return blocks;
+}
+
+function assertGlobalSecurityHeaders(content, expected = securityHeaders) {
+  const blocks = parseHeadersBlocks(content);
+  const globalEntries = blocks.get('/*');
+  assert.ok(globalEntries, '_headers must define a /* route block');
+  const seen = new Set();
+  for (const [name] of globalEntries) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) throw new Error(`_headers /* block contains duplicate header: ${name}`);
+    seen.add(key);
+  }
+  assert.deepEqual(Object.fromEntries(globalEntries), expected);
+  const canonicalNames = new Set(Object.keys(expected).map((name) => name.toLowerCase()));
+  for (const [route, entries] of blocks) {
+    if (route === '/*') continue;
+    for (const [name] of entries) {
+      if (canonicalNames.has(name.toLowerCase())) {
+        throw new Error(
+          `_headers route "${route}" must not declare canonical security header: ${name}`,
+        );
+      }
+    }
+  }
+}
+
 test('static hosting and dynamic Worker security headers remain identical', () => {
-  const staticPolicy = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8')
-    .split('/_astro/*')[0]
-    .trim()
-    .split('\n')
-    .slice(1)
-    .map((line) => {
-      const separator = line.indexOf(':');
-      return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
-    });
-  assert.deepEqual(Object.fromEntries(staticPolicy), securityHeaders);
+  const content = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8');
+  assertGlobalSecurityHeaders(content, securityHeaders);
+});
+
+test('static _headers parser handles valid blocks and rejects missing, wrong, conflicting, or malformed headers', () => {
+  const formatHeaders = (entries) =>
+    entries.map(([name, value]) => `  ${name}: ${value}`).join('\n');
+  const expectedEntries = Object.entries(securityHeaders);
+
+  // Positive: comments, blank lines, CRLF, standalone root route /, and independent cache blocks.
+  assertGlobalSecurityHeaders(
+    [
+      '# Top-level comment',
+      '',
+      '/*',
+      '  # Global security headers',
+      formatHeaders(expectedEntries.slice(0, 3)),
+      '',
+      '  # Additional isolation and CSP headers',
+      formatHeaders(expectedEntries.slice(3)),
+      '',
+      '/fonts/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+      '',
+      '/_astro/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+      '',
+    ].join('\r\n'),
+  );
+  assertGlobalSecurityHeaders(
+    [
+      '/fonts/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+      '',
+      '/',
+      '  Cache-Control: no-cache',
+      '',
+      '/*',
+      formatHeaders(expectedEntries),
+      '/_astro/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+    ].join('\n'),
+  );
+
+  // Negative: non-global route blocks declaring canonical security headers (any casing) fail even when /* is intact.
+  for (const [route, headerName, headerValue] of [
+    ['/fonts/*', 'Referrer-Policy', 'unsafe-url'],
+    ['/_astro/*', 'X-Frame-Options', 'SAMEORIGIN'],
+    ['/', 'Permissions-Policy', 'camera=(self)'],
+    ['/fonts/*', 'referrer-policy', 'no-referrer'],
+    ['/', 'X-Frame-Options', securityHeaders['X-Frame-Options']],
+  ]) {
+    assert.throws(
+      () =>
+        assertGlobalSecurityHeaders(
+          ['/*', formatHeaders(expectedEntries), route, `  ${headerName}: ${headerValue}`].join(
+            '\n',
+          ),
+        ),
+      new RegExp(
+        `_headers route "${route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" must not declare canonical security header: ${headerName}`,
+      ),
+    );
+  }
+
+  // Negative: missing required security header in /*, even when another route block defines it.
+  const [missingName, missingValue] = expectedEntries[0];
+  const withoutFirst = expectedEntries.slice(1);
+  assert.throws(() => assertGlobalSecurityHeaders(['/*', formatHeaders(withoutFirst)].join('\n')), {
+    code: 'ERR_ASSERTION',
+  });
+  assert.throws(
+    () =>
+      assertGlobalSecurityHeaders(
+        [
+          '/*',
+          formatHeaders(withoutFirst),
+          '/fonts/*',
+          `  ${missingName}: ${missingValue}`,
+          '/_astro/*',
+          `  ${missingName}: ${missingValue}`,
+        ].join('\n'),
+      ),
+    { code: 'ERR_ASSERTION' },
+  );
+
+  // Negative: wrong security header value in /*, even when another route block has the expected value.
+  const withWrongValue = expectedEntries.map(([name, value]) =>
+    name === 'X-Frame-Options' ? [name, 'SAMEORIGIN'] : [name, value],
+  );
+  assert.throws(
+    () => assertGlobalSecurityHeaders(['/*', formatHeaders(withWrongValue)].join('\n')),
+    { code: 'ERR_ASSERTION' },
+  );
+  assert.throws(
+    () =>
+      assertGlobalSecurityHeaders(
+        [
+          '/*',
+          formatHeaders(withWrongValue),
+          '/fonts/*',
+          `  X-Frame-Options: ${securityHeaders['X-Frame-Options']}`,
+          '/_astro/*',
+          `  X-Frame-Options: ${securityHeaders['X-Frame-Options']}`,
+        ].join('\n'),
+      ),
+    { code: 'ERR_ASSERTION' },
+  );
+
+  // Negative: missing /* block, malformed lines, or duplicate headers in /*.
+  assert.throws(
+    () => assertGlobalSecurityHeaders(['/fonts/*', formatHeaders(expectedEntries)].join('\n')),
+    { code: 'ERR_ASSERTION' },
+  );
+  for (const malformed of [
+    '  X-Frame-Options: DENY\n/*\n' + formatHeaders(expectedEntries),
+    '/*\n  X-Frame-Options DENY\n' + formatHeaders(withoutFirst),
+    '/*\nX-Frame-Options: DENY\n' + formatHeaders(withoutFirst),
+    '/*\n' + formatHeaders([...expectedEntries, ['X-Frame-Options', 'DENY']]),
+  ]) {
+    assert.throws(() => assertGlobalSecurityHeaders(malformed), /_headers/);
+  }
+});
+
+test('shared buyer email predicate matches server canonical rules', () => {
+  for (const valid of [
+    'buyer@example.test',
+    'Alex+Quote@EXAMPLE.COM',
+    'a&b#c@example.co.uk',
+    'buyer@example.xn--p1ai',
+  ]) {
+    assert.equal(isValidBuyerEmail(valid), true, valid);
+  }
+  for (const invalid of [
+    '',
+    'bad',
+    'buyer@localhost',
+    '+buyer@example.test',
+    '-buyer@example.test',
+    '=buyer@example.test',
+    '@buyer@example.test',
+    'a..b@example.test',
+    `${'x'.repeat(250)}@example.com`,
+  ]) {
+    assert.equal(isValidBuyerEmail(invalid), false, invalid);
+  }
 });

@@ -7,9 +7,17 @@ interface Props {
 }
 const { locale } = Astro.props;
 const t = messages(locale).inquiry.form;
+const clientCopy = {
+  ...t,
+  unknown: site.contact.email ? t.unknown : t.unknownNoEmail,
+};
 const legal = messages(locale).footer.sections.support;
 // Link the policy names inside the sentence instead of repeating them after it.
 const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
+const numberFormat = new Intl.NumberFormat(locale);
+const initialMessageCounter = t.messageCounter
+  .replace('{count}', numberFormat.format(0))
+  .replace('{max}', numberFormat.format(inquiryLimits.message));
 ---
 
 <section class="inquiry" id="inquiry" aria-label={t.contactAriaLabel}>
@@ -20,7 +28,7 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
     method="post"
     action={pathFor(locale, 'contact')}
     data-inquiry-form
-    data-copy={JSON.stringify(t)}
+    data-copy={JSON.stringify(clientCopy)}
     data-locale={locale}
     data-site-key={import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || ''}
     novalidate
@@ -35,7 +43,6 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
           autocomplete="name"
           required
           maxlength={inquiryLimits.fullName}
-          aria-describedby="fullName-error"
         />
         <p class="field-error" id="fullName-error" hidden></p>
       </div>
@@ -49,7 +56,6 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
           inputmode="email"
           required
           maxlength={inquiryLimits.email}
-          aria-describedby="email-error"
         />
         <p class="field-error" id="email-error" hidden></p>
       </div>
@@ -63,11 +69,16 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
         name="message"
         rows="3"
         maxlength={inquiryLimits.message}
-        aria-describedby="message-hint message-error"
+        aria-describedby="message-hint"
       ></textarea>
-      <p class="field-hint" id="message-hint">
-        {t.messageHint}
-      </p>
+      <div class="field-meta">
+        <p class="field-hint" id="message-hint">
+          {t.messageHint}
+        </p>
+        <p class="field-counter" id="message-counter" data-message-counter>
+          {initialMessageCounter}
+        </p>
+      </div>
       <p class="field-error" id="message-error" hidden></p>
     </div>
     <div class="honeypot" aria-hidden="true">
@@ -76,7 +87,21 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
     </div>
     <div class="verification">
       <div data-turnstile></div>
-      <p data-verification-status role="status"></p>
+      <p data-verification-status role="status" tabindex="-1"></p>
+      <div class="verification-recovery" data-turnstile-recovery hidden>
+        <button type="button" class="button outline verification-retry" data-turnstile-retry hidden>
+          {t.turnstile.retry}
+        </button>
+        {site.contact.email && (
+          <p class="verification-fallback" data-turnstile-fallback hidden>
+            {t.noJsEmailPrefix}{' '}
+            <a class="text-link" href={`mailto:${site.contact.email}`}>
+              {site.contact.email}
+            </a>
+            . {t.turnstile.rescueAfterEmail}
+          </p>
+        )}
+      </div>
     </div>
     <div
       data-form-status
@@ -86,9 +111,18 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
       aria-atomic="true"
       tabindex="-1"
     ></div>
-    <button type="submit" class="button" data-submit disabled>
-      <span data-submit-label>{t.submit}</span>
-    </button>
+    <div class="submit-actions">
+      <button type="submit" class="button" data-submit aria-describedby="submit-helper" disabled>
+        <span data-submit-label>{t.submit}</span>
+      </button>
+      <p
+        class="field-hint submit-helper"
+        id="submit-helper"
+        data-submit-helper
+        role="status"
+        hidden
+      ></p>
+    </div>
     <p class="privacy-notice">
       {privacyNotice.map((part) =>
         part === '{privacy}' ? (

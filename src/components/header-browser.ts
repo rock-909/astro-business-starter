@@ -97,7 +97,12 @@ if (list) {
   };
   list.addEventListener('keydown', (event) => {
     const target = event.target as HTMLElement;
-    if (event.key === 'Escape' && openKey !== null) {
+    if (
+      event.key === 'Escape' &&
+      !event.defaultPrevented &&
+      openKey !== null &&
+      list.querySelector(`[data-nav-menu="${openKey}"]`)?.contains(target)
+    ) {
       event.preventDefault();
       const key = openKey;
       close();
@@ -131,6 +136,11 @@ if (list) {
   });
   list.addEventListener('click', (event) => {
     if ((event.target as Element).closest('[data-nav-panel] a')) close();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || openKey === null) return;
+    event.preventDefault();
+    close();
   });
   document.addEventListener('pointerdown', (event) => {
     if (openKey !== null && !list.contains(event.target as Node)) close();
@@ -176,7 +186,7 @@ for (const menu of header.querySelectorAll<HTMLDetailsElement>('[data-language-m
   });
   menu.addEventListener('keydown', (event) => {
     takeOverByKeyboard();
-    if (event.key === 'Escape' && menu.open) {
+    if (event.key === 'Escape' && !event.defaultPrevented && menu.open) {
       event.preventDefault();
       menu.open = false;
       summary.focus();
@@ -210,6 +220,12 @@ for (const menu of header.querySelectorAll<HTMLDetailsElement>('[data-language-m
   menu.addEventListener('focusout', (event) => {
     const next = event.relatedTarget as Node | null;
     if (next && !menu.contains(next)) menu.open = false;
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.defaultPrevented || !menu.open) return;
+    event.preventDefault();
+    takeOverByKeyboard();
+    menu.open = false;
   });
   document.addEventListener('pointerdown', (event) => {
     if (menu.open && !menu.contains(event.target as Node)) menu.open = false;

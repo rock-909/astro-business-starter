@@ -6,6 +6,7 @@ import { isIP } from 'node:net';
 import { loadEnv } from 'vite';
 import { unstable_readConfig } from 'wrangler';
 import { parseAllowedHosts } from '../src/lib/inquiry-hosts.ts';
+import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import { locales, navMenuIssues, pages } from '../src/site-routes.ts';
 
 const publicHostname = (host) =>
@@ -143,7 +144,7 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
       );
   }
   if (
-    /^[123]x0{20,}[A-Z]{2}$/.test(env.TURNSTILE_SECRET_KEY || '') ||
+    isTurnstileTestSecret(env.TURNSTILE_SECRET_KEY || '') ||
     /^[123]x0{12,}/.test(env.PUBLIC_TURNSTILE_SITE_KEY || '')
   )
     issues.push('Turnstile test keys are not production credentials');
@@ -220,6 +221,9 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
         issues.push(`${file} is missing`);
         continue;
       }
+      const page = createRequire(import.meta.url)(fileURLToPath(new URL(file, root))).default;
+      if (typeof page?.metadata?.title !== 'string' || !page.metadata.title.trim())
+        issues.push(`${locale}/${key} metadata.title must contain nonblank text`);
       if (kind === 'legal') {
         if (
           /placeholder|to be completed|incomplete|por completar|incomplet[ao]|marcador de posición/i.test(
@@ -229,7 +233,6 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
           issues.push(`${locale}/${key} still contains template legal text`);
         continue;
       }
-      const page = createRequire(import.meta.url)(fileURLToPath(new URL(file, root))).default;
       for (const [path, value] of stringLeaves(page))
         if (templateCopy.test(value))
           issues.push(`${locale}/${key} ${path} still contains template copy`);
