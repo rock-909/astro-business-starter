@@ -560,3 +560,58 @@ for (const reducedMotion of ['no-preference', 'reduce'] as const) {
     }).toPass();
   });
 }
+test('inquiry form status banner shows focus-visible outline in default and forced-colors modes', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  await request.post(controlURL, { data: { reset: true } });
+  const locale = site.locales[0];
+  const f = site.messages(locale).inquiry.form;
+  await page.goto(site.pathFor(locale, 'contact'));
+  await rejectCookies(page, site);
+
+  await page.getByLabel(f.fullName, { exact: true }).fill('Keyboard Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('keyboard+focus@example.test');
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  await expect(submit).toBeEnabled();
+
+  // Trigger submission via keyboard so Chromium keeps keyboard focus-visible modality.
+  await submit.focus();
+  await page.keyboard.press('Enter');
+
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status).toContainText('INQ-');
+  await expect(status).toBeFocused();
+
+  const readFocusOutline = () =>
+    status.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+        outlineOffset: style.outlineOffset,
+      };
+    });
+
+  const defaultOutline = await readFocusOutline();
+  expect(defaultOutline.focusVisible).toBe(true);
+  expect(defaultOutline.outlineStyle).toBe('solid');
+  expect(parseFloat(defaultOutline.outlineWidth)).toBeGreaterThanOrEqual(2);
+  expect(defaultOutline.outlineOffset).toBe('2px');
+
+  await page.emulateMedia({ forcedColors: 'active' });
+  await status.evaluate((el) => {
+    (el as HTMLElement).blur();
+    (el as HTMLElement).focus();
+  });
+  await expect(status).toBeFocused();
+
+  const forcedColorsOutline = await readFocusOutline();
+  expect(forcedColorsOutline.focusVisible).toBe(true);
+  expect(forcedColorsOutline.outlineStyle).toBe('solid');
+  expect(forcedColorsOutline.outlineWidth).toBe('3px');
+});
