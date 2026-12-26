@@ -101,21 +101,8 @@ const aboutPage = {
       },
     ],
   },
-  content: [
-    '## Our workshop',
-    '',
-    'Northwind Valves has machined valves in Leeds since 2004.',
-    '',
-    '**Direct workshop support.**',
-    '',
-    '**Note:** review our **privacy policy** before ordering.',
-    '',
-    '****',
-    '',
-    '## Where we ship',
-    '',
-    'Water utilities across the UK. [Ask for a quote](/contact). See [WRAS guidance](https://www.wrasapprovals.co.uk/) and **[Product datasheet](https://catalogue.northwind.example.com/datasheet)**.',
-  ].join('\n'),
+  content:
+    '## Our workshop\n\nNorthwind Valves has machined valves in Leeds since 2004.\n\n## Where we ship\n\nWater utilities across the UK. [Ask for a quote](/contact).',
 };
 // Edits src/site-routes.ts the way an owner would, failing loudly if the registry moved.
 const replaceOnce = (text, pattern, replacement) => {
