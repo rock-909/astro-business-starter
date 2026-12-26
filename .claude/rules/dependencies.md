@@ -24,9 +24,10 @@ paths:
 | 例外 | 原因 | 移除条件 |
 | --- | --- | --- |
 | TypeScript 停在 6.x | TypeScript 7.0 无法运行 `astro check`（`@astrojs/check` 的 peer 只声明 `^5 \|\| ^6`）；不为此采用 beta | Astro 自身的类型检查工具以稳定、非实验性的版本支持 TypeScript 7，且该组合通过 `npm ci`、`npm run format:check` 和 `npm run verify`；仅 TypeScript 7 发布稳定版不构成移除条件。`.github/dependabot.yml` 对 `typescript` 主版本更新的 `ignore` 随本例外一并移除 |
-| Wrangler 依赖 Miniflare 的 `-beta` 版本线 | 这是 Cloudflare 随 Wrangler 发布的版本线，不是本项目选择的预发布版；测试用锁定 Wrangler 附带的 Miniflare（见 `PROVENANCE.md`） | Wrangler 改为依赖稳定版 Miniflare |
+| `@cloudflare/vite-plugin`（及其嵌套 Wrangler）依赖 Miniflare 的 `-beta` 版本线 | 顶层 Wrangler 已切至稳定版 Miniflare，但 `@astrojs/cloudflare` 引入的 `@cloudflare/vite-plugin` 及其嵌套 Wrangler 仍依赖 Cloudflare 的 `-beta` 版本线，不是本项目选择的预发布版；测试用锁定 Wrangler 附带的 Miniflare（见 `PROVENANCE.md`） | `package-lock.json` 中不再有任何依赖链引入预发布版 `miniflare`（无论上游改用稳定版还是不再依赖它）；有多个上游或锁定版本时，等最后一条相关链消失再移除 |
 | Wrangler 间接依赖 `web-streams-polyfill` 的 beta 版 | Wrangler 的 `cloudflare` SDK 依赖 `formdata-node`，其兼容范围内的版本都固定使用 beta 版 `web-streams-polyfill` | Wrangler 的依赖链不再通过 `cloudflare` 和 `formdata-node` 引入 beta 版 `web-streams-polyfill` |
 | 本项目经 Astro 引入 beta 版 `get-tsconfig` | `astro` 直接依赖 `get-tsconfig` 的 `-beta` 版本，不是本项目选择的预发布版 | `package-lock.json` 中不再有任何依赖链引入预发布版 `get-tsconfig`（无论 Astro 改用稳定版还是不再依赖它） |
+| 本项目经 Astro（含 `@astrojs/vite-plugin-astro`）引入 beta 版 `@emnapi/core` 与 `@emnapi/runtime` | `astro` 及其依赖 `@astrojs/vite-plugin-astro` 通过 `@astrojs/compiler-rs` 与 `@astrojs/compiler-binding` 声明可选依赖 `@astrojs/compiler-binding-wasm32-wasi`，后者依赖 `@emnapi/core` 与 `@emnapi/runtime` 的 `-beta` 版本，不是本项目选择的预发布版（项目直接 `devDependencies` 中的 `@emnapi/runtime` 仍为稳定版） | `package-lock.json` 中不再有任何依赖链引入预发布版 `@emnapi/core` 或 `@emnapi/runtime`（无论上游改用稳定版还是不再依赖它们）；有多个上游或锁定版本时，等最后一条相关链消失再移除 |
 | 本项目经 Wrangler 与 `@cloudflare/vite-plugin` 引入 rc 版 `unenv` | `wrangler` 与 `@cloudflare/vite-plugin`（由 `@astrojs/cloudflare` 引入）直接依赖 `unenv` 的 `-rc` 版本（`@cloudflare/unenv-preset` 以同一版本为 peer），不是本项目选择的预发布版 | `package-lock.json` 中不再有任何依赖链引入预发布版 `unenv`（无论上游改用稳定版还是不再依赖它）；有多个上游或锁定版本时，等最后一条相关链消失再移除 |
 | 本项目经 Miniflare（由 Wrangler 与 `@cloudflare/vite-plugin` 引入）引入 beta 版 `youch` | Miniflare 直接依赖 `youch` 的 `-beta` 版本，不是本项目选择的预发布版 | `package-lock.json` 中不再有任何依赖链引入预发布版 `youch`（无论 Miniflare 改用稳定版还是不再依赖它）；有多个上游或锁定版本时，等最后一条相关链消失再移除 |
 
