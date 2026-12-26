@@ -45,9 +45,8 @@ const contrastRatio = (
 
 // Injects a synthetic GA ID into document HTML without touching site config or external networks.
 async function routeSyntheticAnalytics(page: Page) {
-  await page.route('https://www.googletagmanager.com/**', (route) => route.abort());
   await page.route('**/*', async (route) => {
-    if (route.request().resourceType() !== 'document') return route.continue();
+    if (route.request().resourceType() !== 'document') return route.fallback();
     const response = await route.fetch();
     const contentType = response.headers()['content-type'] ?? '';
     if (!contentType.includes('text/html')) return route.fulfill({ response });
@@ -57,6 +56,8 @@ async function routeSyntheticAnalytics(page: Page) {
     );
     await route.fulfill({ response, body: html });
   });
+  // Registered after the wildcard so Playwright's LIFO matching aborts GTM first.
+  await page.route('https://www.googletagmanager.com/**', (route) => route.abort());
 }
 
 const pickPrintablePageKey = (site: Site) =>
@@ -287,5 +288,144 @@ test('real A4 PDF export (printBackground: false) succeeds cleanly for configure
     expect(pdf.subarray(0, 5).toString('ascii'), `${targetPath} PDF header`).toBe('%PDF-');
     expect(pdf.length, `${targetPath} PDF bytes`).toBeGreaterThan(1024);
     expect(countPdfPages(pdf), `${targetPath} PDF page count`).toBeGreaterThanOrEqual(1);
+  }
+});
+
+test('print inherits non-template top :root brand tokens and restores dark, light, and system-dark screen themes', async ({
+  page,
+  site,
+}) => {
+  const pageKey = pickPrintablePageKey(site);
+  const targetPath = site.pathFor(site.locales[0] as Locale, pageKey);
+  // Distinct non-template emerald brand tokens applied only to the top :root block (DESIGN.md entry).
+  const customBrand = {
+    '--brand-3': 'oklch(0.94 0.04 150)',
+    '--brand-7': 'oklch(0.75 0.11 150)',
+    '--brand-11': 'oklch(0.42 0.14 150)',
+    '--brand-12': 'oklch(0.28 0.09 150)',
+  } as const;
+
+  const scenarios: readonly {
+    label: string;
+    storedTheme: ThemeChoice | null;
+    colorScheme: ThemeChoice;
+    expectDarkScreen: boolean;
+  }[] = [
+    { label: 'dark', storedTheme: 'dark', colorScheme: 'dark', expectDarkScreen: true },
+    { label: 'light', storedTheme: 'light', colorScheme: 'light', expectDarkScreen: false },
+    { label: 'system-dark', storedTheme: null, colorScheme: 'dark', expectDarkScreen: true },
+  ];
+
+  for (const scenario of scenarios) {
+    await page.emulateMedia({ media: 'screen', colorScheme: scenario.colorScheme });
+    await page.addInitScript((storedTheme) => {
+      if (storedTheme) localStorage.setItem('theme', storedTheme);
+      else localStorage.removeItem('theme');
+    }, scenario.storedTheme);
+
+    const response = await page.goto(targetPath);
+    expect(response?.status(), `${targetPath} (${scenario.label})`).toBe(200);
+
+    // Mutate only the top-level :root rule (before any media-scoped rules), mirroring a derived site.
+    const beforeScreen = await page.evaluate((tokens) => {
+      let topRootRule: CSSStyleRule | null = null;
+      for (const sheet of document.styleSheets) {
+        for (const rule of sheet.cssRules) {
+          if (rule instanceof CSSStyleRule && rule.selectorText === ':root') {
+            topRootRule = rule;
+            break;
+          }
+        }
+        if (topRootRule) break;
+      }
+      if (!topRootRule) throw new Error('Top :root rule not found');
+      for (const [name, value] of Object.entries(tokens)) {
+        topRootRule.style.setProperty(name, value);
+      }
+
+      const style = getComputedStyle(document.documentElement);
+      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+      return {
+        expected: {
+          brand3: window.printRgba(tokens['--brand-3']),
+          brand7: window.printRgba(tokens['--brand-7']),
+          brand11: window.printRgba(tokens['--brand-11']),
+          brand12: window.printRgba(tokens['--brand-12']),
+        },
+        screen: {
+          background: readRgba('--background'),
+          foreground: readRgba('--foreground'),
+          primaryText: readRgba('--primary-text'),
+          accent: readRgba('--accent'),
+          logoFilter: style.getPropertyValue('--logo-filter').trim(),
+          dataTheme: document.documentElement.getAttribute('data-theme'),
+        },
+      };
+    }, customBrand);
+
+    // Switch to print media: all screen themes must inherit the derived site's top :root brand tokens.
+    await page.emulateMedia({ media: 'print', colorScheme: scenario.colorScheme });
+    const inPrint = await page.evaluate(() => {
+      const style = getComputedStyle(document.documentElement);
+      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+      return {
+        background: readRgba('--background'),
+        primaryText: readRgba('--primary-text'),
+        accent: readRgba('--accent'),
+        accentForeground: readRgba('--accent-foreground'),
+        infoBorder: readRgba('--info-border'),
+        infoForeground: readRgba('--info-foreground'),
+        buttonPrimaryBg: readRgba('--button-primary-bg'),
+        logoFilter: style.getPropertyValue('--logo-filter').trim(),
+      };
+    });
+
+    expect(inPrint.background.slice(0, 3), `${scenario.label} print paper`).toEqual([
+      255, 255, 255,
+    ]);
+    expect(inPrint.primaryText, `${scenario.label} print --primary-text`).toEqual(
+      beforeScreen.expected.brand11,
+    );
+    expect(inPrint.accent, `${scenario.label} print --accent`).toEqual(
+      beforeScreen.expected.brand3,
+    );
+    expect(inPrint.accentForeground, `${scenario.label} print --accent-foreground`).toEqual(
+      beforeScreen.expected.brand12,
+    );
+    expect(inPrint.infoBorder, `${scenario.label} print --info-border`).toEqual(
+      beforeScreen.expected.brand7,
+    );
+    expect(inPrint.infoForeground, `${scenario.label} print --info-foreground`).toEqual(
+      beforeScreen.expected.brand12,
+    );
+    expect(inPrint.buttonPrimaryBg, `${scenario.label} print --button-primary-bg`).toEqual(
+      beforeScreen.expected.brand11,
+    );
+    expect(inPrint.logoFilter, `${scenario.label} print --logo-filter`).toBe('none');
+
+    // Return to screen media: both explicit and system screen themes must restore identically.
+    await page.emulateMedia({ media: 'screen', colorScheme: scenario.colorScheme });
+    const afterScreen = await page.evaluate(() => {
+      const style = getComputedStyle(document.documentElement);
+      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+      return {
+        background: readRgba('--background'),
+        foreground: readRgba('--foreground'),
+        primaryText: readRgba('--primary-text'),
+        accent: readRgba('--accent'),
+        logoFilter: style.getPropertyValue('--logo-filter').trim(),
+        dataTheme: document.documentElement.getAttribute('data-theme'),
+      };
+    });
+
+    expect(afterScreen, `${scenario.label} screen restoration`).toEqual(beforeScreen.screen);
+    if (scenario.expectDarkScreen) {
+      expect(afterScreen.logoFilter, `${scenario.label} dark logo filter`).toBe('invert(1)');
+    } else {
+      expect(afterScreen.primaryText, `${scenario.label} light brand`).toEqual(
+        beforeScreen.expected.brand11,
+      );
+      expect(afterScreen.logoFilter, `${scenario.label} light logo filter`).toBe('none');
+    }
   }
 });
