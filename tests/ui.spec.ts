@@ -1776,6 +1776,76 @@ test('with reduced motion the drawer and overlays stop moving but keep short fad
   ]);
 });
 
+test('holding an enabled button keeps colour feedback and drops active scale only under reduced motion', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const f = form(site, locale);
+  const home = site.pathFor(locale, 'home');
+  const readButtonState = (target: ReturnType<Page['locator']>) =>
+    target.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        scale: style.scale,
+        background: window.rgba(style.backgroundColor).join(),
+      };
+    });
+  const pressAndRead = async (target: ReturnType<Page['locator']>) => {
+    await page.mouse.move(0, 0);
+    await settled(page);
+    const resting = await readButtonState(target);
+    const box = (await target.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await settled(page);
+    const pressed = await readButtonState(target);
+    // Move off the target before releasing so the press-and-hold does not submit or navigate.
+    await page.mouse.move(0, 0);
+    await page.mouse.up();
+    await settled(page);
+    return { resting, pressed };
+  };
+
+  for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+    const expectedScale = reducedMotion === 'reduce' ? 'none' : '0.98';
+    await page.emulateMedia({ reducedMotion });
+
+    // Primary <button class="button"> on the contact form (enabled once verification completes).
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    await expect(submit).toBeEnabled();
+    const primaryActiveBg = await tokenColor(page, '--button-primary-hover-bg');
+    const primary = await pressAndRead(submit);
+    expect(primary.resting.scale, `${reducedMotion} primary resting scale`).toBe('none');
+    expect(primary.pressed.scale, `${reducedMotion} primary pressed scale`).toBe(expectedScale);
+    expect(primary.pressed.background, `${reducedMotion} primary pressed bg changes`).not.toBe(
+      primary.resting.background,
+    );
+    expect(primary.pressed.background, `${reducedMotion} primary pressed bg token`).toBe(
+      primaryActiveBg,
+    );
+
+    // Outline <a class="button outline"> on the not-found page.
+    await page.goto(`${home === '/' ? '' : home}/missing-offering`);
+    const outlineButton = page
+      .locator('main')
+      .getByRole('link', { name: t.footer.sections.navigation.contact, exact: true });
+    const outlineActiveBg = await tokenColor(page, '--button-outline-hover-bg');
+    const outline = await pressAndRead(outlineButton);
+    expect(outline.resting.scale, `${reducedMotion} outline resting scale`).toBe('none');
+    expect(outline.pressed.scale, `${reducedMotion} outline pressed scale`).toBe(expectedScale);
+    expect(outline.pressed.background, `${reducedMotion} outline pressed bg changes`).not.toBe(
+      outline.resting.background,
+    );
+    expect(outline.pressed.background, `${reducedMotion} outline pressed bg token`).toBe(
+      outlineActiveBg,
+    );
+  }
+});
+
 test('configured submenus open as a full-width panel with keyboard support and collapse in the phone drawer', async ({
   page,
   site,

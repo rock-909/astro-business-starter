@@ -1693,6 +1693,9 @@ textarea[aria-invalid='true'] {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+  .button:not(:disabled):active {
+    scale: none;
+  }
   /* Short fades stay; only the movement goes: the drawer no longer slides and overlays
      no longer rise. */
   .language-panel {
