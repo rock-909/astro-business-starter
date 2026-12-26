@@ -10,8 +10,6 @@ import {
   menuLabels,
   pageContent,
   pathFor,
-  localizedPath,
-  unlocalizedPath,
   type Locale,
   type NavMenu,
   type NavMenuLink,
@@ -32,7 +30,7 @@ const pageLabel = (key: PageKey) =>
   key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title;
 const current = (key: PageKey) => (key === page && !notFound ? ('page' as const) : undefined);
 const languageHref = (language: Locale) =>
-  notFound ? localizedPath(language, unlocalizedPath(Astro.url.pathname)) : pathFor(language, page);
+  notFound ? pathFor(language, 'home') : pathFor(language, page);
 // Typed wide: on a single-language site the comparisons below would otherwise infer `never`.
 const languages: Locale[] = locales;
 const multilingual = languages.length > 1;

@@ -355,6 +355,140 @@ test('unknown routes give localized 404 recovery rather than false business page
   }
 });
 
+test('language switcher on 404 pages goes to the target homepage without query or hash across desktop, mobile and no-JS', async ({
+  page,
+  browser,
+  baseURL,
+  site,
+}) => {
+  const missingPath = (locale: Locale) => {
+    const home = site.pathFor(locale, 'home');
+    return `${home === '/' ? '' : home}/missing-offering?foo=bar#baz`;
+  };
+
+  if (site.locales.length === 1) {
+    const only = homeLocale(site);
+    const response = await page.goto(missingPath(only));
+    expect(response?.status()).toBe(404);
+    await expect(page.locator('meta[name=robots]')).toHaveAttribute('content', 'noindex,nofollow');
+    await expect(page.locator('[data-language-suggestion]')).toHaveCount(0);
+    await expect(page.locator('[data-language-menu], .mobile-language')).toHaveCount(0);
+    await expect(page.locator('[data-locale-link]')).toHaveCount(0);
+    return;
+  }
+
+  for (const from of site.locales) {
+    for (const to of site.locales) {
+      if (from === to) continue;
+      const targetHome = site.pathFor(to, 'home');
+
+      // Desktop with JS enabled: clean homepage navigation + remember preferred locale.
+      await page.setViewportSize({ width: 1280, height: 720 });
+      const desktopRes = await page.goto(missingPath(from));
+      expect(desktopRes?.status(), `${from}->${to} desktop initial 404`).toBe(404);
+      await expect(page.locator('meta[name=robots]')).toHaveAttribute(
+        'content',
+        'noindex,nofollow',
+      );
+      await expect(page.locator('[data-language-suggestion]')).toHaveCount(0);
+      await page.evaluate(() => localStorage.removeItem('preferred-locale'));
+      await openLanguages(page, site);
+      const desktopLink = languageLink(page, site, to);
+      await expect(desktopLink).toHaveAttribute('href', targetHome);
+      const [desktopNav] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().isNavigationRequest() && res.request().frame() === page.mainFrame(),
+        ),
+        desktopLink.click(),
+      ]);
+      expect(desktopNav.status(), `${from}->${to} desktop switch 200`).toBe(200);
+      await expect(page.locator('html')).toHaveAttribute('lang', to);
+      const desktopUrl = new URL(page.url());
+      expect(desktopUrl.pathname).toBe(targetHome);
+      expect(desktopUrl.search).toBe('');
+      expect(desktopUrl.hash).toBe('');
+      expect(await page.evaluate(() => localStorage.getItem('preferred-locale'))).toBe(to);
+
+      // Mobile drawer with JS enabled: clean homepage navigation + remember preferred locale.
+      await page.setViewportSize({ width: 375, height: 812 });
+      const mobileRes = await page.goto(missingPath(from));
+      expect(mobileRes?.status(), `${from}->${to} mobile initial 404`).toBe(404);
+      await expect(page.locator('meta[name=robots]')).toHaveAttribute(
+        'content',
+        'noindex,nofollow',
+      );
+      await expect(page.locator('[data-language-suggestion]')).toHaveCount(0);
+      await page.evaluate(() => localStorage.removeItem('preferred-locale'));
+      await openLanguages(page, site);
+      const mobileLink = languageLink(page, site, to);
+      await expect(mobileLink).toHaveAttribute('href', targetHome);
+      const [mobileNav] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().isNavigationRequest() && res.request().frame() === page.mainFrame(),
+        ),
+        mobileLink.click(),
+      ]);
+      expect(mobileNav.status(), `${from}->${to} mobile switch 200`).toBe(200);
+      await expect(page.locator('html')).toHaveAttribute('lang', to);
+      const mobileUrl = new URL(page.url());
+      expect(mobileUrl.pathname).toBe(targetHome);
+      expect(mobileUrl.search).toBe('');
+      expect(mobileUrl.hash).toBe('');
+      expect(await page.evaluate(() => localStorage.getItem('preferred-locale'))).toBe(to);
+
+      // JS disabled: server-rendered href navigates directly to target homepage (desktop & mobile).
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false, baseURL });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        await noJsPage.setViewportSize({ width: 1280, height: 720 });
+        const noJsDesktopRes = await noJsPage.goto(missingPath(from));
+        expect(noJsDesktopRes?.status(), `${from}->${to} no-JS desktop initial 404`).toBe(404);
+        await languageTrigger(noJsPage, site, from).click();
+        const noJsDesktopLink = languageLink(noJsPage, site, to);
+        await expect(noJsDesktopLink).toHaveAttribute('href', targetHome);
+        const [noJsDesktopNav] = await Promise.all([
+          noJsPage.waitForResponse(
+            (res) =>
+              res.request().isNavigationRequest() && res.request().frame() === noJsPage.mainFrame(),
+          ),
+          noJsDesktopLink.click(),
+        ]);
+        expect(noJsDesktopNav.status(), `${from}->${to} no-JS desktop switch 200`).toBe(200);
+        await expect(noJsPage.locator('html')).toHaveAttribute('lang', to);
+        const noJsDesktopUrl = new URL(noJsPage.url());
+        expect(noJsDesktopUrl.pathname).toBe(targetHome);
+        expect(noJsDesktopUrl.search).toBe('');
+        expect(noJsDesktopUrl.hash).toBe('');
+
+        await noJsPage.setViewportSize({ width: 375, height: 812 });
+        const noJsMobileRes = await noJsPage.goto(missingPath(from));
+        expect(noJsMobileRes?.status(), `${from}->${to} no-JS mobile initial 404`).toBe(404);
+        await noJsPage.getByRole('banner').locator('[data-mobile-fallback] > summary').click();
+        await languageTrigger(noJsPage, site, from).click();
+        const noJsMobileLink = languageLink(noJsPage, site, to);
+        await expect(noJsMobileLink).toHaveAttribute('href', targetHome);
+        const [noJsMobileNav] = await Promise.all([
+          noJsPage.waitForResponse(
+            (res) =>
+              res.request().isNavigationRequest() && res.request().frame() === noJsPage.mainFrame(),
+          ),
+          noJsMobileLink.click(),
+        ]);
+        expect(noJsMobileNav.status(), `${from}->${to} no-JS mobile switch 200`).toBe(200);
+        await expect(noJsPage.locator('html')).toHaveAttribute('lang', to);
+        const noJsMobileUrl = new URL(noJsPage.url());
+        expect(noJsMobileUrl.pathname).toBe(targetHome);
+        expect(noJsMobileUrl.search).toBe('');
+        expect(noJsMobileUrl.hash).toBe('');
+      } finally {
+        await noJsContext.close();
+      }
+    }
+  }
+});
+
 test('locale switch preserves route, query, hash and unsent buyer fields', async ({
   page,
   site,

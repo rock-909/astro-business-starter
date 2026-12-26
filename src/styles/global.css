@@ -116,58 +116,60 @@
   background: var(--background);
   color: var(--foreground);
 }
-:root[data-theme='dark'] {
-  color-scheme: dark;
-  --brand-1: oklch(0.15 0.015 245);
-  --brand-2: oklch(0.17 0.025 244);
-  --brand-3: oklch(0.1928 0.0331 242.5459);
-  --brand-4: oklch(0.24 0.05 245);
-  --brand-5: oklch(0.29 0.065 245);
-  --brand-6: oklch(0.34 0.075 245);
-  --brand-7: oklch(0.4 0.08 245);
-  --brand-8: oklch(0.5 0.12 245);
-  --brand-9: oklch(0.6692 0.1607 245.011);
-  --brand-10: oklch(0.72 0.14 245);
-  --brand-11: oklch(0.78 0.08 245);
-  --brand-12: oklch(0.9 0.04 245);
-  --neutral-1: oklch(0.17 0.004 250);
-  --neutral-2: oklch(0.2097 0.008 274.5332);
-  --neutral-3: oklch(0.225 0.006 260);
-  --neutral-4: oklch(0.24 0.005 255);
-  --neutral-5: oklch(0.255 0.005 250);
-  --neutral-6: oklch(0.2674 0.0047 248.0045);
-  --neutral-7: oklch(0.33 0.006 248);
-  --neutral-8: oklch(0.45 0.007 248);
-  --neutral-9: oklch(0.5637 0.0078 247.9662);
-  --neutral-10: oklch(0.6 0.008 248);
-  --neutral-11: oklch(0.64 0.008 248);
-  --neutral-12: oklch(0.9328 0.0025 228.7857);
-  /* Interactive control border: >= 3:1 non-text contrast on page, popover, and muted surfaces. */
-  --control-border: oklch(0.55 0.007 248);
-  /* Input boundary: 3.47:1 on the near-black page, 3.22:1 on cards. */
-  --input: oklch(0.52 0.007 248);
-  /* Cards, menus and the cookie card sit one step above the near-black page. */
-  --popover: var(--neutral-2);
-  --nav-link-underline: var(--neutral-8);
-  --theme-switch-icon: var(--neutral-10);
-  --logo-filter: invert(1);
-  /* Dark primary buttons use the bright step 9 with near-black text. */
-  --button-primary-bg: var(--brand-9);
-  --button-primary-hover-bg: var(--brand-10);
-  --button-primary-disabled-bg: var(--neutral-4);
-  --button-primary-disabled-fg: oklch(0.84 0.006 248);
-  --button-primary-disabled-border: var(--neutral-8);
-  --success-muted: oklch(0.22 0.03 155);
-  --success-border: oklch(0.34 0.05 155);
-  --success-foreground: oklch(0.82 0.08 155);
-  --warning-muted: oklch(0.24 0.035 72);
-  --warning-border: oklch(0.36 0.06 72);
-  --warning-foreground: oklch(0.84 0.08 72);
-  --error-muted: oklch(0.22 0.04 27);
-  --error-border: oklch(0.36 0.08 27);
-  --error-foreground: oklch(0.84 0.1 27);
+@media screen {
+  :root[data-theme='dark'] {
+    color-scheme: dark;
+    --brand-1: oklch(0.15 0.015 245);
+    --brand-2: oklch(0.17 0.025 244);
+    --brand-3: oklch(0.1928 0.0331 242.5459);
+    --brand-4: oklch(0.24 0.05 245);
+    --brand-5: oklch(0.29 0.065 245);
+    --brand-6: oklch(0.34 0.075 245);
+    --brand-7: oklch(0.4 0.08 245);
+    --brand-8: oklch(0.5 0.12 245);
+    --brand-9: oklch(0.6692 0.1607 245.011);
+    --brand-10: oklch(0.72 0.14 245);
+    --brand-11: oklch(0.78 0.08 245);
+    --brand-12: oklch(0.9 0.04 245);
+    --neutral-1: oklch(0.17 0.004 250);
+    --neutral-2: oklch(0.2097 0.008 274.5332);
+    --neutral-3: oklch(0.225 0.006 260);
+    --neutral-4: oklch(0.24 0.005 255);
+    --neutral-5: oklch(0.255 0.005 250);
+    --neutral-6: oklch(0.2674 0.0047 248.0045);
+    --neutral-7: oklch(0.33 0.006 248);
+    --neutral-8: oklch(0.45 0.007 248);
+    --neutral-9: oklch(0.5637 0.0078 247.9662);
+    --neutral-10: oklch(0.6 0.008 248);
+    --neutral-11: oklch(0.64 0.008 248);
+    --neutral-12: oklch(0.9328 0.0025 228.7857);
+    /* Interactive control border: >= 3:1 non-text contrast on page, popover, and muted surfaces. */
+    --control-border: oklch(0.55 0.007 248);
+    /* Input boundary: 3.47:1 on the near-black page, 3.22:1 on cards. */
+    --input: oklch(0.52 0.007 248);
+    /* Cards, menus and the cookie card sit one step above the near-black page. */
+    --popover: var(--neutral-2);
+    --nav-link-underline: var(--neutral-8);
+    --theme-switch-icon: var(--neutral-10);
+    --logo-filter: invert(1);
+    /* Dark primary buttons use the bright step 9 with near-black text. */
+    --button-primary-bg: var(--brand-9);
+    --button-primary-hover-bg: var(--brand-10);
+    --button-primary-disabled-bg: var(--neutral-4);
+    --button-primary-disabled-fg: oklch(0.84 0.006 248);
+    --button-primary-disabled-border: var(--neutral-8);
+    --success-muted: oklch(0.22 0.03 155);
+    --success-border: oklch(0.34 0.05 155);
+    --success-foreground: oklch(0.82 0.08 155);
+    --warning-muted: oklch(0.24 0.035 72);
+    --warning-border: oklch(0.36 0.06 72);
+    --warning-foreground: oklch(0.84 0.08 72);
+    --error-muted: oklch(0.22 0.04 27);
+    --error-border: oklch(0.36 0.08 27);
+    --error-foreground: oklch(0.84 0.1 27);
+  }
 }
-@media (prefers-color-scheme: dark) {
+@media screen and (prefers-color-scheme: dark) {
   :root:not([data-theme='light']):not([data-theme='dark']) {
     color-scheme: dark;
     --brand-1: oklch(0.15 0.015 245);
@@ -1895,5 +1897,74 @@ textarea[aria-invalid='true'] {
 @keyframes overlay-fade {
   from {
     opacity: 0;
+  }
+}
+@media print {
+  :root {
+    --background: #ffffff;
+    --card: #ffffff;
+    --popover: #ffffff;
+    --shadow: none;
+    --shadow-xs: none;
+  }
+  html,
+  body {
+    background: var(--background);
+    color: var(--foreground);
+  }
+  body {
+    min-height: auto;
+  }
+  .site-header {
+    position: static;
+    background: var(--background);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+  *,
+  *::before,
+  *::after {
+    box-shadow: none !important;
+    transition: none !important;
+    animation: none !important;
+  }
+  html[data-consent-pending] .cookie-banner[hidden],
+  [data-cookie-banner],
+  html[data-language-suggest] body [data-language-suggestion][hidden],
+  [data-language-suggestion],
+  .theme-switcher,
+  [data-open-consent-item],
+  .skip-link,
+  .experiment-strip,
+  .mobile-menu,
+  .header-nav,
+  .header-right,
+  .drawer,
+  .content-toc {
+    display: none !important;
+  }
+  .static-content.has-toc {
+    display: block;
+  }
+  h1,
+  h2,
+  h3 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  .site-footer,
+  .footer-inner,
+  .footer-bottom,
+  table,
+  tr,
+  .content-table,
+  .fallback,
+  .form-status {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .content-table {
+    overflow-x: visible;
   }
 }

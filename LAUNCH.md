@@ -4,7 +4,7 @@
 
 ## 1. 替换内容并通过静态门禁
 
-1. 按 [README.md](README.md) 的“派生站点改哪里”替换身份、域名、联系方式、品牌文件和 EN/ES 文案，审阅双语法律正文后才把 `src/site-data.json` 的 `readiness` 标记改为 `true`。
+1. 按 [README.md](README.md) 的“派生站点改哪里”替换身份、域名、联系方式、品牌文件（含 `brandAssets.favicon` / `public/icon.svg`）和 EN/ES 文案，审阅双语法律正文后才把 `src/site-data.json` 的 `readiness` 标记改为 `true`。
 2. 把 `wrangler.jsonc` 的 `name` 改成本站在 Cloudflare 账户内唯一的 Worker 名。Cloudflare 按“账户 + Worker 名”识别 Worker：沿用模板名 `astro-business-starter` 时，同一账户里另一个派生站的部署会替换这个站的代码、域名和 `vars`，并沿用它的 secret。
 3. 运行：
 
@@ -14,7 +14,7 @@
    PUBLIC_APP_ENV=production npm run build
    ```
 
-`readiness` 会拒绝：缺失或哨兵配置值、模板 Worker 名、模板身份、未审阅或未完成的法律文案（每种登记语言）、缺少的语言内容文件、`messages.json` 与非法律页面模块（如 `contact.ts`）里残留的模板措辞（如 “non-production”“Inquiry site”“Sitio de consultas”“EN / ES”“sitio de referencia”）、`public/` 下不存在的根相对品牌文件（`brandAssets.ogImage`、`brandAssets.favicon`、`brandAssets.logo.horizontal`），仍是模板分享图（图上写着 “Non-production reference site”）的 `brandAssets.ogImage`，以及缺少某种语言文字或链到未登记页面的页头二级菜单。`PUBLIC_APP_ENV` 只接受 `production` 或 `experiment`，`Production`、`prod` 等写法会让构建直接失败。通过只说明配置前提齐全，不证明凭证有效、绑定已到 Cloudflare 或邮件已送达。
+`readiness` 会拒绝：缺失或哨兵配置值、模板 Worker 名、模板身份、未审阅或未完成的法律文案（每种登记语言）、缺少的语言内容文件、`messages.json` 与非法律页面模块（如 `contact.ts`）里残留的模板措辞（如 “non-production”“Inquiry site”“Sitio de consultas”“EN / ES”“sitio de referencia”）、`public/` 下不存在的根相对品牌文件（`brandAssets.ogImage`、`brandAssets.favicon`、`brandAssets.logo.horizontal`），仍是模板分享图（图上写着 “Non-production reference site”）的 `brandAssets.ogImage`，仍是模板图标（默认 `public/icon.svg` 字节，含重命名副本）的 `brandAssets.favicon`，以及缺少某种语言文字或链到未登记页面的页头二级菜单。`PUBLIC_APP_ENV` 只接受 `production` 或 `experiment`，`Production`、`prod` 等写法会让构建直接失败。通过只说明配置前提齐全，不证明凭证有效、绑定已到 Cloudflare 或邮件已送达。
 
 4. 部署：
 
