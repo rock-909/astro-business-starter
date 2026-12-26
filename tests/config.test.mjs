@@ -48,8 +48,14 @@ const rewriteTemplateLeaves = (node, path = '') => {
     else if (!templateOnlyKeys.test(leaf) && templateCopy.test(value)) node[key] = launchCopy;
   }
 };
-const writePage = (root, locale, page, text, comment = '', seoTitle = page) => {
-  const file = join(root, `src/content/pages/${locale}/${page}.md`);
+const removePage = (root, locale, page) => {
+  for (const ext of ['md', 'mdx']) {
+    rmSync(join(root, `src/content/pages/${locale}/${page}.${ext}`), { force: true });
+  }
+};
+const writePage = (root, locale, page, text, comment = '', seoTitle = page, ext = 'md') => {
+  removePage(root, locale, page);
+  const file = join(root, `src/content/pages/${locale}/${page}.${ext}`);
   mkdirSync(dirname(file), { recursive: true });
   const frontmatter = stringifyYaml({
     title: page,
@@ -258,7 +264,14 @@ test('readiness names a registered page or language whose content is missing ins
   const fixture = launchFixture();
   try {
     const [locale] = locales;
-    rmSync(join(fixture, `src/content/pages/${locale}/terms.md`));
+    // A valid .mdx legal page satisfies readiness when .md is absent.
+    writePage(fixture, locale, 'terms', 'Owner approved legal copy', '', 'terms', 'mdx');
+    assert.deepEqual(
+      readinessIssues(productionPrerequisites, launchIdentity, pathToFileURL(`${fixture}/`)),
+      [],
+    );
+    // Removing both .md and .mdx reports the page as missing.
+    removePage(fixture, locale, 'terms');
     rmSync(join(fixture, `src/content/${locale}/messages.json`));
     const issues = readinessIssues(
       productionPrerequisites,
@@ -869,7 +882,8 @@ test('the build refuses a page FAQ with an empty answer or that is not a list', 
   try {
     cpSync(resolve('src'), join(fixture, 'src'), { recursive: true });
     symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
-    const page = (faq) =>
+    const page = (faq) => {
+      removePage(fixture, locales[0], 'contact');
       writeFileSync(
         join(fixture, `src/content/pages/${locales[0]}/contact.md`),
         `---\n${stringifyYaml({
@@ -879,6 +893,7 @@ test('the build refuses a page FAQ with an empty answer or that is not a list', 
           faq,
         }).trimEnd()}\n---\n\nText\n`,
       );
+    };
     const valid = { question: 'When do you reply?', answer: 'Within a day.' };
     page([valid]);
     const loaded = await loadSite(fixture);
@@ -1039,6 +1054,19 @@ function createFrozenBilingualFixture(prefix) {
     'navMenus',
   );
   writeFileSync(routesFile, routes);
+
+  // Align src/site.ts Messages type source with the frozen 'en' default locale
+  // (a derived site that dropped English may point defaultMessages to e.g. fr/messages.json).
+  const siteFile = join(fixture, 'src/site.ts');
+  writeFileSync(
+    siteFile,
+    replaceBlock(
+      readFileSync(siteFile, 'utf8'),
+      /^import type defaultMessages from ['"]\.\/content\/[^'"]+\/messages\.json['"];$/m,
+      "import type defaultMessages from './content/en/messages.json';",
+      'defaultMessages import',
+    ),
+  );
 
   // Freeze messages.json for en and es from whichever default locale messages exist in checkout.
   const sourceLocale = existsSync(join(checkout, 'src/content/en/messages.json'))
@@ -1647,6 +1675,111 @@ test('migrating legacy derived messages.json without articles fails until articl
     );
     assert.ok(existsSync(join(fixture, 'dist/client/articles/index.html')));
     assert.ok(existsSync(join(fixture, 'dist/client/es/articles/index.html')));
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('non-en/es default locale derived site (fr-only with .mdx terms) fails check/build without articles and passes after merging articles', async () => {
+  const { fixture, runAstro, runReadiness } = createFrozenBilingualFixture('astro-fr-only-');
+  try {
+    // Reconfigure fixture to a valid fr-only derived site:
+    // - src/site-routes.ts registers only `fr`
+    // - src/site.ts points defaultMessages type source to ./content/fr/messages.json
+    // - src/content/pages/fr/terms.mdx uses MDX instead of .md
+    const routesFile = join(fixture, 'src/site-routes.ts');
+    writeFileSync(
+      routesFile,
+      replaceBlock(
+        readFileSync(routesFile, 'utf8'),
+        /export const localeTable = \{[\s\S]*?\} as const satisfies Record<string, \{ name: string; ogLocale: string \}>;/,
+        `export const localeTable = {\n  fr: { name: 'Français', ogLocale: 'fr_FR' },\n} as const satisfies Record<string, { name: string; ogLocale: string }>;`,
+        'localeTable',
+      ),
+    );
+    const siteFile = join(fixture, 'src/site.ts');
+    writeFileSync(
+      siteFile,
+      replaceBlock(
+        readFileSync(siteFile, 'utf8'),
+        /^import type defaultMessages from ['"]\.\/content\/[^'"]+\/messages\.json['"];$/m,
+        "import type defaultMessages from './content/fr/messages.json';",
+        'defaultMessages import',
+      ),
+    );
+
+    const frMessages = JSON.parse(
+      readFileSync(join(fixture, 'src/content/en/messages.json'), 'utf8'),
+    );
+    const savedArticles = frMessages.articles;
+    delete frMessages.articles;
+    frMessages.home.title = 'Atelier Nordique — Titre Personnalisé';
+
+    rmSync(join(fixture, 'src/content'), { recursive: true, force: true });
+    mkdirSync(join(fixture, 'src/content/fr'), { recursive: true });
+    writeFileSync(
+      join(fixture, 'src/content/fr/messages.json'),
+      JSON.stringify(frMessages, null, 2),
+    );
+    writePage(fixture, 'fr', 'contact', launchCopy);
+    writePage(fixture, 'fr', 'privacy', 'Owner approved legal copy');
+    writePage(fixture, 'fr', 'terms', 'Owner approved legal copy', '', 'terms', 'mdx');
+
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          ...launchIdentity,
+          readiness: {
+            ownerConfirmedIdentity: true,
+            legalReviewed: { fr: true },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // Without `articles`, astro check and astro build must fail.
+    const failedCheck = runAstro(['check']);
+    assert.notEqual(
+      failedCheck.status,
+      0,
+      'astro check must fail when fr/messages.json lacks articles',
+    );
+    const failedBuild = runAstro(['build'], {
+      ...productionPrerequisites,
+      PUBLIC_APP_ENV: 'production',
+      PUBLIC_SITE_URL: 'https://supplier.co.uk',
+    });
+    assert.notEqual(
+      failedBuild.status,
+      0,
+      'astro build must fail when fr/messages.json lacks articles',
+    );
+
+    // Merge `articles` without overwriting custom copy: check, readiness, and build must all pass.
+    frMessages.articles = savedArticles;
+    writeFileSync(
+      join(fixture, 'src/content/fr/messages.json'),
+      JSON.stringify(frMessages, null, 2),
+    );
+    const okCheck = runAstro(['check']);
+    assert.equal(okCheck.status, 0, okCheck.stdout + okCheck.stderr);
+    const okReadiness = runReadiness();
+    assert.equal(okReadiness.status, 0, okReadiness.stdout + okReadiness.stderr);
+    const okBuild = runAstro(['build'], {
+      ...productionPrerequisites,
+      PUBLIC_APP_ENV: 'production',
+      PUBLIC_SITE_URL: 'https://supplier.co.uk',
+    });
+    assert.equal(okBuild.status, 0, okBuild.stdout + okBuild.stderr);
+    assert.match(
+      readFileSync(join(fixture, 'dist/client/index.html'), 'utf8'),
+      /Atelier Nordique — Titre Personnalisé/,
+    );
+    assert.ok(existsSync(join(fixture, 'dist/client/terms/index.html')));
+    assert.ok(existsSync(join(fixture, 'dist/client/articles/index.html')));
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }

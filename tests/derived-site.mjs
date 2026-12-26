@@ -196,7 +196,8 @@ export function writeDerivedSite(repo = '.') {
   writeFileSync(routes, registry);
   for (const locale of keptLocales) {
     const file = join(root, `src/content/pages/${locale}/about.md`);
-    if (!existsSync(file)) {
+    const mdxFile = join(root, `src/content/pages/${locale}/about.mdx`);
+    if (!existsSync(file) && !existsSync(mdxFile)) {
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, markdownPage(aboutPage.metadata, aboutPage.content));
     }
@@ -220,7 +221,10 @@ export function writeDerivedSite(repo = '.') {
       setPath(messages, path, value);
     messages.navigation.menus = { [derivedMenu.key]: menuLabels };
     writeFileSync(file, JSON.stringify(messages, null, 2));
-    for (const [page, title] of Object.entries(copy[locale].pages))
+    for (const [page, title] of Object.entries(copy[locale].pages)) {
+      for (const ext of ['md', 'mdx']) {
+        rmSync(join(root, `src/content/pages/${locale}/${page}.${ext}`), { force: true });
+      }
       writeFileSync(
         join(root, `src/content/pages/${locale}/${page}.md`),
         markdownPage(
@@ -233,6 +237,7 @@ export function writeDerivedSite(repo = '.') {
           `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
         ),
       );
+    }
   }
   // Publish a frozen derived-site article with a custom slug while template drafts stay unpublished.
   for (const locale of keptLocales) {
