@@ -245,3 +245,313 @@ test('axe reports a field without a label and text without contrast', async ({ p
   expect(rules).toContain('label');
   expect(rules).toContain('color-contrast');
 });
+
+async function measureContrast(page: Page, fgColor: string, bgColor: string): Promise<number> {
+  return page.evaluate(
+    ([fg, bg]) => {
+      const toSrgb = (value: string): [number, number, number] => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext('2d')!;
+        ctx.fillStyle = value;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        return [r, g, b];
+      };
+      const luminance = ([r, g, b]: [number, number, number]) => {
+        const [rl, gl, bl] = [r, g, b].map((c) => {
+          const s = c / 255;
+          return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+      };
+      const l1 = luminance(toSrgb(fg));
+      const l2 = luminance(toSrgb(bg));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    },
+    [fgColor, bgColor],
+  );
+}
+
+for (const theme of themes) {
+  test.describe(`control borders and non-text contrast, ${theme} theme`, () => {
+    test.use({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
+    test.beforeEach(async ({ page }) => {
+      if (theme === 'dark') await page.addInitScript(() => localStorage.setItem('theme', 'dark'));
+    });
+
+    test('--control-border meets >= 3:1 contrast on all surfaces and scales in prefers-contrast', async ({
+      page,
+      site,
+    }) => {
+      await page.goto(site.pathFor(site.locales[0], 'home'));
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+
+      const tokens = await page.evaluate(() => {
+        const s = getComputedStyle(document.documentElement);
+        return {
+          controlBorder: s.getPropertyValue('--control-border').trim(),
+          foreground: s.getPropertyValue('--foreground').trim(),
+          background: s.getPropertyValue('--background').trim(),
+          card: s.getPropertyValue('--card').trim(),
+          popover: s.getPropertyValue('--popover').trim(),
+          muted: s.getPropertyValue('--muted').trim(),
+        };
+      });
+
+      for (const surface of ['background', 'card', 'popover', 'muted'] as const) {
+        const ratio = await measureContrast(page, tokens.controlBorder, tokens[surface]);
+        expect(ratio, `${theme} --control-border vs --${surface}`).toBeGreaterThanOrEqual(3);
+      }
+
+      // Skip link renders a 2px --control-border border on focus.
+      const skipLink = page.locator('.skip-link');
+      await skipLink.focus();
+      const skipStyles = await skipLink.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return {
+          borderTopWidth: s.borderTopWidth,
+          borderTopStyle: s.borderTopStyle,
+          borderTopColor: s.borderTopColor,
+        };
+      });
+      expect(skipStyles.borderTopWidth).toBe('2px');
+      expect(skipStyles.borderTopStyle).toBe('solid');
+      const skipRatio = await measureContrast(page, skipStyles.borderTopColor, tokens.background);
+      expect(skipRatio, `${theme} .skip-link border vs --background`).toBeGreaterThanOrEqual(3);
+
+      // prefers-contrast: more maps --control-border to --foreground in both themes.
+      await page.emulateMedia({ contrast: 'more' });
+      const highContrast = await page.evaluate(() => {
+        const s = getComputedStyle(document.documentElement);
+        return {
+          controlBorder: s.getPropertyValue('--control-border').trim(),
+          foreground: s.getPropertyValue('--foreground').trim(),
+        };
+      });
+      const hcRatio = await measureContrast(page, highContrast.controlBorder, tokens.background);
+      const fgRatio = await measureContrast(page, highContrast.foreground, tokens.background);
+      expect(hcRatio).toBeCloseTo(fgRatio, 2);
+    });
+
+    test('outline buttons, cookie customize chevron, and theme switcher borders pass checks', async ({
+      page,
+      site,
+    }) => {
+      const locale = site.locales[0];
+      const { cookie } = site.messages(locale);
+      await page.goto(site.pathFor(locale, 'home'));
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+
+      // Cookie banner outline buttons meet >= 3:1 contrast against --popover.
+      const bannerBg = await page
+        .locator('.cookie-banner')
+        .evaluate((el) => getComputedStyle(el).backgroundColor);
+      const cookieOutlines = page.locator('.cookie-banner .button.outline');
+      const count = await cookieOutlines.count();
+      expect(count).toBeGreaterThanOrEqual(3);
+      for (let i = 0; i < count; i++) {
+        const btn = cookieOutlines.nth(i);
+        if (!(await btn.isVisible())) continue;
+        const borderColor = await btn.evaluate((el) => getComputedStyle(el).borderTopColor);
+        const ratio = await measureContrast(page, borderColor, bannerBg);
+        expect(ratio, `${theme} cookie .button.outline[${i}]`).toBeGreaterThanOrEqual(3);
+      }
+
+      // Expanded cookie-customize shows --foreground border and rotated chevron on desktop.
+      const customize = page.getByRole('button', { name: cookie.customize, exact: true });
+      const chevron = customize.locator('> .chevron');
+      await expect(chevron).toBeVisible();
+      await customize.click();
+      await expect(customize).toHaveAttribute('aria-expanded', 'true');
+      await expect(async () => {
+        const expanded = await customize.evaluate((el) => {
+          const btnStyle = getComputedStyle(el);
+          const rootStyle = getComputedStyle(document.documentElement);
+          const svg = el.querySelector('.chevron')!;
+          return {
+            borderColor: btnStyle.borderTopColor,
+            foreground: rootStyle.getPropertyValue('--foreground').trim(),
+            chevronRotate: getComputedStyle(svg).rotate,
+          };
+        });
+        const expandedRatio = await measureContrast(page, expanded.borderColor, bannerBg);
+        const fgRatio = await measureContrast(page, expanded.foreground, bannerBg);
+        expect(expandedRatio).toBeCloseTo(fgRatio, 2);
+        expect(expanded.chevronRotate).toBe('180deg');
+      }).toPass();
+
+      // Theme switcher uses real CSS borders, no ring box-shadow, and keeps 24x24 buttons.
+      const switcher = page.locator('.theme-switcher');
+      const switcherStyles = await switcher.evaluate((el) => {
+        const s = getComputedStyle(el);
+        const buttons = [...el.querySelectorAll('button')].map((b) => {
+          const bs = getComputedStyle(b);
+          const rect = b.getBoundingClientRect();
+          return {
+            pressed: b.getAttribute('aria-pressed'),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            borderWidth: bs.borderTopWidth,
+            borderStyle: bs.borderTopStyle,
+            borderColor: bs.borderTopColor,
+            boxShadow: bs.boxShadow,
+          };
+        });
+        return {
+          borderWidth: s.borderTopWidth,
+          borderStyle: s.borderTopStyle,
+          borderColor: s.borderTopColor,
+          boxShadow: s.boxShadow,
+          buttons,
+        };
+      });
+      expect(switcherStyles.borderWidth).toBe('1px');
+      expect(switcherStyles.borderStyle).toBe('solid');
+      expect(switcherStyles.boxShadow).toBe('none');
+      const bg = await page.evaluate(() =>
+        getComputedStyle(document.documentElement).getPropertyValue('--background').trim(),
+      );
+      expect(await measureContrast(page, switcherStyles.borderColor, bg)).toBeGreaterThanOrEqual(3);
+      for (const b of switcherStyles.buttons) {
+        expect(b.width).toBe(24);
+        expect(b.height).toBe(24);
+        expect(b.borderWidth).toBe('1px');
+        expect(b.borderStyle).toBe('solid');
+        if (b.pressed === 'true') {
+          expect(await measureContrast(page, b.borderColor, bg)).toBeGreaterThanOrEqual(3);
+        }
+      }
+
+      // /404 outline button meets >= 3:1 contrast on desktop and mobile.
+      const missing = `${site.pathFor(locale, 'home').replace(/\/$/, '')}/no-such-page`;
+      await page.goto(missing);
+      for (const vp of [
+        { width: 1280, height: 800 },
+        { width: 375, height: 812 },
+      ]) {
+        await page.setViewportSize(vp);
+        const outlineBtn = page.locator('.not-found-actions .button.outline').first();
+        await expect(outlineBtn).toBeVisible();
+        const borderColor = await outlineBtn.evaluate((el) => getComputedStyle(el).borderTopColor);
+        const ratio = await measureContrast(page, borderColor, bg);
+        expect(
+          ratio,
+          `${theme} /404 .button.outline at ${vp.width}x${vp.height}`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    });
+  });
+}
+
+test('forced-colors: active preserves theme switcher and expanded cookie-customize borders', async ({
+  page,
+  site,
+}) => {
+  const locale = site.locales[0];
+  const { cookie } = site.messages(locale);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.emulateMedia({ forcedColors: 'active' });
+  await page.goto(site.pathFor(locale, 'home'));
+
+  const switcher = page.locator('.theme-switcher');
+  const pressed = switcher.locator("button[aria-pressed='true']");
+  const customize = page.getByRole('button', { name: cookie.customize, exact: true });
+  await customize.click();
+  await expect(customize).toHaveAttribute('aria-expanded', 'true');
+
+  const styles = await page.evaluate(() => {
+    const sw = getComputedStyle(document.querySelector('.theme-switcher')!);
+    const active = getComputedStyle(
+      document.querySelector(".theme-switcher button[aria-pressed='true']")!,
+    );
+    const cust = getComputedStyle(
+      document.querySelector(".cookie-customize[aria-expanded='true']")!,
+    );
+    return {
+      switcherBorderWidth: sw.borderTopWidth,
+      switcherBorderStyle: sw.borderTopStyle,
+      switcherBorderColor: sw.borderTopColor,
+      activeBorderWidth: active.borderTopWidth,
+      activeBorderStyle: active.borderTopStyle,
+      activeBorderColor: active.borderTopColor,
+      activeBackground: active.backgroundColor,
+      activeColor: active.color,
+      customizeBorderWidth: cust.borderTopWidth,
+      customizeBorderStyle: cust.borderTopStyle,
+      customizeBorderColor: cust.borderTopColor,
+    };
+  });
+
+  expect(styles.switcherBorderWidth).toBe('1px');
+  expect(styles.switcherBorderStyle).toBe('solid');
+  expect(styles.activeBorderWidth).toBe('1px');
+  expect(styles.activeBorderStyle).toBe('solid');
+  expect(styles.activeBackground).not.toBe('rgba(0, 0, 0, 0)');
+  expect(styles.activeColor).not.toBe(styles.activeBackground);
+  expect(styles.customizeBorderWidth).toBe('1px');
+  expect(styles.customizeBorderStyle).toBe('solid');
+  await expect(pressed).toBeVisible();
+});
+
+for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+  test(`cookie-customize chevron expands and collapses cleanly (${reducedMotion})`, async ({
+    page,
+    site,
+  }) => {
+    const locale = site.locales[0];
+    const { cookie } = site.messages(locale);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.emulateMedia({ reducedMotion });
+    await page.goto(site.pathFor(locale, 'home'));
+
+    const customize = page.getByRole('button', { name: cookie.customize, exact: true });
+    const chevron = customize.locator('> .chevron');
+    await expect(chevron).toBeVisible();
+
+    const readState = () =>
+      customize.evaluate((el) => {
+        const svg = el.querySelector('.chevron')!;
+        const style = getComputedStyle(svg);
+        const btnRect = el.getBoundingClientRect();
+        return {
+          expanded: el.getAttribute('aria-expanded'),
+          rotate: style.rotate,
+          transitionDuration: style.transitionDuration,
+          width: Math.round(btnRect.width),
+          height: Math.round(btnRect.height),
+        };
+      });
+
+    const initial = await readState();
+    expect(initial.expanded).toBe('false');
+    expect(['none', '0deg']).toContain(initial.rotate);
+    const durationSec = Number.parseFloat(initial.transitionDuration);
+    if (reducedMotion === 'reduce') {
+      expect(durationSec).toBeLessThanOrEqual(0.0001);
+    } else {
+      expect(durationSec).toBeCloseTo(0.15, 3);
+    }
+
+    // Expand: pre-trigger -> settled 180deg without button size shift.
+    await customize.click();
+    await expect(customize).toHaveAttribute('aria-expanded', 'true');
+    await expect(async () => {
+      const state = await readState();
+      expect(state.rotate).toBe('180deg');
+      expect(state.width).toBe(initial.width);
+      expect(state.height).toBe(initial.height);
+    }).toPass();
+
+    // Collapse: expanded -> settled 0deg/none without button size shift.
+    await customize.click();
+    await expect(customize).toHaveAttribute('aria-expanded', 'false');
+    await expect(async () => {
+      const state = await readState();
+      expect(['none', '0deg']).toContain(state.rotate);
+      expect(state.width).toBe(initial.width);
+      expect(state.height).toBe(initial.height);
+    }).toPass();
+  });
+}
