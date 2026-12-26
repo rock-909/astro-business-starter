@@ -1180,26 +1180,33 @@ test('on short viewports, header and cookie card unstick so Tab focus and Custom
           const focused = document.activeElement as HTMLElement | null;
           if (!focused || focused === document.body) return null;
           if (focused.closest('[data-cookie-banner]')) return { inCard: true } as const;
-          const rect = focused.getBoundingClientRect();
-          const inViewport =
-            Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0)) > 0 &&
-            Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0)) > 0;
+          const rects = Array.from(focused.getClientRects());
+          const boxes = rects.length > 0 ? rects : [focused.getBoundingClientRect()];
+          const unoccluded = boxes.some((rect) => {
+            const left = Math.max(rect.left, 0);
+            const right = Math.min(rect.right, window.innerWidth);
+            const top = Math.max(rect.top, 0);
+            const bottom = Math.min(rect.bottom, window.innerHeight);
+            if (right - left < 1 || bottom - top < 1) return false;
+            const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+            return hit !== null && focused.contains(hit);
+          });
           return {
             inCard: false,
             inMain: !!focused.closest('main'),
             name: `${focused.tagName} ${focused.getAttribute('aria-label') || focused.getAttribute('name') || focused.textContent?.trim()}`,
-            completelyObscured: !inViewport,
+            obscured: !unoccluded,
           } as const;
         });
         if (!stop) continue;
         if (stop.inCard) break;
         if (stop.inMain) reachedMain = true;
         reachedFooterEnd = stop.name === `BUTTON ${site.messages(locale).theme.dark}`;
-        if (stop.completelyObscured) obscured.push(stop.name);
+        if (stop.obscured) obscured.push(stop.name);
       }
       expect(reachedMain, `${path} at 320x256 Tab reached main`).toBe(true);
       expect(reachedFooterEnd, `${path} at 320x256 Tab reached footer theme switcher`).toBe(true);
-      expect(obscured, `${path} at 320x256 completely obscured focus stops`).toEqual([]);
+      expect(obscured, `${path} at 320x256 obscured focus stops`).toEqual([]);
     }
   }
 });
