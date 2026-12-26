@@ -996,23 +996,36 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     }
     symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
 
+    // Freeze only the local fixture's brand/template and three regression pages so an owner
+    // checkout's custom titleTemplate, &-bearing copy, or extra pages (e.g. about/product) still verify.
+    const fixtureBrand = 'Fixture Brand';
+    const fixtureSite = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
+    fixtureSite.name = fixtureBrand;
+    fixtureSite.seo = {
+      ...fixtureSite.seo,
+      titleTemplate: `%s | ${fixtureBrand}`,
+      defaultTitle: `Home | ${fixtureBrand}`,
+    };
+    writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(fixtureSite, null, 2));
+
     const titlesByLocale = {
       en: {
-        contactTitle: 'Direct Contact',
+        contactTitle: 'Direct Contact & Support',
         privacyTitle: 'Privacy Notice',
         termsTitle: 'Terms',
-        termsSeoTitle: 'Commercial Terms',
+        termsSeoTitle: 'Commercial Terms & Conditions',
       },
       es: {
-        contactTitle: 'Contacto Directo',
+        contactTitle: 'Contacto Directo y Soporte',
         privacyTitle: 'Aviso de Privacidad',
         termsTitle: 'Términos',
         termsSeoTitle: 'Condiciones Comerciales',
       },
     };
+    const frozenTitles = (locale) => titlesByLocale[locale] ?? titlesByLocale.en;
 
     for (const locale of locales) {
-      const titles = titlesByLocale[locale] ?? titlesByLocale.en;
+      const titles = frozenTitles(locale);
       // Omitted metadata.seo.title
       writeFileSync(
         join(fixture, `src/content/${locale}/contact.ts`),
@@ -1068,62 +1081,86 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     assert.ifError(build.error);
     assert.equal(build.status, 0, build.stdout + build.stderr);
 
-    const { site, pages, pathFor, messages } = await loadSite(fixture, env);
+    const { site, pages, pathFor, messages, pageContent } = await loadSite(fixture, env);
     const built = (file) => readFileSync(join(fixture, 'dist/client', file), 'utf8');
     const llms = built('llms.txt');
+    const htmlText = (html, tag) => {
+      const match = html.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+      assert.ok(match, `missing <${tag}>`);
+      return decodeHtml(match[1].replace(/<[^>]+>/g, '')).trim();
+    };
+    const metaContent = (html, attr, value) => {
+      const match = html.match(
+        new RegExp(
+          `<meta\\b[^>]*\\b${attr}="${value}"[^>]*\\bcontent="([^"]*)"|<meta\\b[^>]*\\bcontent="([^"]*)"[^>]*\\b${attr}="${value}"`,
+          'i',
+        ),
+      );
+      assert.ok(match, `missing <meta ${attr}="${value}">`);
+      return decodeHtml(match[1] ?? match[2]);
+    };
 
     for (const locale of locales) {
-      const titles = titlesByLocale[locale] ?? titlesByLocale.en;
-      const homeTitle = messages(locale).home.metadata.title || site.seo.defaultTitle;
+      const titles = frozenTitles(locale);
+      const frozenExpected = {
+        contact: { h1: titles.contactTitle, seoBase: titles.contactTitle },
+        privacy: { h1: titles.privacyTitle, seoBase: titles.privacyTitle },
+        terms: { h1: titles.termsTitle, seoBase: titles.termsSeoTitle },
+      };
+      const homeTitle = (messages(locale).home.metadata.title || site.seo.defaultTitle).trim();
 
-      // Home page stays unaffected.
+      // Home page stays unaffected; decode HTML text so real copy with & matches cleanly.
       const homeHtml = built(join(pathFor(locale, 'home'), 'index.html').slice(1));
-      assert.equal(decodeHtml(homeHtml.match(/<title>([\s\S]*?)<\/title>/)[1]), homeTitle);
-      assert.equal(
-        homeHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/)[1].trim(),
-        messages(locale).home.title,
-      );
+      assert.equal(htmlText(homeHtml, 'title'), homeTitle);
+      assert.equal(htmlText(homeHtml, 'h1'), messages(locale).home.title.trim());
 
-      for (const { key } of pages.filter((p) => p.key !== 'home')) {
+      for (const { key, sitemap } of pages.filter((p) => p.key !== 'home')) {
         const html = built(join(pathFor(locale, key), 'index.html').slice(1));
-        const h1 = decodeHtml(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/)[1]).trim();
-        const titleTag = decodeHtml(html.match(/<title>([\s\S]*?)<\/title>/)[1]);
-        const ogTitle = decodeHtml(html.match(/<meta property="og:title" content="([^"]*)"/)[1]);
-        const twitterTitle = decodeHtml(
-          html.match(/<meta name="twitter:title" content="([^"]*)"/)[1],
-        );
+        const h1 = htmlText(html, 'h1');
+        const titleTag = htmlText(html, 'title');
+        const ogTitle = metaContent(html, 'property', 'og:title');
+        const twitterTitle = metaContent(html, 'name', 'twitter:title');
         const ld = JSON.parse(
-          html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1],
+          html.match(/<script\b[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/i)[1],
         );
         const webPage = ld['@graph'].find((item) => item['@type'] === 'WebPage');
 
-        assert.ok(h1.length > 0, `${locale}/${key} must not render an empty <h1>`);
-        assert.equal(
-          titleTag.split(site.name).length - 1,
-          1,
-          `${locale}/${key} <title> must not duplicate brand name: ${titleTag}`,
-        );
-        assert.ok(
-          !titleTag.includes(homeTitle),
-          `${locale}/${key} <title> must not fall back to home title: ${titleTag}`,
-        );
-
+        const content = pageContent(locale, key);
+        const expectedH1 = content.metadata.title.trim();
         const expectedBase =
-          key === 'contact'
-            ? titles.contactTitle
-            : key === 'privacy'
-              ? titles.privacyTitle
-              : titles.termsSeoTitle;
+          (typeof content.metadata.seo?.title === 'string'
+            ? content.metadata.seo.title.trim()
+            : '') || expectedH1;
+
+        assert.ok(h1.length > 0, `${locale}/${key} must not render an empty <h1>`);
+        assert.equal(h1, expectedH1, `${locale}/${key} <h1> must match metadata.title`);
+
+        if (key in frozenExpected) {
+          assert.equal(expectedH1, frozenExpected[key].h1);
+          assert.equal(expectedBase, frozenExpected[key].seoBase);
+          assert.equal(
+            titleTag.split(fixtureBrand).length - 1,
+            1,
+            `${locale}/${key} <title> must not duplicate brand name: ${titleTag}`,
+          );
+          assert.ok(
+            !titleTag.includes(homeTitle),
+            `${locale}/${key} <title> must not fall back to home title: ${titleTag}`,
+          );
+        }
+
         assert.equal(titleTag, site.seo.titleTemplate.replace('%s', expectedBase));
         assert.equal(ogTitle, expectedBase);
         assert.equal(twitterTitle, expectedBase);
         assert.equal(webPage.name, expectedBase);
-      }
 
-      assert.ok(
-        llms.includes(`- [${titles.contactTitle}](`),
-        `llms.txt should use localized metadata.title for ${locale}/contact`,
-      );
+        if (sitemap) {
+          assert.ok(
+            llms.includes(`- [${expectedBase}](`),
+            `llms.txt should list ${locale}/${key} with its resolved SEO title`,
+          );
+        }
+      }
     }
 
     // Real Astro build must fail when an enabled non-home page has whitespace-only metadata.title.
@@ -1149,7 +1186,11 @@ test('optional metadata.seo.title falls back to localized metadata.title without
       failedBuild.stdout + failedBuild.stderr,
       new RegExp(`src/content/${locales[0]}/contact\\.ts: metadata\\.title must be non-empty text`),
     );
-    assert.ok(!existsSync(join(fixture, 'dist/client/contact/index.html')));
+    assert.ok(
+      !existsSync(
+        join(fixture, 'dist/client', pathFor(locales[0], 'contact').slice(1), 'index.html'),
+      ),
+    );
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
