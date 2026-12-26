@@ -983,18 +983,184 @@ test('browser tests refuse a server already on their port instead of testing it'
 });
 
 test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es locales, and single-language sites', async (suite) => {
-  const makeDerivedCheckout = () => {
+  const frozenMessages = (menus = {}) => ({
+    cookie: { rejectAll: 'Reject all' },
+    'structured-data': { website: { description: 'Frozen site' } },
+    navigation: {
+      home: 'Home',
+      contactSales: 'Start an inquiry',
+      language: 'Languages',
+      siteDescription: 'Frozen site',
+      ...(Object.keys(menus).length > 0 ? { menus } : {}),
+    },
+    home: {
+      metadata: { title: 'Frozen home', description: 'Frozen home description' },
+      title: 'Frozen home',
+      description: 'Frozen home description',
+    },
+    inquiry: {
+      form: {
+        fullName: 'Full name',
+        submit: 'Send inquiry',
+        statusPrefix: { success: 'Done:', error: 'Error:' },
+      },
+    },
+  });
+
+  const frozenSiteRoutes = ({
+    localeTableCode,
+    navMenusCode = '[]',
+    exportNavMenus = true,
+  }) => `export const localeTable = ${localeTableCode} as const satisfies Record<string, { name: string; ogLocale: string }>;
+export type Locale = keyof typeof localeTable;
+export const locales = Object.keys(localeTable) as [Locale, ...Locale[]];
+export const defaultLocale = locales[0];
+export type PageKind = 'home' | 'contact' | 'legal' | 'content';
+export const pages = [
+  { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+  { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+  { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+] as const satisfies readonly {
+  key: string;
+  path: string;
+  kind: PageKind;
+  nav?: 'main' | 'support';
+  sitemap: boolean;
+}[];
+export type PageKey = (typeof pages)[number]['key'];
+export type NavMenuLink = { page: PageKey } | { key: string; href: string; external: true };
+export interface NavMenu {
+  key: string;
+  groups: readonly { key: string; links: readonly NavMenuLink[] }[];
+}
+${exportNavMenus ? 'export ' : ''}const navMenus: readonly NavMenu[] = ${navMenusCode};
+const menuKey = /^[a-z][a-z0-9-]*$/;
+export function navMenuIssues(
+  locale: string,
+  messages: unknown,
+  menus: readonly NavMenu[] = navMenus,
+): string[] {
+  const issues: string[] = [];
+  const text = (value: unknown) => typeof value === 'string' && value.trim() !== '';
+  type Labels = {
+    label?: unknown;
+    groups?: Record<string, unknown>;
+    links?: Record<string, unknown>;
+  };
+  const labels = (messages as { navigation?: { menus?: Record<string, Labels> } } | null)
+    ?.navigation?.menus;
+  const seen = new Set<string>();
+  for (const menu of menus) {
+    const where = \`navigation.menus.\${menu.key}\`;
+    if (!menuKey.test(menu.key) || seen.has(menu.key))
+      issues.push(\`Submenu key "\${menu.key}" must be unique lowercase letters, digits and -\`);
+    seen.add(menu.key);
+    if (!menu.groups.length) issues.push(\`Submenu \${menu.key} needs at least one group\`);
+    const own = labels?.[menu.key];
+    if (!text(own?.label)) issues.push(\`\${locale}/messages \${where}.label is missing\`);
+    for (const group of menu.groups) {
+      if (!group.links.length) issues.push(\`Submenu group \${menu.key}.\${group.key} has no links\`);
+      if (!text(own?.groups?.[group.key]))
+        issues.push(\`\${locale}/messages \${where}.groups.\${group.key} is missing\`);
+      for (const link of group.links) {
+        if ('page' in link) {
+          if (!pages.some(({ key }) => key === link.page))
+            issues.push(\`Submenu \${menu.key} links unregistered page "\${link.page}"\`);
+          continue;
+        }
+        let https = false;
+        try {
+          https = new URL(link.href).protocol === 'https:';
+        } catch {
+          /* Reported below. */
+        }
+        if (!https) issues.push(\`Submenu link \${menu.key}.\${link.key} must be an https URL\`);
+        if (!text(own?.links?.[link.key]))
+          issues.push(\`\${locale}/messages \${where}.links.\${link.key} is missing\`);
+      }
+    }
+  }
+  return issues;
+}
+export function localizedPath(locale: Locale, path: string): string {
+  return locale === defaultLocale ? path : \`/\${locale}\${path === '/' ? '' : path}\`;
+}
+export function localeOfPath(pathname: string): Locale {
+  return (
+    locales.find(
+      (locale) =>
+        locale !== defaultLocale &&
+        (pathname === \`/\${locale}\` || pathname.startsWith(\`/\${locale}/\`)),
+    ) ?? defaultLocale
+  );
+}
+export function unlocalizedPath(pathname: string): string {
+  const prefix = localizedPath(localeOfPath(pathname), '/');
+  return prefix === '/' ? pathname : pathname.slice(prefix.length) || '/';
+}
+`;
+
+  // Independent frozen input tree so these regression tests never depend on the current
+  // checkout's locales, empty navMenus, content files, or site-routes formatting.
+  const makeFrozenSite = ({
+    siteLocales,
+    localeTableCode,
+    navMenusCode = '[]',
+    exportNavMenus = true,
+    menusByLocale = {},
+  }) => {
     const dir = mkdtempSync(join(tmpdir(), 'astro-derived-unit-'));
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ])
-      cpSync(resolve(name), join(dir, name), { recursive: true });
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    mkdirSync(join(dir, 'public'), { recursive: true });
+    mkdirSync(join(dir, 'scripts'), { recursive: true });
+    const firstLocale = siteLocales[0] ?? 'en';
+    const siteTs = readFileSync(resolve('src/site.ts'), 'utf8').replace(
+      /^import type defaultMessages from '\.\/content\/[^']+\/messages\.json';$/m,
+      `import type defaultMessages from './content/${firstLocale}/messages.json';`,
+    );
+    writeFileSync(join(dir, 'src/site.ts'), siteTs);
+    cpSync(resolve('src/site-schema.ts'), join(dir, 'src/site-schema.ts'));
+    writeFileSync(
+      join(dir, 'src/site-routes.ts'),
+      frozenSiteRoutes({ localeTableCode, navMenusCode, exportNavMenus }),
+    );
+    writeFileSync(
+      join(dir, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          name: 'Frozen Test Site',
+          description: 'Frozen synthetic site for derived-site fixture tests',
+          contact: { email: 'sales@frozen.example.com' },
+          social: { twitter: '', linkedin: '' },
+          brandAssets: { ogImage: '/opengraph-image.png', favicon: '/icon.svg' },
+          readiness: {
+            ownerConfirmedIdentity: false,
+            legalReviewed: Object.fromEntries(siteLocales.map((locale) => [locale, false])),
+          },
+          seo: {
+            titleTemplate: '%s | Frozen Test Site',
+            defaultTitle: 'Frozen Test Site',
+            defaultDescription: 'Frozen synthetic site description.',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    for (const locale of siteLocales) {
+      mkdirSync(join(dir, `src/content/${locale}`), { recursive: true });
+      writeFileSync(
+        join(dir, `src/content/${locale}/messages.json`),
+        JSON.stringify(frozenMessages(menusByLocale[locale]), null, 2),
+      );
+      for (const page of ['contact', 'privacy', 'terms'])
+        writePage(dir, locale, page, `Frozen ${locale} ${page} copy.`);
+    }
+    writeFileSync(join(dir, 'astro.config.mjs'), 'export default {};\n');
+    writeFileSync(join(dir, 'wrangler.jsonc'), '{ "name": "frozen-test" }\n');
+    writeFileSync(join(dir, 'tsconfig.json'), '{}\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module', private: true }));
     symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'dir');
     return dir;
   };
@@ -1002,14 +1168,14 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
   await suite.test(
     'appends to multi-line navMenus while preserving existing menus and labels',
     async () => {
-      const dir = makeDerivedCheckout();
-      try {
-        const routesPath = join(dir, 'src/site-routes.ts');
-        writeFileSync(
-          routesPath,
-          readFileSync(routesPath, 'utf8').replace(
-            'export const navMenus: readonly NavMenu[] = [];',
-            `export const navMenus: readonly NavMenu[] = [
+      const ownerMenus = { products: { label: 'Products', groups: { valves: 'Valves' } } };
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        navMenusCode: `[
   // Owner-defined submenu
   {
     key: 'products',
@@ -1017,19 +1183,13 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
       { key: 'valves', links: [{ page: 'contact' }] },
     ],
   },
-];`,
-          ),
-        );
-        for (const locale of ['en', 'es']) {
-          const msgPath = join(dir, `src/content/${locale}/messages.json`);
-          const msg = JSON.parse(readFileSync(msgPath, 'utf8'));
-          msg.navigation.menus = {
-            products: { label: 'Products', groups: { valves: 'Valves' } },
-          };
-          writeFileSync(msgPath, JSON.stringify(msg, null, 2));
-        }
+]`,
+        menusByLocale: { en: ownerMenus, es: ownerMenus },
+      });
+      try {
         const derived = writeDerivedSite(dir);
         const loaded = await loadSite(derived);
+        assert.deepEqual(loaded.locales, ['en']);
         assert.deepEqual(
           loaded.navMenus.map((menu) => menu.key),
           ['products', 'resources'],
@@ -1043,26 +1203,21 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
   );
 
   await suite.test('avoids menu key collision when resources is already configured', async () => {
-    const dir = makeDerivedCheckout();
-    try {
-      const routesPath = join(dir, 'src/site-routes.ts');
-      writeFileSync(
-        routesPath,
-        readFileSync(routesPath, 'utf8').replace(
-          'export const navMenus: readonly NavMenu[] = [];',
-          `export const navMenus: readonly NavMenu[] = [
+    const ownerMenus = {
+      resources: { label: 'Owner Resources', groups: { docs: 'Docs' } },
+    };
+    const dir = makeFrozenSite({
+      siteLocales: ['en', 'es'],
+      localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+      navMenusCode: `[
   { key: 'resources', groups: [{ key: 'docs', links: [{ page: 'contact' }] }] }
-];`,
-        ),
-      );
-      for (const locale of ['en', 'es']) {
-        const msgPath = join(dir, `src/content/${locale}/messages.json`);
-        const msg = JSON.parse(readFileSync(msgPath, 'utf8'));
-        msg.navigation.menus = {
-          resources: { label: 'Owner Resources', groups: { docs: 'Docs' } },
-        };
-        writeFileSync(msgPath, JSON.stringify(msg, null, 2));
-      }
+]`,
+      menusByLocale: { en: ownerMenus, es: ownerMenus },
+    });
+    try {
       const derived = writeDerivedSite(dir);
       const loaded = await loadSite(derived);
       assert.deepEqual(
@@ -1079,24 +1234,15 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
   await suite.test(
     'dynamically drops the last non-default locale and injects menu labels into all kept locales',
     async () => {
-      const dir = makeDerivedCheckout();
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'fr', 'zh'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  fr: { name: 'Français', ogLocale: 'fr_FR' },
+  zh: { name: '中文', ogLocale: 'zh_CN' },
+}`,
+      });
       try {
-        const routesPath = join(dir, 'src/site-routes.ts');
-        writeFileSync(
-          routesPath,
-          readFileSync(routesPath, 'utf8').replace(
-            "  es: { name: 'Español', ogLocale: 'es_ES' },",
-            "  fr: { name: 'Français', ogLocale: 'fr_FR' },\n  zh: { name: '中文', ogLocale: 'zh_CN' },",
-          ),
-        );
-        cpSync(join(dir, 'src/content/es'), join(dir, 'src/content/fr'), { recursive: true });
-        cpSync(join(dir, 'src/content/es'), join(dir, 'src/content/zh'), { recursive: true });
-        rmSync(join(dir, 'src/content/es'), { recursive: true, force: true });
-        const dataPath = join(dir, 'src/site-data.json');
-        const data = JSON.parse(readFileSync(dataPath, 'utf8'));
-        data.readiness.legalReviewed = { en: false, fr: false, zh: false };
-        writeFileSync(dataPath, JSON.stringify(data, null, 2));
-
         const derived = writeDerivedSite(dir);
         assert.equal(existsSync(join(derived, 'src/content/zh')), false);
         assert.equal(existsSync(join(derived, 'src/content/fr/about.ts')), true);
@@ -1111,43 +1257,25 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
   );
 
   await suite.test(
-    'skips locale removal on single-language zh-only sites and keeps navMenuIssues valid',
+    'skips locale removal on single-language en-only and zh-only sites and keeps navMenuIssues valid',
     async () => {
-      const dir = makeDerivedCheckout();
-      try {
-        const routesPath = join(dir, 'src/site-routes.ts');
-        writeFileSync(
-          routesPath,
-          readFileSync(routesPath, 'utf8')
-            .replace("  en: { name: 'English', ogLocale: 'en_US' },\n", '')
-            .replace(
-              "  es: { name: 'Español', ogLocale: 'es_ES' },",
-              "  zh: { name: '中文', ogLocale: 'zh_CN' },",
-            ),
-        );
-        const sitePath = join(dir, 'src/site.ts');
-        writeFileSync(
-          sitePath,
-          readFileSync(sitePath, 'utf8').replace(
-            './content/en/messages.json',
-            './content/zh/messages.json',
-          ),
-        );
-        cpSync(join(dir, 'src/content/en'), join(dir, 'src/content/zh'), { recursive: true });
-        rmSync(join(dir, 'src/content/en'), { recursive: true, force: true });
-        rmSync(join(dir, 'src/content/es'), { recursive: true, force: true });
-        const dataPath = join(dir, 'src/site-data.json');
-        const data = JSON.parse(readFileSync(dataPath, 'utf8'));
-        data.readiness.legalReviewed = { zh: false };
-        writeFileSync(dataPath, JSON.stringify(data, null, 2));
-
-        const derived = writeDerivedSite(dir);
-        assert.equal(existsSync(join(derived, 'src/content/zh/about.ts')), true);
-        const loaded = await loadSite(derived);
-        assert.deepEqual(loaded.locales, ['zh']);
-        assert.equal(loaded.menuLabels('zh', loaded.navMenus[0]).label, 'Resources');
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
+      for (const [locale, name, ogLocale] of [
+        ['en', 'English', 'en_US'],
+        ['zh', '中文', 'zh_CN'],
+      ]) {
+        const dir = makeFrozenSite({
+          siteLocales: [locale],
+          localeTableCode: `{\n  ${locale}: { name: '${name}', ogLocale: '${ogLocale}' },\n}`,
+        });
+        try {
+          const derived = writeDerivedSite(dir);
+          assert.equal(existsSync(join(derived, `src/content/${locale}/about.ts`)), true);
+          const loaded = await loadSite(derived);
+          assert.deepEqual(loaded.locales, [locale]);
+          assert.equal(loaded.menuLabels(locale, loaded.navMenus[0]).label, 'Resources');
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     },
   );
@@ -1155,23 +1283,21 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
   await suite.test(
     'fails loudly if site-routes.ts is missing navMenus or has an empty localeTable',
     () => {
-      const dir = makeDerivedCheckout();
+      const missingNavMenusDir = makeFrozenSite({
+        siteLocales: ['en'],
+        localeTableCode: `{ en: { name: 'English', ogLocale: 'en_US' } }`,
+        exportNavMenus: false,
+      });
+      const emptyLocalesDir = makeFrozenSite({
+        siteLocales: ['en'],
+        localeTableCode: '{}',
+      });
       try {
-        const routesPath = join(dir, 'src/site-routes.ts');
-        const original = readFileSync(routesPath, 'utf8');
-        writeFileSync(routesPath, original.replace('export const navMenus', 'const navMenus'));
-        assert.throws(() => writeDerivedSite(dir), /cannot find exported navMenus/);
-
-        writeFileSync(
-          routesPath,
-          original.replace(
-            /export const localeTable = \{[\s\S]*?\} as const/,
-            'export const localeTable = {} as const',
-          ),
-        );
-        assert.throws(() => writeDerivedSite(dir), /at least one locale/);
+        assert.throws(() => writeDerivedSite(missingNavMenusDir), /cannot find exported navMenus/);
+        assert.throws(() => writeDerivedSite(emptyLocalesDir), /at least one locale/);
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        rmSync(missingNavMenusDir, { recursive: true, force: true });
+        rmSync(emptyLocalesDir, { recursive: true, force: true });
       }
     },
   );
