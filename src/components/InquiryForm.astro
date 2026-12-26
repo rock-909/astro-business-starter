@@ -35,7 +35,6 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
           autocomplete="name"
           required
           maxlength={inquiryLimits.fullName}
-          aria-describedby="fullName-error"
         />
         <p class="field-error" id="fullName-error" hidden></p>
       </div>
@@ -49,7 +48,6 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
           inputmode="email"
           required
           maxlength={inquiryLimits.email}
-          aria-describedby="email-error"
         />
         <p class="field-error" id="email-error" hidden></p>
       </div>
@@ -63,7 +61,7 @@ const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
         name="message"
         rows="3"
         maxlength={inquiryLimits.message}
-        aria-describedby="message-hint message-error"
+        aria-describedby="message-hint"
       ></textarea>
       <p class="field-hint" id="message-hint">
         {t.messageHint}

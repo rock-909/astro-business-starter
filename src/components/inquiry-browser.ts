@@ -73,15 +73,27 @@ function resetVerification() {
 }
 function fieldError(name: FieldName, text: string) {
   const field = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
-  const error = document.getElementById(`${name}-error`)!;
+  const errorId = `${name}-error`;
+  const error = document.getElementById(errorId)!;
+  const describedBy = new Set(
+    (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean),
+  );
+  describedBy.add(errorId);
   field.setAttribute('aria-invalid', 'true');
+  field.setAttribute('aria-describedby', [...describedBy].join(' '));
   error.textContent = text;
   error.hidden = false;
 }
 function clearFieldError(name: FieldName) {
   const field = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
-  const error = document.getElementById(`${name}-error`)!;
+  const errorId = `${name}-error`;
+  const error = document.getElementById(errorId)!;
   field.removeAttribute('aria-invalid');
+  const describedBy = (field.getAttribute('aria-describedby') || '')
+    .split(/\s+/)
+    .filter((id) => id && id !== errorId);
+  if (describedBy.length) field.setAttribute('aria-describedby', describedBy.join(' '));
+  else field.removeAttribute('aria-describedby');
   error.textContent = '';
   error.hidden = true;
 }

@@ -143,6 +143,86 @@ for (const [device, viewport] of Object.entries(viewports))
       });
     });
 
+test('inquiry form toggles aria-describedby and clears error text on recovery', async ({
+  page,
+  site,
+}) => {
+  await page.goto(site.pathFor(site.locales[0], 'home'));
+  await rejectCookies(page, site);
+  for (const locale of site.locales) {
+    const f = site.messages(locale).inquiry.form;
+    await page.evaluate(() => sessionStorage.clear());
+    await page.goto(site.pathFor(locale, 'contact'));
+
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(`${f.message} (${f.optional})`, { exact: true });
+    const fullNameError = page.locator('#fullName-error');
+    const emailError = page.locator('#email-error');
+    const messageError = page.locator('#message-error');
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+    // Initial state: no error IDs bound in aria-describedby; message keeps its hint.
+    await expect(fullName).not.toHaveAttribute('aria-describedby');
+    await expect(email).not.toHaveAttribute('aria-describedby');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint');
+    await expect(fullNameError).toBeHidden();
+    await expect(fullNameError).toHaveText('');
+    await expect(emailError).toBeHidden();
+    await expect(emailError).toHaveText('');
+    await expect(messageError).toBeHidden();
+    await expect(messageError).toHaveText('');
+
+    // Trigger validation errors on all three fields.
+    await email.fill('not-an-email');
+    const maxMessageLength = Number(await message.getAttribute('maxlength'));
+    await message.evaluate((el) => el.removeAttribute('maxlength'));
+    await message.fill('x'.repeat(maxMessageLength + 1));
+    await submit.click();
+
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullName).toHaveAttribute('aria-describedby', 'fullName-error');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(email).toHaveAttribute('aria-describedby', 'email-error');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+
+    await expect(message).toHaveAttribute('aria-invalid', 'true');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint message-error');
+    await expect(messageError).toBeVisible();
+    await expect(messageError).toHaveText(f.errors.message.tooLong);
+
+    // Repeated invalid submission must not duplicate tokens in aria-describedby.
+    await submit.click();
+    await expect(fullName).toHaveAttribute('aria-describedby', 'fullName-error');
+    await expect(email).toHaveAttribute('aria-describedby', 'email-error');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint message-error');
+
+    // Recover fullName and message while keeping email invalid.
+    await fullName.fill('Jane Doe');
+    await message.fill('Valid inquiry message');
+    await submit.click();
+
+    await expect(fullName).not.toHaveAttribute('aria-invalid');
+    await expect(fullName).not.toHaveAttribute('aria-describedby');
+    await expect(fullNameError).toBeHidden();
+    await expect(fullNameError).toHaveText('');
+
+    await expect(message).not.toHaveAttribute('aria-invalid');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint');
+    await expect(messageError).toBeHidden();
+    await expect(messageError).toHaveText('');
+
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(email).toHaveAttribute('aria-describedby', 'email-error');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+  }
+});
+
 // The check above is only worth something if it fails: a field that loses its label and
 // text that loses its contrast must both be reported.
 test('axe reports a field without a label and text without contrast', async ({ page, site }) => {
