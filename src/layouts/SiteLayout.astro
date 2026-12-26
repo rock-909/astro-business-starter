@@ -40,9 +40,13 @@ const otherLocales: Locale[] = locales.filter((language) => language !== locale)
 // otherwise the page's own title does.
 const navPages = (place: 'main' | 'support') =>
   pages.filter((item) => 'nav' in item && item.nav === place);
-const navLabel = (key: PageKey, labels: Partial<Record<string, string>>) =>
-  labels[key]?.trim() ||
-  (key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title);
+const navLabel = (key: PageKey, labels: Partial<Record<string, string>>) => {
+  const label = Object.hasOwn(labels, key) ? labels[key] : undefined;
+  return (
+    (typeof label === 'string' ? label.trim() : '') ||
+    (key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title)
+  );
+};
 // Brand names for the configured social keys; they are the same in every language.
 const socialNames = { linkedin: 'LinkedIn', twitter: 'X' } satisfies Record<
   keyof typeof site.social,

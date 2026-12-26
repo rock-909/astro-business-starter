@@ -2214,6 +2214,7 @@ test('custom footer navigation and support labels are preserved, fall back when 
       routesSource,
       [
         "{ key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true }",
+        "{ key: 'constructor', path: '/constructor', kind: 'content', nav: 'main', sitemap: true }",
         "{ key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false }",
       ],
       routesPath,
@@ -2223,6 +2224,7 @@ test('custom footer navigation and support labels are preserved, fall back when 
     const fixtureLocales = contentLocales(fixture);
     const customPages = {
       'fixture-main': { title: 'Our workshop', label: 'About us' },
+      constructor: { title: 'Construction Services', label: 'Builders' },
       'fixture-support': { title: 'Shipping & Delivery', label: 'Shipping' },
     };
     const localeTitle = (locale, key) => `${customPages[key].title} (${locale})`;
@@ -2272,11 +2274,13 @@ test('custom footer navigation and support labels are preserved, fall back when 
       return decodeHtml(match[1].replace(/\s+/g, ' ').trim());
     };
 
-    // 1. Dedicated custom labels configured in messages.json render in actual footer HTML.
+    // 1. Dedicated custom labels configured in messages.json render in actual footer HTML,
+    // including for keys whose names also exist on Object.prototype (e.g. `constructor`).
     for (const locale of fixtureLocales) {
       const msgFile = join(fixture, `src/content/${locale}/messages.json`);
       const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
       msgs.footer.sections.navigation['fixture-main'] = customPages['fixture-main'].label;
+      msgs.footer.sections.navigation.constructor = customPages.constructor.label;
       msgs.footer.sections.support['fixture-support'] = customPages['fixture-support'].label;
       writeFileSync(msgFile, JSON.stringify(msgs));
     }
@@ -2291,17 +2295,24 @@ test('custom footer navigation and support labels are preserved, fall back when 
         `${locale} main custom footer label`,
       );
       assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'constructor')),
+        customPages.constructor.label,
+        `${locale} inherited-name custom footer label`,
+      );
+      assert.equal(
         footerLinkLabel(html, pathFor(locale, 'fixture-support')),
         customPages['fixture-support'].label,
         `${locale} support custom footer label`,
       );
     }
 
-    // 2. Omitting custom labels falls back to each locale's metadata.title in actual footer HTML.
+    // 2. Omitting custom labels falls back to each locale's metadata.title in actual footer HTML,
+    // without resolving inherited Object.prototype properties such as `constructor`.
     for (const locale of fixtureLocales) {
       const msgFile = join(fixture, `src/content/${locale}/messages.json`);
       const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
       delete msgs.footer.sections.navigation['fixture-main'];
+      delete msgs.footer.sections.navigation.constructor;
       delete msgs.footer.sections.support['fixture-support'];
       writeFileSync(msgFile, JSON.stringify(msgs));
     }
@@ -2313,6 +2324,11 @@ test('custom footer navigation and support labels are preserved, fall back when 
         footerLinkLabel(html, pathFor(locale, 'fixture-main')),
         localeTitle(locale, 'fixture-main'),
         `${locale} main fallback to metadata.title`,
+      );
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'constructor')),
+        localeTitle(locale, 'constructor'),
+        `${locale} inherited-name fallback to metadata.title`,
       );
       assert.equal(
         footerLinkLabel(html, pathFor(locale, 'fixture-support')),
