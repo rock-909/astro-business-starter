@@ -1006,11 +1006,24 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
       /invertInDark/,
     );
 
-  // Template build (no logo) renders no brand link at all.
-  const templateHtml = readFileSync(resolve('dist/client/index.html'), 'utf8');
-  assert.doesNotMatch(templateHtml, /<a class="brand"/);
+  // Actual checkout build matches its own brandAssets.logo configuration.
+  const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const checkoutHtml = readFileSync(resolve('dist/client/index.html'), 'utf8');
+  if (identity.brandAssets.logo?.status === 'ready') {
+    const brand = checkoutHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(
+      brand,
+      new RegExp(`<img[^>]*src="${escape(identity.brandAssets.logo.horizontal)}"`),
+    );
+    if (identity.brandAssets.logo.invertInDark === false)
+      assert.match(brand, /data-invert-in-dark="false"/);
+    else assert.doesNotMatch(brand, /data-invert-in-dark/);
+  } else {
+    assert.doesNotMatch(checkoutHtml, /<a class="brand"/);
+  }
 
-  // A real Astro build with invertInDark: false emits data-invert-in-dark="false" on the header logo.
+  // Independent frozen fixture builds verify all three fixed cases (no-logo, default, false)
+  // regardless of how the top-level checkout configures brandAssets.logo.
   const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-invert-'));
   try {
     for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
@@ -1022,29 +1035,45 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
       join(fixture, 'public/brand/logo.svg'),
       '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>\n',
     );
-    writeFileSync(
-      join(fixture, 'src/site-data.json'),
-      JSON.stringify(withLogo({ ...baseLogo, invertInDark: false }), null, 2),
-    );
-    const build = spawnSync(
-      process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
-      {
-        cwd: fixture,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          PUBLIC_APP_ENV: 'experiment',
-          PUBLIC_SITE_URL: 'https://example.invalid',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+    const buildFixture = (siteData) => {
+      writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(siteData, null, 2));
+      const build = spawnSync(
+        process.execPath,
+        [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+        {
+          cwd: fixture,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PUBLIC_APP_ENV: 'experiment',
+            PUBLIC_SITE_URL: 'https://example.invalid',
+            ASTRO_TELEMETRY_DISABLED: '1',
+            WRANGLER_SEND_METRICS: 'false',
+          },
         },
-      },
+      );
+      assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
+      return readFileSync(join(fixture, 'dist/client/index.html'), 'utf8');
+    };
+
+    // 1. Fixed no-logo fixture renders no brand link.
+    const { logo: _omitted, ...brandAssetsWithoutLogo } = identity.brandAssets;
+    const noLogoHtml = buildFixture({ ...identity, brandAssets: brandAssetsWithoutLogo });
+    assert.doesNotMatch(noLogoHtml, /<a class="brand"/);
+
+    // 2. Fixed default (invertInDark omitted) ready logo omits data-invert-in-dark.
+    const defaultLogoHtml = buildFixture(withLogo(baseLogo));
+    const defaultBrand = defaultLogoHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(defaultBrand, /<img[^>]*src="\/brand\/logo\.svg"/);
+    assert.doesNotMatch(defaultBrand, /data-invert-in-dark/);
+
+    // 3. Fixed invertInDark: false ready logo emits data-invert-in-dark="false".
+    const noInvertHtml = buildFixture(withLogo({ ...baseLogo, invertInDark: false }));
+    const noInvertBrand = noInvertHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(
+      noInvertBrand,
+      /<img[^>]*src="\/brand\/logo\.svg"[^>]*data-invert-in-dark="false"/,
     );
-    assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
-    const html = readFileSync(join(fixture, 'dist/client/index.html'), 'utf8');
-    const brand = html.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
-    assert.match(brand, /<img[^>]*src="\/brand\/logo\.svg"[^>]*data-invert-in-dark="false"/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
