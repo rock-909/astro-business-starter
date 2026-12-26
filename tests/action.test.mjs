@@ -105,6 +105,10 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
           { fullName: '' },
           { fullName: 'x'.repeat(101) },
           { email: 'bad' },
+          { email: '+buyer@example.test' },
+          { email: '-buyer@example.test' },
+          { email: '=buyer@example.test' },
+          { email: 'buyer@localhost' },
           { email: 'x'.repeat(250) + '@example.com' },
           { message: 'x'.repeat(2001) },
           { message: 123 },
@@ -118,7 +122,7 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
           const error = await data(response);
           const detail = JSON.parse(error.message);
           assert.equal(detail.code, 'INQUIRY_VALIDATION_FAILED');
-          assert.ok(detail.fields.length);
+          assert.deepEqual(detail.fields, Object.keys(patch));
           assert.equal(h.state.calls.length, 1);
           assert.equal(deliveries(h.state).length, 0);
         }
