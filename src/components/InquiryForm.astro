@@ -7,8 +7,11 @@ interface Props {
 }
 const { locale } = Astro.props;
 const t = messages(locale).inquiry.form;
+const clientCopy = {
+  ...t,
+  unknown: site.contact.email ? t.unknown : t.unknownNoEmail,
+};
 const legal = messages(locale).footer.sections.support;
-const hasFallbackEmail = Boolean(site.contact.email);
 // Link the policy names inside the sentence instead of repeating them after it.
 const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
 const numberFormat = new Intl.NumberFormat(locale);
@@ -25,10 +28,9 @@ const initialMessageCounter = t.messageCounter
     method="post"
     action={pathFor(locale, 'contact')}
     data-inquiry-form
-    data-copy={JSON.stringify(t)}
+    data-copy={JSON.stringify(clientCopy)}
     data-locale={locale}
     data-site-key={import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || ''}
-    data-has-fallback-email={hasFallbackEmail ? 'true' : 'false'}
     novalidate
   >
     <div class="field-pair">

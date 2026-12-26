@@ -107,6 +107,7 @@
       "referenceLabel": "Referencia",
       "statusPrefix": {
         "success": "Listo:",
+        "warning": "Aviso:",
         "error": "Error:"
       },
       "privacyNotice": "Al enviar este formulario, aceptas nuestra {privacy} y las {terms}.",
@@ -142,8 +143,8 @@
         "rateLimitReady": "Ya puedes volver a enviar la consulta."
       },
       "website": "Sitio web",
-      "unknown": "No hemos podido confirmar el resultado. Es posible que se haya recibido tu consulta. Conservamos tus datos; reintentar puede crear un duplicado. Puedes volver a intentarlo con una nueva verificación.",
-      "unknownEmailSuffix": "Si no recibes respuesta, escríbenos a la dirección de correo de esta página.",
+      "unknown": "No hemos podido confirmar el resultado. Es posible que se haya recibido tu consulta. Conservamos tus datos; reintentar puede crear un duplicado. Puedes volver a intentarlo con una nueva verificación o, si no recibes respuesta, escríbenos a la dirección de correo de esta página.",
+      "unknownNoEmail": "No hemos podido confirmar el resultado. Es posible que se haya recibido tu consulta. Conservamos tus datos; reintentar puede crear un duplicado. Puedes volver a intentarlo con una nueva verificación.",
       "localePending": "Espera al resultado de la consulta antes de cambiar de idioma.",
       "localeStorageUnavailable": "El navegador no permite conservar el borrador al cambiar de idioma. Copia o borra tus datos antes de cambiar."
     }

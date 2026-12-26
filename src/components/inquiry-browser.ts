@@ -38,10 +38,6 @@ const recovery = form.querySelector<HTMLElement>('[data-turnstile-recovery]');
 const retryButton = form.querySelector<HTMLButtonElement>('[data-turnstile-retry]');
 const fallbackNote = form.querySelector<HTMLElement>('[data-turnstile-fallback]');
 const siteKey = form.dataset.siteKey || '';
-const hasFallbackEmail = form.dataset.hasFallbackEmail === 'true';
-const unknownMessage = hasFallbackEmail
-  ? `${copy.unknown} ${copy.unknownEmailSuffix}`
-  : copy.unknown;
 let token = '';
 let widget: string | undefined;
 let attemptId = 0;
@@ -89,7 +85,7 @@ function updateMessageCounter() {
   else if (count >= messageWarningThreshold) messageCounter.dataset.tone = 'warning';
   else delete messageCounter.dataset.tone;
 }
-function report(text: string, state: 'error' | 'success') {
+function report(text: string, state: 'error' | 'warning' | 'success') {
   const prefix = document.createElement('strong');
   prefix.textContent = copy.statusPrefix[state];
   status.replaceChildren(prefix, ` ${text}`);
@@ -97,7 +93,7 @@ function report(text: string, state: 'error' | 'success') {
   showingFieldSummary = state === 'error' && text === copy.errors.fieldSummary;
 }
 // The status box takes the reference site's four tones; the text prefix carries the
-// outcome for success and error without relying on colour.
+// outcome for success, warning and error without relying on colour.
 function inform(text: string) {
   status.textContent = text;
   status.dataset.state = 'info';
@@ -366,12 +362,9 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
         lifecycleReceived = true;
         clearTurnstileTimers();
         token = '';
-<<<<<<< HEAD
         verificationState = 'expired';
-=======
         const hadRecoveryFocus = setRecoveryVisible(false);
         const hadFocus = consumeFocusHandoff(hadRecoveryFocus);
->>>>>>> 916c4be542b24749d729a4d9f470efaf88ebb943
         verificationNote(copy.turnstile.expired, 'warning');
         syncButton();
         if (hadFocus) verification.focus();
@@ -574,13 +567,13 @@ form.addEventListener('submit', async (event) => {
         } catch {
           /* Never render unrecognized server messages. */
         }
-        if (!recognized) report(unknownMessage, 'error');
+        if (!recognized) report(copy.unknown, 'warning');
       } else if (result.error.message === 'RATE_LIMIT_EXCEEDED') {
         cooldownUntil = Date.now() + 60_000;
         report(copy.errors.rateLimitSummary, 'error');
         setTimeout(() => {
           if (!pending && Date.now() >= cooldownUntil) {
-            report(copy.errors.rateLimitReady, 'success');
+            inform(copy.errors.rateLimitReady);
             syncButton();
           }
         }, 60_000);
@@ -590,7 +583,7 @@ form.addEventListener('submit', async (event) => {
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')
         report(copy.errors.fieldSummary, 'error');
-      else report(unknownMessage, 'error');
+      else report(copy.unknown, 'warning');
     } else if (
       result.data?.success === true &&
       typeof result.data.referenceId === 'string' &&
@@ -601,9 +594,9 @@ form.addEventListener('submit', async (event) => {
       updateMessageCounter();
       clearDraft();
       document.dispatchEvent(new Event('inquiry:accepted'));
-    } else report(unknownMessage, 'error');
+    } else report(copy.unknown, 'warning');
   } catch {
-    report(unknownMessage, 'error');
+    report(copy.unknown, 'warning');
   } finally {
     if (timer) clearTimeout(timer);
     pending = false;

@@ -3232,6 +3232,7 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
 }) => {
   const locale = homeLocale(site);
   const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
   const submit = page.getByRole('button', { name: f.submit, exact: true });
   await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
   await page.goto(contactPath(site, locale));
@@ -3239,7 +3240,11 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
   await page.getByLabel(f.fullName, { exact: true }).fill('Retry Buyer');
   await page.getByLabel(f.email, { exact: true }).fill('retry@example.test');
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText(f.unknown);
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'warning');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Retry Buyer');
   await expect(submit).toBeDisabled();
   expect(
@@ -3248,7 +3253,9 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
   await request.post(controlURL, { data: { email: 'accept', airtable: 'reject' } });
   await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.success);
+  await expect(status).toContainText('INQ-');
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
 });
 
@@ -3347,6 +3354,7 @@ test('rate-limit cooldown blocks repeat submit until elapsed and still needs fre
   const locale = homeLocale(site);
   const f = form(site, locale);
   const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const status = page.locator('[data-form-status]');
   await page.clock.install();
   await request.post(controlURL, { data: { rateCount: 11, rateTtl: 60000 } });
   await page.goto(contactPath(site, locale));
@@ -3354,19 +3362,27 @@ test('rate-limit cooldown blocks repeat submit until elapsed and still needs fre
   await page.getByLabel(f.fullName, { exact: true }).fill('Rate Buyer');
   await page.getByLabel(f.email, { exact: true }).fill('rate@example.test');
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText(f.errors.rateLimitSummary);
+  await expect(status).toHaveAttribute('data-state', 'error');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.error);
+  await expect(status).toContainText(f.errors.rateLimitSummary);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'error'));
   await page.getByLabel(f.fullName, { exact: true }).fill('Rate Buyer Updated');
-  await expect(page.locator('[data-form-status]')).toContainText(f.errors.rateLimitSummary);
+  await expect(status).toContainText(f.errors.rateLimitSummary);
   await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
   await expect(submit).toBeDisabled();
   await page.locator('[data-inquiry-form]').dispatchEvent('submit');
   const state = await (await request.get(controlURL)).json();
   expect(state.calls).toHaveLength(1);
   await page.clock.fastForward(60001);
+  await expect(status).toHaveAttribute('data-state', 'info');
+  await expect(status).toHaveText(f.errors.rateLimitReady);
+  await expect(status.locator('strong')).toHaveCount(0);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'info'));
   await expect(submit).toBeEnabled();
   await request.post(controlURL, { data: { rateCount: 1 } });
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status).toContainText('INQ-');
 });
 
 test('losing the real Action response after provider acceptance retains data and does not retry', async ({
@@ -3377,6 +3393,7 @@ test('losing the real Action response after provider acceptance retains data and
 }) => {
   const locale = homeLocale(site);
   const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
   await page.goto(contactPath(site, locale));
   await dismissConsent(page, site);
   await page.getByLabel(f.fullName, { exact: true }).fill('Response Lost Buyer');
@@ -3391,7 +3408,11 @@ test('losing the real Action response after provider acceptance retains data and
     await route.abort('connectionfailed');
   });
   await page.getByRole('button', { name: f.submit, exact: true }).click();
-  await expect(page.locator('[data-form-status]')).toContainText(f.unknown);
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'warning');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Response Lost Buyer');
   await expect(page.getByRole('button', { name: f.submit, exact: true })).toBeDisabled();
   const { calls } = await (await request.get(controlURL)).json();
@@ -3399,6 +3420,44 @@ test('losing the real Action response after provider acceptance retains data and
     calls.filter((call: { url: string }) => /api\.(resend|airtable)\.com/.test(call.url)),
   ).toHaveLength(2);
   expect(responsesDropped).toBe(1);
+});
+
+test('30s client timeout renders warning status, preserves draft, and does not auto-retry', async ({
+  page,
+  site,
+}) => {
+  const locale = secondLocale(site) ?? homeLocale(site);
+  const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
+  await page.clock.install();
+  let attempts = 0;
+  let releasePending: (() => void) | undefined;
+  await page.route('**/_actions/inquiry', async (route) => {
+    attempts++;
+    await new Promise<void>((resolve) => {
+      releasePending = resolve;
+    });
+    await route.abort('timedout');
+  });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Timeout Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('timeout@example.test');
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'info');
+  await page.clock.fastForward(30001);
+  await expect(status).toHaveAttribute('data-state', 'warning');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
+  await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Timeout Buyer');
+  expect(
+    await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft')!).fullName),
+  ).toBe('Timeout Buyer');
+  await expect(page.getByRole('button', { name: f.submit, exact: true })).toBeDisabled();
+  expect(attempts).toBe(1);
+  releasePending?.();
 });
 
 test('configured analytics uses real consent code: no optional tag before consent, clean URL, withdrawal', async ({
