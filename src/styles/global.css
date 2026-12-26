@@ -1530,10 +1530,6 @@ textarea[aria-invalid='true'] {
   background: var(--error-muted);
   color: var(--error-foreground);
 }
-/* The status box takes focus to be read out; its tone border already frames it. */
-.form-status:focus-visible {
-  outline: none;
-}
 [data-inquiry-form] > .privacy-notice {
   margin: 20px 0 0;
   font-size: 12px;
