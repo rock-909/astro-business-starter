@@ -17,17 +17,27 @@ export function saveDraft(form: HTMLFormElement): boolean {
     return false;
   }
 }
-export function restoreDraft(form: HTMLFormElement): void {
+export function restoreDraft(form: HTMLFormElement): boolean {
   try {
     const draft: unknown = JSON.parse(sessionStorage.getItem(key) || 'null');
-    if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return;
+    if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return false;
+    let restored = false;
     for (const [name, limit] of Object.entries(inquiryLimits)) {
       const value = (draft as Record<string, unknown>)[name];
-      if (typeof value === 'string')
-        (form.elements.namedItem(name) as HTMLInputElement).value = value.slice(0, limit);
+      if (typeof value === 'string') {
+        const clamped = value.slice(0, limit);
+        if (!clamped.trim()) continue;
+        const control = form.elements.namedItem(name) as
+          HTMLInputElement | HTMLTextAreaElement | null;
+        if (!control || control.value !== '') continue;
+        control.value = clamped;
+        restored = true;
+      }
     }
+    return restored;
   } catch {
     /* Storage denial cannot disable the form. */
+    return false;
   }
 }
 export function clearDraft(): void {

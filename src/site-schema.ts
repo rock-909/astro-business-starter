@@ -218,8 +218,11 @@ const messagesSchema = object({
         verificationRequired: string(),
         verificationExpired: string(),
         verificationUnavailable: string(),
-        submitting: string(),
         cooldown: string(),
+      }),
+      draft: object({
+        restored: string(),
+        discard: string(),
       }),
       success: string(),
       referenceLabel: string(),
