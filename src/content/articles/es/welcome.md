@@ -3,7 +3,7 @@ title: Publicación de novedades con Markdown y RSS
 description: Cómo redactar artículos bilingües en Markdown y distribuirlos automáticamente mediante la fuente RSS.
 publishDate: 2026-09-01
 updatedAt: 2026-09-01
-draft: false
+draft: true
 author: Equipo Editorial
 tags:
   - anuncios

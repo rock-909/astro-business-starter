@@ -28,7 +28,8 @@ import {
 } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng } from './derived-site.mjs';
-import { loadSite } from './site-config.mjs';
+import { loadSite, publishedArticles } from './site-config.mjs';
+import { isSafeImageSrc, rehypeContent } from '../src/lib/rehype-content.ts';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -763,11 +764,17 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
             const expectedPageLocs = locales.flatMap((locale) =>
               pages.filter((page) => page.sitemap).map(({ key }) => canonical(locale, key)),
             );
+            const articles = publishedArticles(fixture, locales);
             const expectedArticleLocs = locales.flatMap((locale) => {
+              const localeArticles = articles.filter((item) => item.locale === locale);
+              if (localeArticles.length === 0) return [];
               const prefix = pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home');
               return [
                 new URL(`${prefix}/articles`, 'https://supplier.co.uk').href,
-                new URL(`${prefix}/articles/welcome`, 'https://supplier.co.uk').href,
+                ...localeArticles.map(
+                  ({ slug }) =>
+                    new URL(`${prefix}/articles/${slug}`, 'https://supplier.co.uk').href,
+                ),
               ];
             });
             assert.deepEqual(
@@ -780,12 +787,15 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
             );
             // hreflang alternates are reciprocal: each one is itself a listed URL.
             for (const entry of entries) {
+              const loc = entry.match(/<loc>([^<]+)<\/loc>/)[1];
               const alternates = [...entry.matchAll(/hreflang="([^"]+)" href="([^"]+)"/g)];
               assert.ok(
                 alternates.some(([, language]) => language === 'x-default'),
                 entry,
               );
-              assert.equal(alternates.length, locales.length + 1, entry);
+              if (expectedPageLocs.includes(loc)) {
+                assert.equal(alternates.length, locales.length + 1, entry);
+              }
               for (const [, , href] of alternates) assert.ok(locs.includes(href), href);
             }
             const client = readdirSync(join(fixture, 'dist/client'), {
@@ -1139,6 +1149,371 @@ Body.
     );
     const broken = runBuild();
     assert.notEqual(broken.status, 0, 'invalid frontmatter must fail build');
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('image URLs in hero frontmatter and Markdown body enforce http(s):// or root-relative paths', async () => {
+  // Unit check for both allowed forms and all disallowed forms.
+  for (const allowed of [
+    '/icon.svg',
+    '/brand/hero.png',
+    'https://cdn.example.com/hero.png',
+    'http://cdn.example.com/hero.png',
+  ]) {
+    assert.equal(isSafeImageSrc(allowed), true, `allows ${allowed}`);
+  }
+  for (const disallowed of [
+    '',
+    'hero.png',
+    './hero.png',
+    '../hero.png',
+    '//cdn.example.com/hero.png',
+    'javascript:alert(1)',
+    'data:image/svg+xml,<svg/>',
+    '/bad path.png',
+    'https://',
+  ]) {
+    assert.equal(isSafeImageSrc(disallowed), false, `rejects ${disallowed}`);
+  }
+
+  // Direct rehype plugin check on HAST <img> elements (including relative paths).
+  const tree = {
+    type: 'root',
+    children: [
+      { type: 'element', tagName: 'img', properties: { src: '/icon.svg', alt: 'root' } },
+      {
+        type: 'element',
+        tagName: 'img',
+        properties: { src: 'https://cdn.example.com/ok.png', alt: 'https' },
+      },
+      { type: 'element', tagName: 'img', properties: { src: './local.png', alt: 'dot' } },
+      { type: 'element', tagName: 'img', properties: { src: '../parent.png', alt: 'parent' } },
+      { type: 'element', tagName: 'img', properties: { src: 'bare.png', alt: 'bare' } },
+      {
+        type: 'element',
+        tagName: 'img',
+        properties: { src: '//cdn.example.com/bad.png', alt: 'proto' },
+      },
+      { type: 'element', tagName: 'img', properties: { src: 'javascript:alert(1)', alt: 'js' } },
+      {
+        type: 'element',
+        tagName: 'img',
+        properties: { src: 'data:image/svg+xml,<svg/>', alt: 'data' },
+      },
+    ],
+  };
+  rehypeContent()(tree, { path: '/repo/src/content/articles/en/test.md' });
+  assert.equal(tree.children[0].properties.src, '/icon.svg');
+  assert.equal(tree.children[1].properties.src, 'https://cdn.example.com/ok.png');
+  for (let i = 2; i < tree.children.length; i += 1) {
+    assert.equal(tree.children[i].properties.src, undefined, `strips disallowed img #${i}`);
+  }
+
+  const checkout = resolve('.');
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-images-'));
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+      'package.json',
+    ]) {
+      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+    }
+    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const runBuild = () =>
+      spawnSync(process.execPath, [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'], {
+        cwd: fixture,
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+
+    // Allowed hero image forms: root-relative string and https:// object; body mixes allowed and disallowed img src.
+    writeFileSync(
+      join(fixture, 'src/content/articles/en/hero-root.md'),
+      `---
+title: Root-relative hero
+description: Tests root-relative hero image and body image filtering.
+publishDate: 2026-10-05
+draft: false
+author: Editorial Team
+image: /icon.svg
+---
+
+![Root ok](/icon.svg)
+![Https ok](https://cdn.example.com/body.png)
+![Proto relative](//cdn.example.com/bad.png)
+![Js scheme](javascript:alert(1))
+![Data scheme](data:image/svg+xml,<svg/>)
+`,
+    );
+    writeFileSync(
+      join(fixture, 'src/content/articles/en/hero-https.md'),
+      `---
+title: HTTPS hero
+description: Tests https hero image object.
+publishDate: 2026-10-06
+draft: false
+author: Editorial Team
+image:
+  src: https://cdn.example.com/hero.png
+  alt: Remote hero
+---
+
+Body text.
+`,
+    );
+
+    const ok = runBuild();
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    const rootHtml = readFileSync(
+      join(fixture, 'dist/client/articles/hero-root/index.html'),
+      'utf8',
+    );
+    assert.match(rootHtml, /<figure class="article-hero"><img src="\/icon\.svg"/);
+    assert.match(rootHtml, /src="https:\/\/cdn\.example\.com\/body\.png"/);
+    for (const bad of ['//cdn.example.com/bad.png', 'javascript:alert', 'data:image/svg+xml']) {
+      assert.ok(!rootHtml.includes(bad), `body img must strip disallowed src: ${bad}`);
+    }
+    const httpsHtml = readFileSync(
+      join(fixture, 'dist/client/articles/hero-https/index.html'),
+      'utf8',
+    );
+    assert.match(
+      httpsHtml,
+      /<figure class="article-hero"><img src="https:\/\/cdn\.example\.com\/hero\.png" alt="Remote hero"/,
+    );
+
+    // Disallowed hero image forms must fail schema validation at build time.
+    for (const [label, imageYaml] of [
+      ['relative string', 'image: ./hero.png'],
+      ['bare relative object', 'image:\n  src: images/hero.png\n  alt: Bad'],
+      ['javascript scheme', 'image: javascript:alert(1)'],
+      ['protocol-relative', 'image: //cdn.example.com/hero.png'],
+    ]) {
+      const badFile = join(fixture, 'src/content/articles/en/bad-hero.md');
+      writeFileSync(
+        badFile,
+        `---
+title: Bad hero
+description: Must fail schema validation.
+publishDate: 2026-10-07
+draft: false
+author: Editorial Team
+${imageYaml}
+---
+
+Body.
+`,
+      );
+      const res = runBuild();
+      assert.notEqual(res.status, 0, `hero image (${label}) must fail build`);
+      rmSync(badFile, { force: true });
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('derived sites handle zero articles, renamed slugs, new real articles, and README page additions', async () => {
+  const checkout = resolve('.');
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-derived-articles-'));
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+      'package.json',
+    ]) {
+      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+    }
+    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+    writeLaunchCopy(fixture);
+    writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(launchIdentity, null, 2));
+    const runBuild = () =>
+      spawnSync(process.execPath, [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'], {
+        cwd: fixture,
+        env: {
+          ...process.env,
+          ...productionPrerequisites,
+          PUBLIC_APP_ENV: 'production',
+          PUBLIC_SITE_URL: 'https://supplier.co.uk',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+
+    // 1. Zero-article derived site: remove all articles; build succeeds, manifests exclude /articles,
+    //    /rss.xml has 0 items, and /articles & /es/articles hreflang/switcher stay on articles (not home).
+    rmSync(join(fixture, 'src/content/articles'), { recursive: true, force: true });
+    mkdirSync(join(fixture, 'src/content/articles/en'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/articles/es'), { recursive: true });
+    let res = runBuild();
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const zeroSitemap = readFileSync(join(fixture, 'dist/client/sitemap.xml'), 'utf8');
+    const zeroLlms = readFileSync(join(fixture, 'dist/client/llms.txt'), 'utf8');
+    const zeroRss = readFileSync(join(fixture, 'dist/client/rss.xml'), 'utf8');
+    assert.doesNotMatch(zeroSitemap, /\/articles/);
+    assert.doesNotMatch(zeroLlms, /\/articles/);
+    assert.doesNotMatch(zeroRss, /<item>/);
+    const enIndex = readFileSync(join(fixture, 'dist/client/articles/index.html'), 'utf8');
+    const esIndex = readFileSync(join(fixture, 'dist/client/es/articles/index.html'), 'utf8');
+    assert.match(enIndex, /noindex,nofollow/);
+    assert.match(enIndex, /hreflang="es" href="https:\/\/supplier\.co\.uk\/es\/articles"/);
+    assert.match(enIndex, /data-locale-link="es" href="\/es\/articles"/);
+    assert.match(esIndex, /hreflang="en" href="https:\/\/supplier\.co\.uk\/articles"/);
+    assert.match(esIndex, /data-locale-link="en" href="\/articles"/);
+
+    // 2. Rename/publish a custom slug and add a new single-locale real article.
+    writeFileSync(
+      join(fixture, 'src/content/articles/en/launch-notes.md'),
+      `---
+title: Launch Notes
+description: First production release notes.
+publishDate: 2026-10-10
+draft: false
+author: Operations
+---
+
+## Overview
+
+Published launch notes.
+`,
+    );
+    writeFileSync(
+      join(fixture, 'src/content/articles/es/launch-notes.md'),
+      `---
+title: Notas de lanzamiento
+description: Primeras notas de lanzamiento.
+publishDate: 2026-10-10
+draft: false
+author: Operaciones
+---
+
+## Resumen
+
+Notas publicadas.
+`,
+    );
+    writeFileSync(
+      join(fixture, 'src/content/articles/en/factory-tour.md'),
+      `---
+title: Factory Tour
+description: Inside our Leeds workshop.
+publishDate: 2026-10-12
+draft: false
+author: Operations
+---
+
+## Workshop
+
+Real derived article in English only.
+`,
+    );
+
+    // 3. Follow the updated README "加一个页面" recipe: register `services` in src/site-routes.ts
+    //    and write src/content/pages/{en,es}/services.md; verify readiness and bilingual HTML.
+    const routesFile = join(fixture, 'src/site-routes.ts');
+    writeFileSync(
+      routesFile,
+      readFileSync(routesFile, 'utf8').replace(
+        /^( *\{ key: 'contact'.*\n)/m,
+        `$1  { key: 'services', path: '/services', kind: 'content', nav: 'main', sitemap: true },\n`,
+      ),
+    );
+    writeFileSync(
+      join(fixture, 'src/content/pages/en/services.md'),
+      `---
+title: Services
+description: Engineering and supply services.
+updatedAt: 2026-10-12
+seo:
+  title: Services
+  description: Engineering and supply services.
+---
+
+## Capabilities
+
+Custom machining and pressure testing.
+`,
+    );
+    const runReadiness = () =>
+      spawnSync(process.execPath, [join(fixture, 'scripts/readiness.mjs')], {
+        cwd: fixture,
+        env: {
+          ...process.env,
+          ...productionPrerequisites,
+          PUBLIC_APP_ENV: 'production',
+          PUBLIC_SITE_URL: 'https://supplier.co.uk',
+        },
+        encoding: 'utf8',
+      });
+
+    // Missing Spanish file must be caught by readiness before adding it.
+    const missingReadiness = runReadiness();
+    assert.notEqual(missingReadiness.status, 0, 'readiness fails when es/services.md is missing');
+    assert.match(
+      missingReadiness.stderr,
+      /src\/content\/pages\/es\/services\.md is missing/,
+      'readiness reports missing es/services.md',
+    );
+    writeFileSync(
+      join(fixture, 'src/content/pages/es/services.md'),
+      `---
+title: Servicios
+description: Servicios de ingeniería y suministro.
+updatedAt: 2026-10-12
+seo:
+  title: Servicios
+  description: Servicios de ingeniería y suministro.
+---
+
+## Capacidades
+
+Mecanizado a medida y pruebas de presión.
+`,
+    );
+    const okReadiness = runReadiness();
+    assert.equal(okReadiness.status, 0, okReadiness.stdout + okReadiness.stderr);
+
+    res = runBuild();
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    const sitemap = readFileSync(join(fixture, 'dist/client/sitemap.xml'), 'utf8');
+    const rss = readFileSync(join(fixture, 'dist/client/rss.xml'), 'utf8');
+    assert.match(sitemap, /<loc>https:\/\/supplier\.co\.uk\/articles\/launch-notes<\/loc>/);
+    assert.match(sitemap, /<loc>https:\/\/supplier\.co\.uk\/es\/articles\/launch-notes<\/loc>/);
+    assert.match(sitemap, /<loc>https:\/\/supplier\.co\.uk\/articles\/factory-tour<\/loc>/);
+    assert.doesNotMatch(sitemap, /\/articles\/welcome/);
+    assert.match(sitemap, /<loc>https:\/\/supplier\.co\.uk\/services<\/loc>/);
+    assert.match(sitemap, /<loc>https:\/\/supplier\.co\.uk\/es\/services<\/loc>/);
+    assert.equal((rss.match(/<item>/g) || []).length, 3);
+    assert.match(
+      readFileSync(join(fixture, 'dist/client/services/index.html'), 'utf8'),
+      /Custom machining and pressure testing/,
+    );
+    assert.match(
+      readFileSync(join(fixture, 'dist/client/es/services/index.html'), 'utf8'),
+      /Mecanizado a medida y pruebas de presión/,
+    );
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }

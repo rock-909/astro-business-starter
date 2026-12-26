@@ -3,7 +3,7 @@ title: Publishing updates with Markdown and RSS
 description: How editors author bilingual articles in Markdown and syndicate them through the RSS feed.
 publishDate: 2026-09-01
 updatedAt: 2026-09-01
-draft: false
+draft: true
 author: Editorial Team
 tags:
   - announcements

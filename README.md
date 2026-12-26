@@ -48,7 +48,9 @@ ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式�
 |---|---|
 | `src/site-data.json` | 名称、公开联系/社交、品牌资源、SEO、身份/法律确认标记（`readiness.legalReviewed` 每种语言一项） |
 | `src/site-routes.ts` | 唯一的语言表和页面表：语言代码、切换文字、OG 地区码；页面路径、版式（`kind`）、导航位置（`nav`）、是否进 sitemap |
-| `src/content/<语言>/` | 每种语言的界面文案（`messages.json`，含首页标题 `home.metadata.title`）、联系页与其他页面正文 |
+| `src/content/<语言>/messages.json` | 每种语言的界面文案（含首页标题 `home.metadata.title`、导航、表单、文章列表文案） |
+| `src/content/pages/<语言>/<key>.{md,mdx}` | 联系页、隐私页、条款页与新增静态页面的 Markdown/MDX 正文与 frontmatter（由 `src/content.config.ts` 校验） |
+| `src/content/articles/<语言>/<slug>.{md,mdx}` | 多语言文章集合（模板示例默认 `draft: true` 不公开；非草稿文章生成 `/articles`、`/es/articles`、sitemap、`llms.txt` 与 `/rss.xml`） |
 | `public/` | 品牌文件：分享图 `opengraph-image.png`（模板图写着 “Non-production reference site”）、图标与 Logo |
 | `wrangler.jsonc` | 本站唯一的 Worker `name`、正式域名路由、关闭 `workers_dev`/`preview_urls`（见 LAUNCH 第 4 节） |
 | `src/styles/global.css` | 设计 token、响应式布局、焦点与主题样式 |
@@ -58,16 +60,22 @@ ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式�
 
 ### 常见改造配方
 
-改动后都运行 `npm run verify`。测试从 `src/site-routes.ts` 和 messages 读取页面、语言和文案，改这些内容本身不需要改测试；只有改变行为时才需要。`tests/derived-site.mjs` 是一个完整示例：只留英语，加一个 About 页面和一个页头二级菜单。
+改动后都运行 `npm run verify`。测试从 `src/site-routes.ts`、messages 与当前实际公开的文章读取页面、语言和文案，改这些内容本身不需要改测试；只有改变行为时才需要。`tests/derived-site.mjs` 是一个完整示例：只留英语，加一个 About 页面、一篇公开文章和一个页头二级菜单。
 
 - **改名换品牌**：改 `src/site-data.json`、`public/` 下的品牌文件、`wrangler.jsonc` 的 `name`，以及每种语言 `messages.json` 里的模板措辞（包括首页标题 `home.metadata.title`，它就是首页的 `<title>`；留空时用 `seo.defaultTitle`）。`npm run readiness` 会列出剩下的模板措辞。
 - **加一个页面**：
   1. 在 `src/site-routes.ts` 的 `pages` 里加一行，例如 `{ key: 'about', path: '/about', kind: 'content', nav: 'main', sitemap: true }`。`kind: 'content'` 是普通页面，法律文本用 `kind: 'legal'`，两者有二级标题（h2）时在宽屏右侧显示目录；`nav: 'main'` 出现在页头和页脚第一栏（联系页在页头是“Start an inquiry”按钮，不重复成导航链接），`nav: 'support'` 只在页脚第二栏，不写 `nav` 就不进导航。
-  2. 每种语言写一份 `src/content/<语言>/<key>.ts`，结构与 `contact.ts` 相同（`metadata.title`、`updatedAt`、`seo`、`content`；可选 `metadata.description` 显示为标题下的一句说明，可选 `metadata.faq` 是 `{ question, answer }` 列表，显示在正文后并生成 FAQPage 结构化数据）。少写一份时构建会报出缺的文件名。
+  2. 每种登记语言写一份 `src/content/pages/<语言>/<key>.md`（或 `.mdx`），frontmatter 结构与 `src/content/pages/en/contact.md` 相同（`title`、`updatedAt`（`YYYY-MM-DD`）、`seo: { title, description }`；可选 `description` 显示为标题下的一句说明，可选 `faq` 是 `{ question, answer }` 列表，显示在正文后并生成 FAQPage 结构化数据），正文直接写标准 Markdown/MDX。少写任意一种语言的文件时，构建和 `npm run readiness` 都会报出缺的文件名。
   3. 导航文字默认用页面标题。`npm test` 会打开每个页面里的每个站内链接，没登记的页面在这里报 404。
+- **写一篇文章（Articles 与 RSS）**：在 `src/content/articles/<语言>/<slug>.md`（或 `.mdx`）新增文章，frontmatter 包含 `title`、`description`、`publishDate`、`author`，可选 `updatedAt`、`draft`（默认 `false`）、`tags` 和 `image`（字符串或 `{ src, alt }`，`src` 与正文图片一样只允许 `http(s)://` 或以 `/` 开头的站内根相对路径）。模板自带的 `welcome.md` 默认 `draft: true`，不会进入公开列表、sitemap、`llms.txt` 或 `/rss.xml`；发布真实文章时新增自己的 slug 文件并保持 `draft: false`，不发文章时保持全部草稿或删除示例即可。
 - **加页头二级菜单**：在 `src/site-routes.ts` 的 `navMenus` 里写分组和链接（已登记的页面，或新标签页打开的 https 外链），每种语言在 `messages.json` 的 `navigation.menus` 下写菜单名、分组名和外链文字；注释里有完整示例。宽屏是整宽面板，手机在抽屉里折叠展开。缺文字或链到没登记的页面时构建失败，`npm run readiness` 也会列出。
-- **去掉一种语言**（如西语）：删掉 `src/site-routes.ts` 里 `localeTable` 的 `es` 那一行，移走 `src/content/es/`，再从 `src/site-data.json` 的 `readiness.legalReviewed` 删掉 `es`（留着会被配置校验拒绝）。只剩一种语言时不显示语言切换，hreflang、og:locale 和 sitemap 只列剩下的语言，旧的 `/es/...` 网址返回 404。
-- **增加一种语言**：在 `localeTable` 加一行（`name` 是语言自己的名字，语言菜单里显示它；`ogLocale`），把 `src/content/en/` 复制成 `src/content/<代码>/` 并全部翻译，在 `legalReviewed` 加上这个语言。它的网址在 `/<代码>` 下。第一个语言是默认语言，不加前缀；文案类型以英文 `messages.json` 为准，如果去掉英语，要把 `src/site.ts` 里 `Messages` 的类型来源改成新的默认语言。
+- **去掉一种语言**（如西语）：删掉 `src/site-routes.ts` 里 `localeTable` 的 `es` 那一行，移走 `src/content/es/`、`src/content/pages/es/` 和 `src/content/articles/es/`，再从 `src/site-data.json` 的 `readiness.legalReviewed` 删掉 `es`（留着会被配置校验拒绝）。只剩一种语言时不显示语言切换，hreflang、og:locale 和 sitemap 只列剩下的语言，旧的 `/es/...` 网址返回 404。
+- **增加一种语言**：在 `localeTable` 加一行（`name` 是语言自己的名字，语言菜单里显示它；`ogLocale`），把 `src/content/en/messages.json`、`src/content/pages/en/`（以及若使用文章功能则含 `src/content/articles/en/`）复制到对应的 `<代码>` 目录并全部翻译，在 `legalReviewed` 加上这个语言。它的网址在 `/<代码>` 下。第一个语言是默认语言，不加前缀；文案类型以英文 `messages.json` 为准，如果去掉英语，要把 `src/site.ts` 里 `Messages` 的类型来源改成新的默认语言。
+- **已有派生站迁移（从旧 `.ts` 页面到 Content Collections，不覆盖派生正文）**：
+  1. 保留现有 `src/content/<语言>/messages.json` 与 `src/site-data.json`，不要用模板的 `src/content/pages/` 覆盖自己已经改写好的正文。
+  2. 对 `src/site-routes.ts` 里每个非首页页面和每种登记语言，把原来的 `src/content/<语言>/<key>.ts` 迁到 `src/content/pages/<语言>/<key>.md`：将 `metadata`（`title`、可选 `description`、`updatedAt`、`seo`、可选 `faq`）写入 YAML frontmatter，把 `content` 字符串原样作为 Markdown 正文。
+  3. 删除已迁完的旧 `src/content/<语言>/<key>.ts` 文件；模板文章 `src/content/articles/<语言>/welcome.md` 保持 `draft: true` 或按需移除。
+  4. 运行 `npm run verify` 和 `npm run readiness`，确认每种语言的 HTML、sitemap 与上线门禁全部通过。
 - **改主题色**：`src/styles/global.css` 的浅色、`[data-theme='dark']` 和系统深色三块一起改。`npm run test:browser` 会检查两个深色块一致，以及主要文字与背景在两种主题下对比度至少 4.5:1。
 - **定视觉方向**：设计规则、方向环节和审查清单见 [DESIGN.md](DESIGN.md) 指向的 `docs/design/`。
 

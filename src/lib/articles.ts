@@ -78,6 +78,15 @@ export function articleIndexAlternates(
   }));
 }
 
+/** Computes alternates for the articles index across every registered locale (used even when empty). */
+export function allArticleIndexAlternates(): { locale: Locale; path: string; href: string }[] {
+  return locales.map((loc) => ({
+    locale: loc,
+    path: articleIndexPath(loc),
+    href: articleIndexCanonical(loc),
+  }));
+}
+
 /** Picks the x-default alternate URL: prefers defaultLocale when present, else first alternate. */
 export function xDefaultHref(alternates: readonly { locale: Locale; href: string }[]): string {
   return alternates.find((alt) => alt.locale === defaultLocale)?.href ?? alternates[0]?.href ?? '';

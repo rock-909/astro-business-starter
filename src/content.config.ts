@@ -1,6 +1,7 @@
 import { defineCollection } from 'astro:content';
 import { glob } from 'astro/loaders';
 import { z } from 'astro/zod';
+import { isSafeImageSrc } from './lib/rehype-content';
 
 const isoDate = z.union([
   z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD date string'),
@@ -26,10 +27,18 @@ const pages = defineCollection({
   }),
 });
 
+const imageSrc = z
+  .string()
+  .trim()
+  .refine(
+    isSafeImageSrc,
+    'Image URL must be an http(s):// URL or a root-relative path starting with /',
+  );
+
 const articleImage = z.union([
-  z.string().trim().min(1),
+  imageSrc,
   z.object({
-    src: z.string().trim().min(1),
+    src: imageSrc,
     alt: z.string().trim().min(1),
   }),
 ]);

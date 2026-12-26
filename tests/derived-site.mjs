@@ -234,5 +234,14 @@ export function writeDerivedSite(repo = '.') {
         ),
       );
   }
+  // Publish a frozen derived-site article with a custom slug while template drafts stay unpublished.
+  for (const locale of keptLocales) {
+    const fixtureDir = resolve(repo, 'tests/fixtures/articles', locale);
+    if (existsSync(fixtureDir)) {
+      const targetDir = join(root, 'src/content/articles', locale);
+      mkdirSync(targetDir, { recursive: true });
+      cpSync(fixtureDir, targetDir, { recursive: true });
+    }
+  }
   return root;
 }

@@ -42,15 +42,24 @@ function localeFromFile(file?: VFileLike): Locale {
   return defaultLocale;
 }
 
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validates and transforms a Markdown link href for the given locale.
  * Returns undefined for disallowed schemes or malformed URLs.
  */
 export function resolveMarkdownHref(href: string, locale: Locale): string | undefined {
-  // eslint-disable-next-line no-control-regex -- rejects control characters in links on purpose
-  if (/[\\\u0000-\u0020]/u.test(href) || href.startsWith('//')) return undefined;
+  // eslint-disable-next-line no-control-regex -- rejects control characters and whitespace in links on purpose
+  if (!href || /[\s\\\u0000-\u0020]/u.test(href) || href.startsWith('//')) return undefined;
   if (href.startsWith('#')) return href;
-  if (/^https?:\/\//i.test(href)) return href;
+  if (isHttpUrl(href)) return href;
   if (!href.startsWith('/')) return undefined;
   // Files and links that already name a language stay as written.
   if (
@@ -63,18 +72,15 @@ export function resolveMarkdownHref(href: string, locale: Locale): string | unde
   return localizedPath(locale, href);
 }
 
-function isSafeImageSrc(src: string): boolean {
-  // eslint-disable-next-line no-control-regex -- rejects control characters in image src on purpose
-  if (/[\\\u0000-\u0020]/u.test(src) || src.startsWith('//')) return false;
-  if (
-    /^https?:\/\//i.test(src) ||
-    src.startsWith('/') ||
-    src.startsWith('./') ||
-    src.startsWith('../')
-  ) {
-    return true;
-  }
-  return false;
+/**
+ * Validates an image src URL against the content-config contract:
+ * only `http(s)://` URLs or site root-relative paths starting with `/` are allowed.
+ */
+export function isSafeImageSrc(src: string): boolean {
+  // eslint-disable-next-line no-control-regex -- rejects control characters and whitespace in image src on purpose
+  if (!src || /[\s\\\u0000-\u0020]/u.test(src) || src.startsWith('//')) return false;
+  if (src.startsWith('/')) return true;
+  return isHttpUrl(src);
 }
 
 function textContent(node: HastNode): string {

@@ -2,7 +2,7 @@
 import SiteLayout from '../layouts/SiteLayout.astro';
 import { messages, type Locale } from '../site';
 import {
-  articleIndexAlternates,
+  allArticleIndexAlternates,
   articleIndexPath,
   articlePath,
   getPublishedArticles,
@@ -15,7 +15,7 @@ const { locale } = Astro.props;
 const t = messages(locale);
 const allArticles = await getPublishedArticles();
 const articles = allArticles.filter((item) => item.locale === locale);
-const alternates = articleIndexAlternates(allArticles);
+const alternates = allArticleIndexAlternates();
 const formatDate = (date: Date) =>
   new Intl.DateTimeFormat(locale, {
     year: 'numeric',
@@ -30,7 +30,7 @@ const formatDate = (date: Date) =>
   title={t.articles.title}
   description={t.articles.description}
   canonicalPath={articleIndexPath(locale)}
-  alternates={alternates.length ? alternates : undefined}
+  alternates={alternates}
   indexable={import.meta.env.PUBLIC_APP_ENV === 'production' && articles.length > 0}
 >
   <section class="page-narrow articles-page">
