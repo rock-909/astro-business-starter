@@ -266,19 +266,19 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
         if (hadFocus) verification.focus();
       },
     });
-    // The widget is on screen and prompts for itself; only failures need words here.
-    if (
-      verification.textContent === copy.turnstile.loading ||
-      verification.dataset.tone === 'error'
-    ) {
-      const hadFocus = consumeFocusHandoff(document.activeElement === verification);
-      verificationNote('');
-      if (hadFocus) focusVerificationRecoveryTarget();
-    } else if (consumeFocusHandoff()) {
-      if (verification.textContent) verification.focus();
-      else focusVerificationRecoveryTarget();
-    }
     if (!lifecycleReceived) {
+      // The widget is on screen and prompts for itself; only failures need words here.
+      if (
+        verification.textContent === copy.turnstile.loading ||
+        verification.dataset.tone === 'error'
+      ) {
+        const hadFocus = consumeFocusHandoff(document.activeElement === verification);
+        verificationNote('');
+        if (hadFocus) focusVerificationRecoveryTarget();
+      } else if (consumeFocusHandoff()) {
+        if (verification.textContent) verification.focus();
+        else focusVerificationRecoveryTarget();
+      }
       readyTimer = setTimeout(() => {
         if (currentAttempt !== attemptId || lifecycleReceived) return;
         readyTimer = undefined;

@@ -3429,3 +3429,91 @@ test('late Turnstile auto-recovery preserves visible focus without trapping on h
     await expect(fullNameField).toBeFocused();
   }
 });
+
+test('synchronous Turnstile error-callback inside render() preserves error message, retry UI, and focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  const syncErrorWidgetScript = `window.turnstile={render(el,options){window.__syncRenderCalls=(window.__syncRenderCalls||0)+1;if(window.__syncRenderCalls<=2){options['error-callback']?.();return 'sync-error-widget';}el.style.display='block';el.style.width=options.size==='compact'?'150px':'300px';options.callback('fixture-token');return 'recovered-widget';},reset(){},remove(){}};`;
+
+  await page.clock.install();
+
+  // 1) Initial load + manual keyboard retry with synchronous error-callback inside render().
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: syncErrorWidgetScript,
+    }),
+  );
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Keyboard retry triggers a second synchronous error-callback: message stays intact and focused.
+  await messageField.focus();
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(status).toBeFocused();
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Next retry succeeds normally and unlocks submission.
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(submit).toBeEnabled();
+  await expect(submit).toBeFocused();
+
+  // 2) Late script load while retry holds focus (without Enter) firing synchronous error-callback.
+  let releaseScript!: () => void;
+  const heldScript = new Promise<void>((resolve) => {
+    releaseScript = resolve;
+  });
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, async (route) => {
+    await heldScript;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: `window.turnstile={render(_el,options){options['error-callback']?.();return 'late-sync-error';},reset(){},remove(){}};`,
+    });
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.loadFailed);
+  await expect(retry).toBeVisible();
+
+  await messageField.focus();
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+
+  releaseScript();
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(status).toBeFocused();
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+});
