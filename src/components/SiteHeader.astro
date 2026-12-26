@@ -11,7 +11,6 @@ import {
   pageContent,
   pathFor,
   localizedPath,
-  unlocalizedPath,
   type Locale,
   type NavMenu,
   type NavMenuLink,
@@ -34,7 +33,7 @@ const pageLabel = (key: PageKey) =>
 const current = (key: PageKey) =>
   page && key === page && !notFound ? ('page' as const) : undefined;
 const languageHref = (language: Locale) => {
-  if (notFound) return localizedPath(language, unlocalizedPath(Astro.url.pathname));
+  if (notFound) return pathFor(language, 'home');
   if (alternates) {
     return (
       alternates.find((alt) => alt.locale === language)?.path ??
