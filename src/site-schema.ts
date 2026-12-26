@@ -106,3 +106,166 @@ export function assertValidSiteConfig(config: object): SiteIdentity {
   }
   return result.data;
 }
+
+const navMenuLabelsSchema = object({
+  label: string(),
+  groups: record(string(), string()),
+  links: record(string(), string()).optional(),
+});
+
+const messagesSchema = object({
+  theme: object({
+    system: string(),
+    light: string(),
+    dark: string(),
+  }),
+  accessibility: object({
+    skipToContent: string(),
+    mainNavigation: string(),
+    themeSelector: string(),
+    opensInNewTab: string(),
+    footerNavigation: string(),
+    openMenu: string(),
+    closeMenu: string(),
+    mobileNavigation: string(),
+    language: string(),
+  }),
+  cookie: object({
+    title: string(),
+    description: string(),
+    analytics: string(),
+    advertising: string(),
+    learnMore: string(),
+    acceptAll: string(),
+    saveChoices: string(),
+    customize: string(),
+    rejectAll: string(),
+    settings: string(),
+  }),
+  languageSuggestion: object({
+    label: string(),
+    message: string(),
+    switchAction: string(),
+    dismiss: string(),
+  }),
+  'structured-data': object({
+    website: object({
+      description: string(),
+    }),
+  }),
+  errors: object({
+    notFound: object({
+      title: string(),
+      description: string(),
+      goHome: string(),
+    }),
+  }),
+  legal: object({
+    tableOfContents: string(),
+    faq: string(),
+  }),
+  navigation: object({
+    home: string(),
+    contactSales: string(),
+    language: string(),
+    siteDescription: string().optional(),
+    menus: record(string(), navMenuLabelsSchema).optional(),
+  }),
+  footer: object({
+    columns: object({
+      navigation: string(),
+      support: string(),
+      social: string(),
+    }),
+    sections: object({
+      navigation: object({
+        home: string(),
+        contact: string(),
+      }),
+      support: object({
+        privacy: string(),
+        terms: string(),
+      }),
+    }),
+  }),
+  home: object({
+    metadata: object({
+      title: string(),
+      description: string(),
+    }),
+    title: string(),
+    description: string(),
+    contactLink: string(),
+  }),
+  contact: object({
+    panel: object({
+      contactTitle: string(),
+    }),
+  }),
+  inquiry: object({
+    form: object({
+      optional: string(),
+      fullName: string(),
+      email: string(),
+      message: string(),
+      messageHint: string(),
+      submit: string(),
+      submitting: string(),
+      success: string(),
+      referenceLabel: string(),
+      statusPrefix: object({
+        success: string(),
+        error: string(),
+      }),
+      privacyNotice: string(),
+      noJsExplanation: string(),
+      noJsEmailPrefix: string(),
+      contactAriaLabel: string(),
+      turnstile: object({
+        loading: string(),
+        unavailable: string(),
+        loadFailed: string(),
+        expired: string(),
+        rescueAfterEmail: string(),
+      }),
+      errors: object({
+        fieldSummary: string(),
+        securitySummary: string(),
+        fullName: object({
+          required: string(),
+          invalid: string(),
+          tooLong: string(),
+        }),
+        email: object({
+          required: string(),
+          invalid: string(),
+          tooLong: string(),
+        }),
+        message: object({
+          invalid: string(),
+          tooLong: string(),
+        }),
+        rateLimitSummary: string(),
+        rateLimitReady: string(),
+      }),
+      website: string(),
+      unknown: string(),
+      localePending: string(),
+      localeStorageUnavailable: string(),
+    }),
+  }),
+  experiment: object({
+    label: string(),
+    description: string(),
+  }),
+});
+
+export type Messages = output<typeof messagesSchema>;
+
+export function assertValidMessages(locale: string, data: unknown): Messages {
+  const result = messagesSchema.safeParse(data);
+  if (!result.success) {
+    throw new Error(`Invalid messages for "${locale}":\n${prettifyError(result.error)}`);
+  }
+  return result.data;
+}

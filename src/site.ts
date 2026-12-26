@@ -1,6 +1,6 @@
 /** Site identity, copy and page content, resolved from the registry in `site-routes.ts`. */
 import identity from './site-data.json';
-import { assertValidSiteConfig } from './site-schema';
+import { assertValidMessages, assertValidSiteConfig, type Messages } from './site-schema';
 import {
   locales,
   pages,
@@ -65,154 +65,9 @@ export function canonical(locale: Locale, page: PageKey): string {
 }
 // Every registered language and page must ship its own copy: a missing file fails the
 // build here instead of falling back to another language or rendering an empty page.
-// Locale-agnostic message contract shared by every language; `npm test` keeps every
-// registered language's keys and value shapes equal.
-export type Messages = {
-  theme: {
-    system: string;
-    light: string;
-    dark: string;
-  };
-  accessibility: {
-    skipToContent: string;
-    mainNavigation: string;
-    themeSelector: string;
-    opensInNewTab: string;
-    footerNavigation: string;
-    openMenu: string;
-    closeMenu: string;
-    mobileNavigation: string;
-    language: string;
-  };
-  cookie: {
-    title: string;
-    description: string;
-    analytics: string;
-    advertising: string;
-    learnMore: string;
-    acceptAll: string;
-    saveChoices: string;
-    customize: string;
-    rejectAll: string;
-    settings: string;
-  };
-  languageSuggestion: {
-    label: string;
-    message: string;
-    switchAction: string;
-    dismiss: string;
-  };
-  'structured-data': {
-    website: {
-      description: string;
-    };
-  };
-  errors: {
-    notFound: {
-      title: string;
-      description: string;
-      goHome: string;
-    };
-  };
-  legal: {
-    tableOfContents: string;
-    faq: string;
-  };
-  navigation: {
-    home: string;
-    contactSales: string;
-    language: string;
-    siteDescription?: string;
-  };
-  footer: {
-    columns: {
-      navigation: string;
-      support: string;
-      social: string;
-    };
-    sections: {
-      navigation: {
-        home: string;
-        contact: string;
-      };
-      support: {
-        privacy: string;
-        terms: string;
-      };
-    };
-  };
-  home: {
-    metadata: {
-      title: string;
-      description: string;
-    };
-    title: string;
-    description: string;
-    contactLink: string;
-  };
-  contact: {
-    panel: {
-      contactTitle: string;
-    };
-  };
-  inquiry: {
-    form: {
-      optional: string;
-      fullName: string;
-      email: string;
-      message: string;
-      messageHint: string;
-      submit: string;
-      submitting: string;
-      success: string;
-      referenceLabel: string;
-      statusPrefix: {
-        success: string;
-        error: string;
-      };
-      privacyNotice: string;
-      noJsExplanation: string;
-      noJsEmailPrefix: string;
-      contactAriaLabel: string;
-      turnstile: {
-        loading: string;
-        unavailable: string;
-        loadFailed: string;
-        expired: string;
-        rescueAfterEmail: string;
-      };
-      errors: {
-        fieldSummary: string;
-        securitySummary: string;
-        fullName: {
-          required: string;
-          invalid: string;
-          tooLong: string;
-        };
-        email: {
-          required: string;
-          invalid: string;
-          tooLong: string;
-        };
-        message: {
-          invalid: string;
-          tooLong: string;
-        };
-        rateLimitSummary: string;
-        rateLimitReady: string;
-      };
-      website: string;
-      unknown: string;
-      localePending: string;
-      localeStorageUnavailable: string;
-    };
-  };
-  experiment: {
-    label: string;
-    description: string;
-  };
-};
-const messageFiles = import.meta.glob<Messages>('./content/*/messages.json', {
+// Every enabled language's dictionary is validated against `messagesSchema` in `site-schema.ts`.
+export type { Messages };
+const messageFiles = import.meta.glob<unknown>('./content/*/messages.json', {
   eager: true,
   import: 'default',
 });
@@ -230,6 +85,12 @@ const missing = locales.flatMap((locale) => [
 ]);
 if (missing.length)
   throw new Error(`Registered languages and pages need their content:\n${missing.join('\n')}`);
+const validatedMessages = Object.fromEntries(
+  locales.map((locale) => [
+    locale,
+    assertValidMessages(locale, messageFiles[`./content/${locale}/messages.json`]),
+  ]),
+) as Record<Locale, Messages>;
 // Page modules written as plain JSON skip the type check, so the FAQ shape is checked here:
 // an empty question or answer would publish an empty structured-data entry.
 const faqProblems = Object.entries(pageFiles).flatMap(([file, page]) => {
@@ -244,7 +105,7 @@ const faqProblems = Object.entries(pageFiles).flatMap(([file, page]) => {
 });
 if (faqProblems.length) throw new Error(`Invalid page FAQ:\n${faqProblems.join('\n')}`);
 export function messages(locale: Locale): Messages {
-  return messageFiles[`./content/${locale}/messages.json`]!;
+  return validatedMessages[locale];
 }
 // A submenu without its labels in some language, or linking an unknown page, fails the build.
 const menuIssues = locales.flatMap((locale) => navMenuIssues(locale, messages(locale)));
@@ -252,12 +113,7 @@ if (menuIssues.length)
   throw new Error(`Header submenus are misconfigured:\n${menuIssues.join('\n')}`);
 /** A submenu's labels in one language; `navMenuIssues` has checked they all exist. */
 export function menuLabels(locale: Locale, menu: NavMenu) {
-  const navigation = messages(locale).navigation as { menus?: Record<string, unknown> };
-  return navigation.menus![menu.key] as {
-    label: string;
-    groups: Record<string, string>;
-    links?: Record<string, string>;
-  };
+  return messages(locale).navigation.menus![menu.key]!;
 }
 export function pageContent(locale: Locale, page: Exclude<PageKey, 'home'>): ContentPage {
   return pageFiles[`./content/${locale}/${page}.ts`]!;
