@@ -5732,7 +5732,8 @@ test('in-form direct-email fallback renders only when needed across desktop, mob
           `${locale} ${viewport.name} independent contact-methods panel`,
         ).toHaveAttribute('href', `mailto:${email}`);
       } else {
-        await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
+        await expect(page.locator('section.inquiry a[href^="mailto:"]')).toHaveCount(0);
+        await expect(page.locator('.contact-methods a[href^="mailto:"]')).toHaveCount(0);
       }
 
       // 2. Turnstile unavailable/error: 1 visible in-form mailto link when configured, 0 when empty;
@@ -5848,6 +5849,11 @@ test('draft restoration notice, explicit discard, focus management, and draft sa
 
   for (const locale of site.locales) {
     const f = form(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
     for (const viewport of viewports) {
       const context = await browser.newContext({
         baseURL,
@@ -5861,7 +5867,12 @@ test('draft restoration notice, explicit discard, focus management, and draft sa
       await dismissConsent(page, site);
       const notice = page.locator('[data-draft-notice]');
       const discard = page.locator('[data-draft-discard]');
-      await expect(notice).toBeHidden();
+      if (f.draft) {
+        await expect(notice).toBeHidden();
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
 
       // Whitespace-only draft does not trigger restored notice.
       await page.evaluate(() => {
@@ -5874,7 +5885,7 @@ test('draft restoration notice, explicit discard, focus management, and draft sa
       await page.reload();
       await expect(notice).toBeHidden();
 
-      // Real draft saved -> reload restores values and shows localized notice + discard action.
+      // Real draft saved -> reload restores values and shows localized notice + discard action when configured.
       await page.getByLabel(f.fullName, { exact: true }).fill('Tomasz Nowak');
       await page.getByLabel(f.email, { exact: true }).fill('not-an-email');
       await page
@@ -5882,36 +5893,42 @@ test('draft restoration notice, explicit discard, focus management, and draft sa
         .fill('Need stainless check valves for Q3 delivery.');
       await page.reload();
 
-      await expect(notice).toBeVisible();
-      await expect(notice).toContainText(f.draft.restored);
-      await expect(discard).toBeVisible();
-      await expect(discard).toHaveText(f.draft.discard);
-      expect(
-        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-        `${locale} ${viewport.name} draft notice horizontal overflow`,
-      ).toBe(true);
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Tomasz Nowak');
+      if (f.draft) {
+        await expect(notice).toBeVisible();
+        await expect(notice).toContainText(f.draft.restored);
+        await expect(discard).toBeVisible();
+        await expect(discard).toHaveText(f.draft.discard);
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+          `${locale} ${viewport.name} draft notice horizontal overflow`,
+        ).toBe(true);
 
-      // Blur the untouched restored invalid email to confirm discard clears errors on cleared restored fields.
-      await page.getByLabel(f.email, { exact: true }).focus();
-      await page.getByLabel(f.email, { exact: true }).blur();
-      await expect(page.locator('#email-error')).toBeVisible();
+        // Blur the untouched restored invalid email to confirm discard clears errors on cleared restored fields.
+        await page.getByLabel(f.email, { exact: true }).focus();
+        await page.getByLabel(f.email, { exact: true }).blur();
+        await expect(page.locator('#email-error')).toBeVisible();
 
-      // Explicit discard clears inquiry-draft, preserves unrelated sessionStorage keys,
-      // resets fields/errors/counter, hides notice, and focuses fullName.
-      await discard.click();
-      await expect(notice).toBeHidden();
-      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
-      await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('');
-      await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue('');
-      await expect(page.locator('#email-error')).toBeHidden();
-      await expect(page.locator('[data-message-counter]')).toContainText('0');
-      await expect(page.getByLabel(f.fullName, { exact: true })).toBeFocused();
-      expect(
-        await page.evaluate(() => ({
-          draft: sessionStorage.getItem('inquiry-draft'),
-          other: sessionStorage.getItem('other-session-key'),
-        })),
-      ).toEqual({ draft: null, other: 'preserve-me' });
+        // Explicit discard clears inquiry-draft, preserves unrelated sessionStorage keys,
+        // resets fields/errors/counter, hides notice, and focuses fullName.
+        await discard.click();
+        await expect(notice).toBeHidden();
+        await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
+        await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('');
+        await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue('');
+        await expect(page.locator('#email-error')).toBeHidden();
+        await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+        await expect(page.getByLabel(f.fullName, { exact: true })).toBeFocused();
+        expect(
+          await page.evaluate(() => ({
+            draft: sessionStorage.getItem('inquiry-draft'),
+            other: sessionStorage.getItem('other-session-key'),
+          })),
+        ).toEqual({ draft: null, other: 'preserve-me' });
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
 
       // Uncertain delivery preserves draft and restored notice does not vanish on reload without explicit discard.
       await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
@@ -5930,10 +5947,11 @@ test('draft restoration notice, explicit discard, focus management, and draft sa
       // Confirmed success hides notice, clears draft, resets form, and shows reference ID;
       // discard button is disabled while submission is pending.
       await page.reload();
-      await expect(notice).toBeVisible();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
       await request.post(controlURL, { data: { delay: 600, email: 'accept', airtable: 'accept' } });
       await page.getByRole('button', { name: f.submit, exact: true }).click();
-      await expect(discard).toBeDisabled();
+      if (f.draft) await expect(discard).toBeDisabled();
       await expect(page.locator('[data-form-status]')).toHaveAttribute('data-state', 'success');
       await expect(page.locator('[data-form-status]')).toContainText(`${f.referenceLabel}: INQ-`);
       await expect(notice).toBeHidden();
@@ -5970,7 +5988,8 @@ test('draft restoration notice, explicit discard, focus management, and draft sa
       await page.reload();
       await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Newer User Edit');
       await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('stored@example.test');
-      await expect(notice).toBeVisible();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
 
       await context.close();
     }
@@ -5992,6 +6011,11 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
   for (const locale of site.locales) {
     const f = form(site, locale);
     const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
     for (const viewport of viewports) {
       // (i) Partial restore + independent autofill, unrelated error, hidden inputs, and unrelated storage key.
       const context = await browser.newContext({
@@ -6040,64 +6064,72 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
       await expect(fullNameInput).toHaveValue('Autofilled Buyer');
       await expect(emailInput).toHaveValue('bad-autofill-email');
       await expect(messageInput).toHaveValue('Restored draft message only.');
-      await expect(notice).toBeVisible();
 
-      // Trigger an unrelated validation error on the independently autofilled email field
-      // and populate hidden honeypot + Turnstile hidden input before clicking discard.
-      await emailInput.focus();
-      await emailInput.blur();
-      await expect(page.locator('#email-error')).toBeVisible();
-      await page.evaluate(() => {
-        const website = document.getElementById('website') as HTMLInputElement;
-        website.value = 'honeypot-sentinel';
-        const slot = document.querySelector('[data-turnstile]')!;
-        const ts = document.createElement('input');
-        ts.type = 'hidden';
-        ts.name = 'cf-turnstile-response';
-        ts.value = 'turnstile-sentinel';
-        slot.append(ts);
-      });
+      if (f.draft) {
+        await expect(notice).toBeVisible();
 
-      await discard.click();
-      await expect(notice).toBeHidden();
-      await expect(messageInput).toHaveValue('');
-      await expect(fullNameInput).toHaveValue('Autofilled Buyer');
-      await expect(emailInput).toHaveValue('bad-autofill-email');
-      await expect(page.locator('#email-error')).toBeVisible();
-      await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
-      await expect(page.locator('[data-message-counter]')).toContainText('0');
-      await expect(messageInput).toBeFocused();
-      expect(
-        await page.evaluate(() => ({
-          website: (document.getElementById('website') as HTMLInputElement).value,
-          turnstile: (
-            document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null
-          )?.value,
-          draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
-          other: sessionStorage.getItem('unrelated-app-key'),
-        })),
-      ).toEqual({
-        website: 'honeypot-sentinel',
-        turnstile: 'turnstile-sentinel',
-        draft: {
-          fullName: 'Autofilled Buyer',
-          email: 'bad-autofill-email',
-          message: '',
-        },
-        other: 'keep-intact',
-      });
+        // Trigger an unrelated validation error on the independently autofilled email field
+        // and populate hidden honeypot + Turnstile hidden input before clicking discard.
+        await emailInput.focus();
+        await emailInput.blur();
+        await expect(page.locator('#email-error')).toBeVisible();
+        await page.evaluate(() => {
+          const website = document.getElementById('website') as HTMLInputElement;
+          website.value = 'honeypot-sentinel';
+          const slot = document.querySelector('[data-turnstile]')!;
+          const ts = document.createElement('input');
+          ts.type = 'hidden';
+          ts.name = 'cf-turnstile-response';
+          ts.value = 'turnstile-sentinel';
+          slot.append(ts);
+        });
 
-      // Reload: preserved fields survive and discarded message is not re-injected.
-      await page.reload();
-      await expect(fullNameInput).toHaveValue('Autofilled Buyer');
-      await expect(emailInput).toHaveValue('bad-autofill-email');
-      await expect(messageInput).toHaveValue('');
-      expect(await page.evaluate(() => sessionStorage.getItem('unrelated-app-key'))).toBe(
-        'keep-intact',
-      );
+        await discard.click();
+        await expect(notice).toBeHidden();
+        await expect(messageInput).toHaveValue('');
+        await expect(fullNameInput).toHaveValue('Autofilled Buyer');
+        await expect(emailInput).toHaveValue('bad-autofill-email');
+        await expect(page.locator('#email-error')).toBeVisible();
+        await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+        await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+        await expect(messageInput).toBeFocused();
+        expect(
+          await page.evaluate(() => ({
+            website: (document.getElementById('website') as HTMLInputElement).value,
+            turnstile: (
+              document.querySelector(
+                'input[name="cf-turnstile-response"]',
+              ) as HTMLInputElement | null
+            )?.value,
+            draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+            other: sessionStorage.getItem('unrelated-app-key'),
+          })),
+        ).toEqual({
+          website: 'honeypot-sentinel',
+          turnstile: 'turnstile-sentinel',
+          draft: {
+            fullName: 'Autofilled Buyer',
+            email: 'bad-autofill-email',
+            message: '',
+          },
+          other: 'keep-intact',
+        });
+
+        // Reload: preserved fields survive and discarded message is not re-injected.
+        await page.reload();
+        await expect(fullNameInput).toHaveValue('Autofilled Buyer');
+        await expect(emailInput).toHaveValue('bad-autofill-email');
+        await expect(messageInput).toHaveValue('');
+        expect(await page.evaluate(() => sessionStorage.getItem('unrelated-app-key'))).toBe(
+          'keep-intact',
+        );
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
 
       // (ii) User edits a restored field or adds another field after restore:
-      // notice retires immediately, newer edits persist across reload, unrelated errors & hidden inputs stay intact.
+      // notice retires immediately (when present), newer edits persist across reload, unrelated errors & hidden inputs stay intact.
       await page.evaluate(() => {
         sessionStorage.setItem(
           'inquiry-draft',
@@ -6109,7 +6141,8 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
         );
       });
       await page.reload();
-      await expect(notice).toBeVisible();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
 
       await page.evaluate(() => {
         const website = document.getElementById('website') as HTMLInputElement;
@@ -6142,7 +6175,8 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
       await page.reload();
       await expect(fullNameInput).toHaveValue('Edited Buyer Name');
       await expect(messageInput).toHaveValue('Restored Note');
-      await expect(notice).toBeVisible();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
 
       await emailInput.fill('added.buyer@example.test');
       await expect(notice).toBeHidden();

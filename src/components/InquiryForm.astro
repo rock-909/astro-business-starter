@@ -44,12 +44,14 @@ const initialMessageCounter = t.messageCounter
     data-site-key={import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || ''}
     novalidate
   >
-    <div class="draft-notice" data-draft-notice hidden>
-      <p>{t.draft.restored}</p>
-      <button type="button" class="button outline draft-discard" data-draft-discard>
-        {t.draft.discard}
-      </button>
-    </div>
+    {t.draft && (
+      <div class="draft-notice" data-draft-notice hidden>
+        <p>{t.draft.restored}</p>
+        <button type="button" class="button outline draft-discard" data-draft-discard>
+          {t.draft.discard}
+        </button>
+      </div>
+    )}
     <div class="field-pair">
       <div class="field">
         <label for="fullName">{t.fullName}</label>

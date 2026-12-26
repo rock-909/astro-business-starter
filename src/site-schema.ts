@@ -31,6 +31,7 @@ const notWhitespaceOnly = string().refine(
   (value) => value === '' || value.trim() !== '',
   'must not be whitespace only',
 );
+const nonBlankString = string().refine((value) => value.trim() !== '', 'must not be blank');
 
 const rootRelativePath = string().regex(/^\/(?!\/)[^\s\\]+$/u, 'must be a root-relative path');
 
@@ -221,9 +222,9 @@ const messagesSchema = object({
         cooldown: string(),
       }),
       draft: object({
-        restored: string(),
-        discard: string(),
-      }),
+        restored: nonBlankString,
+        discard: nonBlankString,
+      }).optional(),
       success: string(),
       referenceLabel: string(),
       statusPrefix: object({

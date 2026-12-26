@@ -28,7 +28,7 @@ import {
 } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
-import { loadSite } from './site-config.mjs';
+import { loadSite, testBuildEnv } from './site-config.mjs';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -2637,30 +2637,53 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
     customDraft.inquiry.form.draft,
   );
 
-  const missingRestored = structuredClone(sample);
+  // Legacy derived-site locale without inquiry.form.draft and with legacy submitHelper.submitting must remain valid.
+  const legacyLocale = structuredClone(sample);
+  delete legacyLocale.inquiry.form.draft;
+  legacyLocale.inquiry.form.submitHelper.submitting = 'Sending your inquiry…';
+  assert.equal(assertValidMessages(sampleLocale, legacyLocale).inquiry.form.draft, undefined);
+
+  const missingRestored = structuredClone(customDraft);
   delete missingRestored.inquiry.form.draft.restored;
   assert.throws(
     () => assertValidMessages(sampleLocale, missingRestored),
     /Invalid messages[\s\S]*restored/,
   );
 
-  const missingDiscard = structuredClone(sample);
+  const missingDiscard = structuredClone(customDraft);
   delete missingDiscard.inquiry.form.draft.discard;
   assert.throws(
     () => assertValidMessages(sampleLocale, missingDiscard),
     /Invalid messages[\s\S]*discard/,
   );
 
-  const wrongType = structuredClone(sample);
+  for (const blank of ['', '   ']) {
+    const blankRestored = structuredClone(customDraft);
+    blankRestored.inquiry.form.draft.restored = blank;
+    assert.throws(
+      () => assertValidMessages(sampleLocale, blankRestored),
+      /Invalid messages[\s\S]*restored/,
+    );
+
+    const blankDiscard = structuredClone(customDraft);
+    blankDiscard.inquiry.form.draft.discard = blank;
+    assert.throws(
+      () => assertValidMessages(sampleLocale, blankDiscard),
+      /Invalid messages[\s\S]*discard/,
+    );
+  }
+
+  const wrongType = structuredClone(customDraft);
   wrongType.inquiry.form.draft.discard = 42;
   assert.throws(
     () => assertValidMessages(sampleLocale, wrongType),
     /Invalid messages[\s\S]*discard/,
   );
 
-  // Derived-site HTML verification: configured .test email vs empty email vs single-locale custom draft copy.
+  // Derived-site HTML verification: configured .test email vs empty email vs single-locale custom/legacy draft copy.
   const env = {
     ...process.env,
+    ...testBuildEnv,
     PUBLIC_SITE_URL: 'https://alpine-pumps.test',
     PUBLIC_TURNSTILE_SITE_KEY: '1x00000000000000000000AA',
   };
@@ -2672,9 +2695,12 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
         cwd: fixtureRoot,
         encoding: 'utf8',
         env,
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
       },
     );
-    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   };
   const contactHtmlPath = (fixtureRoot, locale, pathFor) =>
     join(fixtureRoot, 'dist/client', join(pathFor(locale, 'contact'), 'index.html').slice(1));
@@ -2725,12 +2751,21 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
       'must not render a static mailto fallback after </form>',
     );
 
-    // 2. Empty email: 0 mailto links anywhere in inquiry section or page.
+    // 2. Empty email: 0 generated fallback mailto links in the inquiry section (without banning unrelated page content).
     siteData.contact = { ...siteData.contact, email: '' };
     writeFileSync(siteDataPath, JSON.stringify(siteData, null, 2));
     buildInFixture(fixture);
     const noEmailHtml = readFileSync(fixtureContactHtmlFile, 'utf8');
-    assert.equal(noEmailHtml.includes('mailto:'), false, 'must never fabricate an email address');
+    const noEmailInquiryMatch = noEmailHtml.match(/<section class="inquiry"[\s\S]*?<\/section>/);
+    assert.ok(
+      noEmailInquiryMatch,
+      'contact page should render inquiry section when email is empty',
+    );
+    assert.equal(
+      noEmailInquiryMatch[0].includes('mailto:'),
+      false,
+      'must never fabricate a fallback email in the inquiry section',
+    );
 
     // 3. Single-locale site with a self-owned registry (quoted locale key + custom contact path)
     //    and custom draft copy renders custom strings and scoped fallback in built contact HTML.
@@ -2838,6 +2873,40 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
       singleInquiryMatch[0].match(/<\/form>[\s\S]*?mailto:/),
       null,
       'single-locale custom-path contact page must not render a static mailto fallback after </form>',
+    );
+
+    // 4. Legacy single-locale site without inquiry.form.draft (and with legacy submitHelper.submitting)
+    //    builds cleanly and omits draft notice/discard controls instead of rendering blank or English fallback copy.
+    const legacySingleMessages = structuredClone(singleMessages);
+    delete legacySingleMessages.inquiry.form.draft;
+    legacySingleMessages.inquiry.form.submitHelper.submitting = 'Envoi en cours…';
+    writeFileSync(
+      join(singleFixture, `src/content/${singleLocale}/messages.json`),
+      JSON.stringify(legacySingleMessages, null, 2),
+    );
+    buildInFixture(singleFixture);
+    const legacyContactHtml = readFileSync(
+      contactHtmlPath(singleFixture, singleDefaultLocale, singlePathFor),
+      'utf8',
+    );
+    const legacyInquiryMatch = legacyContactHtml.match(
+      /<section class="inquiry"[\s\S]*?<\/section>/,
+    );
+    assert.ok(legacyInquiryMatch, 'legacy single-locale contact page renders inquiry section');
+    assert.equal(
+      legacyInquiryMatch[0].includes('data-draft-notice'),
+      false,
+      'must not render draft notice when inquiry.form.draft is absent',
+    );
+    assert.equal(
+      legacyInquiryMatch[0].includes('data-draft-discard'),
+      false,
+      'must not render draft discard control when inquiry.form.draft is absent',
+    );
+    assert.equal(
+      legacyInquiryMatch[0].includes('Draft restored'),
+      false,
+      'must not render fallback English draft copy when inquiry.form.draft is absent',
     );
   } finally {
     rmSync(singleFixture, { recursive: true, force: true });
