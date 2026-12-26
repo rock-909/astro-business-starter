@@ -866,11 +866,43 @@ test('on a page shorter than the window the footer sits at its bottom, aligned w
 }) => {
   const home = site.pathFor(homeLocale(site), 'home');
   // A window taller than the page, so there is spare room the footer must not leave below it.
+  // Compute the window height from the rendered chrome and main content at each width so a
+  // derived site with longer copy or extra footer links still satisfies the short-page premise
+  // (including the 404 section's 60vh minimum height, which leaves 40% for header and footer).
   for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: 2000 });
     for (const path of [home, `${home === '/' ? '' : home}/missing-offering`]) {
+      await page.setViewportSize({ width, height: 800 });
       await page.goto(path);
       await dismissConsent(page, site);
+      const viewportHeight = await page.evaluate(() => {
+        const main = document.querySelector('main')!;
+        const chromeHeight = [...document.body.children]
+          .filter((child) => {
+            if (child === main || (child instanceof HTMLElement && child.hidden)) return false;
+            const style = getComputedStyle(child);
+            return (
+              style.display !== 'none' &&
+              style.position !== 'fixed' &&
+              style.position !== 'absolute'
+            );
+          })
+          .reduce((sum, child) => {
+            const style = getComputedStyle(child);
+            return (
+              sum +
+              child.getBoundingClientRect().height +
+              parseFloat(style.marginTop) +
+              parseFloat(style.marginBottom)
+            );
+          }, 0);
+        const spareRoom = 200;
+        return Math.max(
+          2000,
+          Math.ceil(chromeHeight + main.scrollHeight + spareRoom),
+          Math.ceil((chromeHeight + spareRoom) / 0.4),
+        );
+      });
+      await page.setViewportSize({ width, height: viewportHeight });
       const box = await page.evaluate(() => {
         const footer = document.querySelector('footer')!;
         const footerInner = footer.firstElementChild!.getBoundingClientRect();
@@ -884,8 +916,8 @@ test('on a page shorter than the window the footer sits at its bottom, aligned w
           header: [headerInner.left, headerInner.width],
         };
       });
-      expect(box.footerBottom, `${path} at ${width}px`).toBe(2000);
-      expect(box.pageHeight, `${path} at ${width}px`).toBe(2000);
+      expect(box.footerBottom, `${path} at ${width}px`).toBe(viewportHeight);
+      expect(box.pageHeight, `${path} at ${width}px`).toBe(viewportHeight);
       expect(box.footer, `${path} at ${width}px`).toEqual(box.header);
     }
   }
