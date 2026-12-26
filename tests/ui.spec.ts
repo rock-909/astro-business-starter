@@ -2063,6 +2063,145 @@ test('the theme switcher shows the current theme and the header brand follows th
   } else await expect(logo).toHaveCount(0);
 });
 
+test('header logo dark-mode inversion follows invertInDark across monochrome, two-color, no-logo, and system dark mode', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const home = site.pathFor(locale, 'home');
+  const logoConfig = site.site.brandAssets.logo;
+  const logo = page.getByRole('banner').locator('.brand img');
+
+  // Sample two horizontal points (25% and 75% width, vertical center) from the composited logo screenshot.
+  const sampleLogoRgb = async () => {
+    const png = await logo.screenshot();
+    const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+    return page.evaluate(async (src) => {
+      const image = new Image();
+      image.src = src;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(image, 0, 0);
+      const y = Math.floor(image.height / 2);
+      const at = (x: number) => [...ctx.getImageData(x, y, 1, 1).data.slice(0, 3)];
+      return {
+        left: at(Math.floor(image.width * 0.25)),
+        right: at(Math.floor(image.width * 0.75)),
+      };
+    }, dataUrl);
+  };
+
+  if (logoConfig?.status !== 'ready') {
+    // Scenario 3: No logo — unchanged across system dark first visit, system dark, manual dark, and light.
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.goto(home);
+    await dismissConsent(page, site);
+    await expect(logo).toHaveCount(0);
+    await themeButton(page, site, locale, 'system').click();
+    await expect(logo).toHaveCount(0);
+    await themeButton(page, site, locale, 'dark').click();
+    await expect(logo).toHaveCount(0);
+    await themeButton(page, site, locale, 'light').click();
+    await expect(logo).toHaveCount(0);
+    return;
+  }
+
+  // Scenario 1 & 4: Synthetic black (monochrome) logo with unconfigured default invertInDark.
+  const monochromeSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" fill="#000000"/></svg>';
+  await page.route(`**${logoConfig.horizontal}`, (route) =>
+    route.fulfill({ status: 200, contentType: 'image/svg+xml', body: monochromeSvg }),
+  );
+
+  // System dark mode first visit (on current main, first visit defaults to data-theme="light"; tracked by #75).
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto(home);
+  await dismissConsent(page, site);
+  await expect(logo).not.toHaveAttribute('data-invert-in-dark');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(logo).toHaveCSS('filter', 'none');
+  const monoFirstVisit = await sampleLogoRgb();
+  expect(monoFirstVisit.left.every((c) => c <= 20)).toBe(true);
+
+  // System dark mode active: monochrome logo inverts to white.
+  await themeButton(page, site, locale, 'system').click();
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme');
+  await expect(logo).toHaveCSS('filter', 'invert(1)');
+  const monoSystemDark = await sampleLogoRgb();
+  expect(monoSystemDark.left.every((c) => c >= 235)).toBe(true);
+
+  // Manual dark mode: monochrome logo inverts to white.
+  await themeButton(page, site, locale, 'dark').click();
+  await expect(logo).toHaveCSS('filter', 'invert(1)');
+  const monoManualDark = await sampleLogoRgb();
+  expect(monoManualDark.left.every((c) => c >= 235)).toBe(true);
+
+  // Light mode: monochrome logo stays black.
+  await themeButton(page, site, locale, 'light').click();
+  await expect(logo).toHaveCSS('filter', 'none');
+  const monoLight = await sampleLogoRgb();
+  expect(monoLight.left.every((c) => c <= 20)).toBe(true);
+
+  // Scenario 2 & 4: Two-color logo configured with invertInDark: false (data-invert-in-dark="false").
+  const twoColorSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>';
+  await page.unroute(`**${logoConfig.horizontal}`);
+  await page.route(`**${logoConfig.horizontal}`, (route) =>
+    route.fulfill({ status: 200, contentType: 'image/svg+xml', body: twoColorSvg }),
+  );
+  await page.route(
+    (url) => url.pathname === home,
+    async (route) => {
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const response = await route.fetch();
+      const html = (await response.text()).replace(
+        /<a class="brand"([^>]*)>\s*<img /,
+        '<a class="brand"$1><img data-invert-in-dark="false" ',
+      );
+      await route.fulfill({ response, body: html });
+    },
+  );
+
+  const expectTwoColorPreserved = (pixels: { left: number[]; right: number[] }) => {
+    // Left half stays crimson red (#e11d48 = 225, 29, 72)
+    expect(pixels.left[0]).toBeGreaterThan(200);
+    expect(pixels.left[1]).toBeLessThan(60);
+    expect(pixels.left[2]).toBeLessThan(100);
+    // Right half stays sky blue (#0284c7 = 2, 132, 199)
+    expect(pixels.right[0]).toBeLessThan(40);
+    expect(pixels.right[1]).toBeGreaterThan(110);
+    expect(pixels.right[2]).toBeGreaterThan(175);
+  };
+
+  // Fresh visit in system dark mode (clear stored theme first).
+  await page.evaluate(() => localStorage.removeItem('theme'));
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto(home);
+  await dismissConsent(page, site);
+  await expect(logo).toHaveAttribute('data-invert-in-dark', 'false');
+  await expect(logo).toHaveCSS('filter', 'none');
+  expectTwoColorPreserved(await sampleLogoRgb());
+
+  // System dark mode active: two-color logo keeps original colors.
+  await themeButton(page, site, locale, 'system').click();
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme');
+  await expect(logo).toHaveCSS('filter', 'none');
+  expectTwoColorPreserved(await sampleLogoRgb());
+
+  // Manual dark mode: two-color logo keeps original colors.
+  await themeButton(page, site, locale, 'dark').click();
+  await expect(logo).toHaveCSS('filter', 'none');
+  expectTwoColorPreserved(await sampleLogoRgb());
+
+  // Light mode: unaffected, two-color logo keeps original colors.
+  await themeButton(page, site, locale, 'light').click();
+  await expect(logo).toHaveCSS('filter', 'none');
+  expectTwoColorPreserved(await sampleLogoRgb());
+});
+
 test('page shells put the description under the title, show no date, and give content and legal sections a contents card', async ({
   page,
   site,

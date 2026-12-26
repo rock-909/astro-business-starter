@@ -406,6 +406,9 @@ html {
   height: 32px;
   filter: var(--logo-filter);
 }
+.site-header .brand img[data-invert-in-dark='false'] {
+  filter: none;
+}
 .header-nav {
   grid-column: 2;
   display: none;

@@ -904,6 +904,7 @@ test('a derived site with its own logo and social links renders them without tem
       brand,
       new RegExp(`<img src="${escape(logo.horizontal)}"[^>]*alt="${escape(site.name)}"`),
     );
+    assert.doesNotMatch(brand, /data-invert-in-dark/, file);
     assert.doesNotMatch(html, /brand-mark/, file);
     // Social links read as brand names; the arrow is decorative and the new tab is announced.
     const spoken = (href) => {
@@ -979,5 +980,72 @@ test('browser tests refuse a server already on their port instead of testing it'
   } finally {
     stale.close();
     rmSync(output, { recursive: true, force: true });
+  }
+});
+
+test('brandAssets.logo.invertInDark is optional boolean and controls header data-invert-in-dark attribute', () => {
+  const baseLogo = { status: 'ready', horizontal: '/brand/logo.svg', width: 160, height: 40 };
+  const withLogo = (logo) => ({
+    ...identity,
+    brandAssets: { ...identity.brandAssets, logo },
+  });
+  assert.equal(assertValidSiteConfig(withLogo(baseLogo)).brandAssets.logo.invertInDark, undefined);
+  assert.equal(
+    assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: true })).brandAssets.logo
+      .invertInDark,
+    true,
+  );
+  assert.equal(
+    assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: false })).brandAssets.logo
+      .invertInDark,
+    false,
+  );
+  for (const invalid of ['false', 0, null])
+    assert.throws(
+      () => assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: invalid })),
+      /invertInDark/,
+    );
+
+  // Template build (no logo) renders no brand link at all.
+  const templateHtml = readFileSync(resolve('dist/client/index.html'), 'utf8');
+  assert.doesNotMatch(templateHtml, /<a class="brand"/);
+
+  // A real Astro build with invertInDark: false emits data-invert-in-dark="false" on the header logo.
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-invert-'));
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+    writeFileSync(
+      join(fixture, 'public/brand/logo.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>\n',
+    );
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(withLogo({ ...baseLogo, invertInDark: false }), null, 2),
+    );
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
+    const html = readFileSync(join(fixture, 'dist/client/index.html'), 'utf8');
+    const brand = html.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(brand, /<img[^>]*src="\/brand\/logo\.svg"[^>]*data-invert-in-dark="false"/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
   }
 });

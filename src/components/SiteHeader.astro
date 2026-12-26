@@ -73,7 +73,13 @@ const svg = {
       {/* Like the reference site, the header shows a configured logo only, never the site name. */}
       {logo && (
         <a class="brand" href={pathFor(locale, 'home')}>
-          <img src={logo.horizontal} width={logo.width} height={logo.height} alt={site.name} />
+          <img
+            src={logo.horizontal}
+            width={logo.width}
+            height={logo.height}
+            alt={site.name}
+            data-invert-in-dark={logo.invertInDark === false ? 'false' : undefined}
+          />
         </a>
       )}
     </div>
