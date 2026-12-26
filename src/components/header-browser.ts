@@ -97,6 +97,18 @@ if (list) {
   };
   list.addEventListener('keydown', (event) => {
     const target = event.target as HTMLElement;
+    if (
+      event.key === 'Escape' &&
+      !event.defaultPrevented &&
+      openKey !== null &&
+      list.querySelector(`[data-nav-menu="${openKey}"]`)?.contains(target)
+    ) {
+      event.preventDefault();
+      const key = openKey;
+      close();
+      list.querySelector<HTMLElement>(`[data-nav-trigger="${key}"]`)?.focus();
+      return;
+    }
     if (event.key === 'ArrowDown' && target.dataset.navTrigger) {
       event.preventDefault();
       openAndFocusFirstLink(target.dataset.navTrigger);
@@ -128,12 +140,7 @@ if (list) {
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.defaultPrevented || openKey === null) return;
     event.preventDefault();
-    const key = openKey;
-    const focusInMenu = Boolean(
-      list.querySelector(`[data-nav-menu="${key}"]`)?.contains(document.activeElement),
-    );
     close();
-    if (focusInMenu) list.querySelector<HTMLElement>(`[data-nav-trigger="${key}"]`)?.focus();
   });
   document.addEventListener('pointerdown', (event) => {
     if (openKey !== null && !list.contains(event.target as Node)) close();
@@ -179,6 +186,12 @@ for (const menu of header.querySelectorAll<HTMLDetailsElement>('[data-language-m
   });
   menu.addEventListener('keydown', (event) => {
     takeOverByKeyboard();
+    if (event.key === 'Escape' && !event.defaultPrevented && menu.open) {
+      event.preventDefault();
+      menu.open = false;
+      summary.focus();
+      return;
+    }
     const items = options();
     if (!items.length) return;
     if (event.key === 'ArrowDown' && event.target === summary) {
@@ -211,11 +224,8 @@ for (const menu of header.querySelectorAll<HTMLDetailsElement>('[data-language-m
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.defaultPrevented || !menu.open) return;
     event.preventDefault();
-    clearTimeout(timer);
-    openedByPointer = false;
-    const focusInMenu = menu.contains(document.activeElement);
+    takeOverByKeyboard();
     menu.open = false;
-    if (focusInMenu) summary.focus();
   });
   document.addEventListener('pointerdown', (event) => {
     if (menu.open && !menu.contains(event.target as Node)) menu.open = false;
