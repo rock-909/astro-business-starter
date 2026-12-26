@@ -2378,6 +2378,128 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
     },
   );
 
+  await suite.test(
+    'preserves unregistered about.ts draft untouched and unregistered while creating a main-nav fixture page',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+      });
+      const draftBody = `export default ${JSON.stringify(
+        {
+          metadata: {
+            title: 'Unregistered About Draft',
+            description: 'Draft without headings or FAQ.',
+            updatedAt: '2026-10-01',
+            seo: { title: 'Unregistered About Draft', description: 'Draft SEO description.' },
+          },
+          content: 'Plain draft body with no secondary headings.',
+        },
+        null,
+        2,
+      )};\n`;
+      const sourceDraft = join(dir, 'src/content/en/about.ts');
+      writeFileSync(sourceDraft, draftBody);
+      try {
+        const derived = writeDerivedSite(dir);
+        const derivedDraft = join(derived, 'src/content/en/about.ts');
+        assert.equal(readFileSync(sourceDraft, 'utf8'), draftBody);
+        assert.equal(readFileSync(derivedDraft, 'utf8'), draftBody);
+        const loaded = await loadSite(derived);
+        assert.equal(
+          loaded.pages.some((page) => page.key === 'about' || page.path === '/about'),
+          false,
+          'unregistered about.ts draft must stay unregistered in site-routes.ts',
+        );
+        const fixtureGuide = loaded.pages.find((page) => page.key === 'fixture-guide');
+        assert.ok(fixtureGuide, 'selects fixture-guide when unregistered about.ts exists');
+        assert.equal(fixtureGuide.path, '/fixture-guide');
+        assert.equal(fixtureGuide.kind, 'content');
+        assert.equal(fixtureGuide.nav, 'main');
+        const content = loaded.pageContent('en', 'fixture-guide');
+        assert.ok([...content.content.matchAll(/^## (.+)$/gm)].length > 0);
+        assert.ok((content.metadata.faq?.length ?? 0) > 0);
+        const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
+        assert.ok(fixtureMenu, 'fixture resources menu is added');
+        const pageLinks = fixtureMenu.groups.flatMap((group) =>
+          group.links.filter((link) => 'page' in link).map((link) => link.page),
+        );
+        assert.deepEqual(pageLinks, ['fixture-guide', 'terms']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'skips unregistered about and fixture-guide content files across extensions and preserves their exact bytes',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+      });
+      const aboutDraft = `export default ${JSON.stringify({
+        metadata: {
+          title: 'Draft About',
+          updatedAt: '2026-10-01',
+          seo: { title: 'Draft About', description: 'Unregistered about draft.' },
+        },
+        content: 'Unregistered about draft content.',
+      })};\n`;
+      const guideDraft = `export default ${JSON.stringify({
+        metadata: {
+          title: 'Draft Guide',
+          updatedAt: '2026-10-01',
+          seo: { title: 'Draft Guide', description: 'Unregistered fixture-guide draft.' },
+        },
+        content: 'Unregistered fixture-guide draft content.',
+      })};\n`;
+      const guide2MdxDraft = '# Unregistered MDX draft\n\nKeep exact bytes.\n';
+      const draftFiles = [
+        ['src/content/en/about.ts', aboutDraft],
+        ['src/content/en/fixture-guide.ts', guideDraft],
+        ['src/content/en/fixture-guide-2.mdx', guide2MdxDraft],
+      ];
+      for (const [relPath, bytes] of draftFiles) writeFileSync(join(dir, relPath), bytes);
+      try {
+        const derived = writeDerivedSite(dir);
+        for (const [relPath, bytes] of draftFiles) {
+          assert.equal(readFileSync(join(dir, relPath), 'utf8'), bytes);
+          assert.equal(readFileSync(join(derived, relPath), 'utf8'), bytes);
+        }
+        const loaded = await loadSite(derived);
+        for (const slug of ['about', 'fixture-guide', 'fixture-guide-2']) {
+          assert.equal(
+            loaded.pages.some((page) => page.key === slug || page.path === `/${slug}`),
+            false,
+            `unregistered ${slug} draft must stay unregistered`,
+          );
+        }
+        const fixtureGuide3 = loaded.pages.find((page) => page.key === 'fixture-guide-3');
+        assert.ok(fixtureGuide3, 'picks first free synthetic page after unregistered collisions');
+        assert.equal(fixtureGuide3.path, '/fixture-guide-3');
+        assert.equal(fixtureGuide3.kind, 'content');
+        assert.equal(fixtureGuide3.nav, 'main');
+        const content = loaded.pageContent('en', 'fixture-guide-3');
+        assert.ok([...content.content.matchAll(/^## (.+)$/gm)].length > 0);
+        assert.ok((content.metadata.faq?.length ?? 0) > 0);
+        const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
+        const pageLinks = fixtureMenu.groups.flatMap((group) =>
+          group.links.filter((link) => 'page' in link).map((link) => link.page),
+        );
+        assert.deepEqual(pageLinks, ['fixture-guide-3', 'terms']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   await suite.test('avoids menu key collision when resources is already configured', async () => {
     const ownerMenus = {
       resources: { label: 'Owner Resources', groups: { docs: 'Docs' } },
