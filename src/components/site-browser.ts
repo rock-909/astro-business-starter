@@ -307,17 +307,20 @@ window.addEventListener('storage', (event) => {
 });
 syncLanguageSuggestion();
 
-for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-link]')) {
-  const updateTarget = () => {
-    const target = new URL(link.href);
-    target.search = location.search;
-    target.hash = location.hash;
-    link.href = target.href;
-  };
-  updateTarget();
-  // Read the current location for keyboard, primary, middle and context-menu activation.
-  for (const event of ['click', 'auxclick', 'contextmenu'])
-    link.addEventListener(event, updateTarget);
+// Only preserve query/hash on real pages that exist across locales; 404 links go to a clean home URL.
+if (pageLocales.length > 0) {
+  for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-link]')) {
+    const updateTarget = () => {
+      const target = new URL(link.href);
+      target.search = location.search;
+      target.hash = location.hash;
+      link.href = target.href;
+    };
+    updateTarget();
+    // Read the current location for keyboard, primary, middle and context-menu activation.
+    for (const event of ['click', 'auxclick', 'contextmenu'])
+      link.addEventListener(event, updateTarget);
+  }
 }
 document.addEventListener('inquiry:accepted', () => {
   if (choice.analytics) gtag?.('event', 'generate_lead', { event_category: 'lead' });
