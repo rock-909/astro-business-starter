@@ -266,11 +266,16 @@ test('message contract rejects missing keys and wrong types across bilingual and
       rmSync(join(fixture, 'src/content/en'), { recursive: true, force: true });
     }
     const routesFile = join(fixture, 'src/site-routes.ts');
+    const singleLocaleTable = JSON.stringify(
+      { [nonEnLocale]: { name: nonEnLocale, ogLocale: 'es_ES' } },
+      null,
+      2,
+    );
     writeFileSync(
       routesFile,
       readFileSync(routesFile, 'utf8').replace(
         /export const localeTable = \{[\s\S]*?\} as const/,
-        `export const localeTable = {\n  ${nonEnLocale}: { name: '${nonEnLocale}', ogLocale: 'es_ES' },\n} as const`,
+        `export const localeTable = ${singleLocaleTable} as const`,
       ),
     );
     const dataFile = join(fixture, 'src/site-data.json');
@@ -289,9 +294,10 @@ test('message contract rejects missing keys and wrong types across bilingual and
     );
     delete freshSingle.inquiry.form.privacyNotice;
     writeFileSync(singleMsgFile, JSON.stringify(freshSingle));
+    const escapedLocale = nonEnLocale.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     await assert.rejects(
       loadSite(fixture),
-      new RegExp(`Invalid messages for "${nonEnLocale}"[\\s\\S]*privacyNotice`),
+      new RegExp(`Invalid messages for "${escapedLocale}"[\\s\\S]*privacyNotice`),
     );
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -1103,6 +1109,10 @@ test('readiness fixture locale detection follows enabled site-routes locales and
       "  es: { name: 'Español', ogLocale: 'es_ES' },\n  en: { name: 'English', ogLocale: 'en_US' },",
     );
     assert.deepEqual(contentLocales(fixture), ['es', 'en']);
+    writeRoutes(
+      "  en: { name: 'English', ogLocale: 'en_US' },\n  'fr-CA': { name: 'Français (Canada)', ogLocale: 'fr_CA' },",
+    );
+    assert.deepEqual(contentLocales(fixture), ['en', 'fr-CA']);
     writeRoutes('');
     assert.throws(() => contentLocales(fixture), /must define at least one locale/);
   } finally {
