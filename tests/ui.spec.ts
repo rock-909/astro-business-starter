@@ -1498,6 +1498,20 @@ test('the language menu opens on hover or click, checks the current language and
   await expect(list.getByRole('link')).toHaveCount(site.locales.length - 1);
   await page.mouse.move(0, 500);
   await expect(list).toBeHidden();
+  // Hover-open while focus is elsewhere: Escape closes it without stealing focus, and hover still works after.
+  const externalField = page.getByLabel(form(site, locale).fullName, { exact: true });
+  await externalField.focus();
+  await expect(externalField).toBeFocused();
+  await trigger.hover();
+  await expect(list).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(list).toBeHidden();
+  await expect(externalField).toBeFocused();
+  await page.mouse.move(0, 500);
+  await trigger.hover();
+  await expect(list).toBeVisible();
+  await page.mouse.move(0, 500);
+  await expect(list).toBeHidden();
   // A click right after the hover keeps it open, also once the pointer leaves.
   await trigger.click();
   await expect(list).toBeVisible();
@@ -1822,9 +1836,37 @@ test('configured submenus open as a full-width panel with keyboard support and c
     (element) => window.rgba(getComputedStyle(element, '::after').backgroundColor)[3]!,
   );
   expect(Math.abs(dim - 128)).toBeLessThanOrEqual(1);
-  // Leaving closes it; a click toggles it; a press outside closes it.
+  // Leaving closes it; hover-open with external focus closes on Escape without stealing focus.
   await page.mouse.move(5, 600);
   await expect(panel).toBeHidden();
+  const externalControl = page
+    .getByRole('banner')
+    .getByRole('link', { name: t.navigation.contactSales, exact: true });
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(externalControl).toBeFocused();
+  // Hover-open with focus on a sibling nav link also preserves that focus on Escape, and hover still works after.
+  const siblingLink = nav.locator(':scope > ul > li > a').first();
+  await page.mouse.move(5, 600);
+  await siblingLink.focus();
+  await expect(siblingLink).toBeFocused();
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(siblingLink).toBeFocused();
+  await page.mouse.move(5, 600);
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.mouse.move(5, 600);
+  await expect(panel).toBeHidden();
+  // A click toggles it; a press outside closes it.
   await trigger.click();
   await expect(panel).toBeVisible();
   await page.mouse.click(5, 700);
