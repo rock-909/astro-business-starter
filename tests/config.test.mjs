@@ -1549,6 +1549,7 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
 
   const frozenSiteRoutes = ({
     localeTableCode,
+    extraPagesCode = '',
     navMenusCode = '[]',
     exportNavMenus = true,
   }) => `export const localeTable = ${localeTableCode} as const satisfies Record<string, { name: string; ogLocale: string }>;
@@ -1560,7 +1561,7 @@ export const pages = [
   { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
   { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
   { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
-  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },${extraPagesCode ? `\n  ${extraPagesCode}` : ''}
 ] as const satisfies readonly {
   key: string;
   path: string;
@@ -1646,6 +1647,8 @@ export function unlocalizedPath(pathname: string): string {
   const makeFrozenSite = ({
     siteLocales,
     localeTableCode,
+    extraPagesCode = '',
+    extraPagesByLocale = {},
     navMenusCode = '[]',
     exportNavMenus = true,
     menusByLocale = {},
@@ -1671,7 +1674,7 @@ export function unlocalizedPath(pathname: string): string {
     cpSync(resolve('src/site-schema.ts'), join(dir, 'src/site-schema.ts'));
     writeFileSync(
       join(dir, 'src/site-routes.ts'),
-      frozenSiteRoutes({ localeTableCode, navMenusCode, exportNavMenus }),
+      frozenSiteRoutes({ localeTableCode, extraPagesCode, navMenusCode, exportNavMenus }),
     );
     writeFileSync(
       join(dir, 'src/site-data.json'),
@@ -1704,6 +1707,22 @@ export function unlocalizedPath(pathname: string): string {
       );
       for (const page of ['contact', 'privacy', 'terms'])
         writePage(dir, locale, page, `Frozen ${locale} ${page} copy.`);
+      for (const [pageKey, title] of Object.entries(extraPagesByLocale[locale] ?? {}))
+        writeFileSync(
+          join(dir, `src/content/${locale}/${pageKey}.ts`),
+          `export default ${JSON.stringify(
+            {
+              metadata: {
+                title,
+                updatedAt: '2026-10-01',
+                seo: { title, description: `${title} description.` },
+              },
+              content: `## ${title}\n\nOwner-written ${pageKey} copy.`,
+            },
+            null,
+            2,
+          )};\n`,
+        );
     }
     writeFileSync(join(dir, 'astro.config.mjs'), 'export default {};\n');
     writeFileSync(join(dir, 'wrangler.jsonc'), '{ "name": "frozen-test" }\n');
@@ -1744,6 +1763,50 @@ export function unlocalizedPath(pathname: string): string {
         );
         assert.equal(loaded.menuLabels('en', loaded.navMenus[0]).label, 'Products');
         assert.equal(loaded.menuLabels('en', loaded.navMenus[1]).label, 'Resources');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'reuses existing company page at /about without duplicating routes and points fixture navMenus to company',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        extraPagesCode:
+          "{ key: 'company', path: '/about', kind: 'content', nav: 'main', sitemap: true },",
+        extraPagesByLocale: {
+          en: { company: 'Company Profile' },
+          es: { company: 'Perfil de Empresa' },
+        },
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        assert.equal(existsSync(join(derived, 'src/content/en/about.ts')), false);
+        assert.equal(existsSync(join(derived, 'src/content/en/company.ts')), true);
+        const loaded = await loadSite(derived);
+        assert.deepEqual(loaded.locales, ['en']);
+        const aboutPathPages = loaded.pages.filter((page) => page.path === '/about');
+        assert.equal(aboutPathPages.length, 1);
+        assert.equal(aboutPathPages[0].key, 'company');
+        assert.equal(
+          loaded.pages.some((page) => page.key === 'about'),
+          false,
+        );
+        const uniquePaths = new Set(loaded.pages.map((page) => page.path));
+        assert.equal(uniquePaths.size, loaded.pages.length);
+        assert.equal(loaded.pageContent('en', 'company').metadata.title, 'Company Profile');
+        const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
+        assert.ok(fixtureMenu, 'fixture resources menu is added');
+        const pageLinks = fixtureMenu.groups.flatMap((group) =>
+          group.links.filter((link) => 'page' in link).map((link) => link.page),
+        );
+        assert.deepEqual(pageLinks, ['company', 'terms']);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

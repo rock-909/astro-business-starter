@@ -41,6 +41,8 @@ const siteKey = form.dataset.siteKey || '';
 let token = '';
 let widget: string | undefined;
 let attemptId = 0;
+let cycleId = 0;
+let cycleSettled = false;
 let loadTimer: ReturnType<typeof setTimeout> | undefined;
 let readyTimer: ReturnType<typeof setTimeout> | undefined;
 let activeScript: HTMLScriptElement | undefined;
@@ -175,19 +177,55 @@ function removeWidget() {
   }
   turnstileSlot.replaceChildren();
 }
+function armReadyTimeout(currentAttempt: number, currentCycle: number) {
+  readyTimer = setTimeout(() => {
+    if (currentAttempt !== attemptId || currentCycle !== cycleId || cycleSettled) return;
+    readyTimer = undefined;
+    token = '';
+    verificationState = 'unavailable';
+    verificationNote(copy.turnstile.unavailable, 'error');
+    setRecoveryVisible(true);
+    syncButton();
+  }, TURNSTILE_READY_TIMEOUT_MS);
+}
 function resetVerification() {
+  clearTurnstileTimers();
   token = '';
-  verificationState = siteKey ? 'pending' : 'unavailable';
-  if (widget !== undefined) {
-    try {
-      globals.turnstile?.reset(widget);
-    } catch {
-      verificationState = 'unavailable';
-      verificationNote(copy.turnstile.unavailable, 'error');
-      setRecoveryVisible(true);
-    }
+  if (!siteKey) {
+    verificationState = 'unavailable';
+    verificationNote(copy.turnstile.unavailable, 'error');
+    setRecoveryVisible(false, true);
+    syncButton();
+    return;
   }
-  syncButton();
+  if (widget === undefined || !globals.turnstile) {
+    verificationState = 'unavailable';
+    verificationNote(copy.turnstile.unavailable, 'error');
+    setRecoveryVisible(true);
+    syncButton();
+    return;
+  }
+  const currentAttempt = attemptId;
+  cycleId += 1;
+  const currentCycle = cycleId;
+  cycleSettled = false;
+  verificationState = 'pending';
+  setRecoveryVisible(false);
+  verificationNote('');
+  try {
+    globals.turnstile.reset(widget);
+    if (!cycleSettled) {
+      syncButton();
+      armReadyTimeout(currentAttempt, currentCycle);
+    }
+  } catch {
+    clearTurnstileTimers();
+    token = '';
+    verificationState = 'unavailable';
+    verificationNote(copy.turnstile.unavailable, 'error');
+    setRecoveryVisible(true);
+    syncButton();
+  }
 }
 function fieldError(name: FieldName, text: string) {
   const field = fieldControl(name);
@@ -313,7 +351,9 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
     if (consumeFocusHandoff()) verification.focus();
     return;
   }
-  let lifecycleReceived = false;
+  cycleId += 1;
+  const currentCycle = cycleId;
+  cycleSettled = false;
   try {
     removeWidget();
     widget = globals.turnstile.render(turnstileSlot, {
@@ -324,7 +364,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
       language: form.dataset.locale,
       callback: (value: string) => {
         if (currentAttempt !== attemptId) return;
-        lifecycleReceived = true;
+        cycleSettled = true;
         clearTurnstileTimers();
         token = value;
         verificationState = 'ready';
@@ -338,7 +378,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
       },
       'before-interactive-callback': () => {
         if (currentAttempt !== attemptId) return;
-        lifecycleReceived = true;
+        cycleSettled = true;
         clearTurnstileTimers();
         if (!token) verificationState = 'pending';
         const hadRecoveryFocus = setRecoveryVisible(false);
@@ -359,7 +399,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
       },
       'expired-callback': () => {
         if (currentAttempt !== attemptId) return;
-        lifecycleReceived = true;
+        cycleSettled = true;
         clearTurnstileTimers();
         token = '';
         verificationState = 'expired';
@@ -371,7 +411,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
       },
       'error-callback': () => {
         if (currentAttempt !== attemptId) return;
-        lifecycleReceived = true;
+        cycleSettled = true;
         clearTurnstileTimers();
         token = '';
         verificationState = 'unavailable';
@@ -382,7 +422,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
       },
       'timeout-callback': () => {
         if (currentAttempt !== attemptId) return;
-        lifecycleReceived = true;
+        cycleSettled = true;
         clearTurnstileTimers();
         token = '';
         verificationState = 'expired';
@@ -393,7 +433,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
         if (hadFocus) verification.focus();
       },
     });
-    if (!lifecycleReceived) {
+    if (!cycleSettled) {
       if (!token) verificationState = 'pending';
       // The widget is on screen and prompts for itself; only failures need words here.
       if (
@@ -408,15 +448,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
         else focusVerificationRecoveryTarget();
       }
       syncButton();
-      readyTimer = setTimeout(() => {
-        if (currentAttempt !== attemptId || lifecycleReceived) return;
-        readyTimer = undefined;
-        token = '';
-        verificationState = 'unavailable';
-        verificationNote(copy.turnstile.unavailable, 'error');
-        setRecoveryVisible(true);
-        syncButton();
-      }, TURNSTILE_READY_TIMEOUT_MS);
+      armReadyTimeout(currentAttempt, currentCycle);
     }
   } catch {
     clearTurnstileTimers();

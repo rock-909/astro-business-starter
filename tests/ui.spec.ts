@@ -3573,7 +3573,7 @@ test('server canonical validation maps a rejection to localized field and focus'
   await expect(submit).toBeEnabled();
 });
 
-test('server-rejected email keeps its error on unedited blur and recovers when edited', async ({
+test('plus-prefixed email is rejected locally with zero POSTs, keeps its error on unedited blur, and recovers when edited', async ({
   page,
   site,
 }) => {
@@ -3581,6 +3581,11 @@ test('server-rejected email keeps its error on unedited blur and recovers when e
   const f = form(site, locale);
   const email = page.getByLabel(f.email, { exact: true });
   const emailError = page.locator('#email-error');
+  let inquiryPosts = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    if (route.request().method() === 'POST') inquiryPosts += 1;
+    await route.continue();
+  });
   await page.goto(contactPath(site, locale));
   await dismissConsent(page, site);
   await page.getByLabel(f.fullName, { exact: true }).fill('Valid Buyer');
@@ -3590,6 +3595,67 @@ test('server-rejected email keeps its error on unedited blur and recovers when e
   await expect(emailError).toBeVisible();
   await expect(emailError).toHaveText(f.errors.email.invalid);
   await expect(email).toBeFocused();
+  expect(inquiryPosts).toBe(0);
+
+  // Tabbing away without editing preserves the client-rejected field error with 0 POSTs.
+  await email.press('Tab');
+  await expect(email).not.toBeFocused();
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
+  expect(inquiryPosts).toBe(0);
+
+  // Editing to a valid address clears the field error immediately and allows submission.
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeHidden();
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  expect(inquiryPosts).toBe(1);
+});
+
+test('server-rejected email sends POST, keeps its error on unedited blur, clears on edit, and succeeds on manual re-submit', async ({
+  page,
+  site,
+}) => {
+  const locale = secondLocale(site) ?? homeLocale(site);
+  const f = form(site, locale);
+  const email = page.getByLabel(f.email, { exact: true });
+  const emailError = page.locator('#email-error');
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  let inquiryPosts = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    inquiryPosts += 1;
+    if (inquiryPosts === 1) {
+      await route.fulfill({
+        status: 400,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          type: 'AstroActionError',
+          code: 'BAD_REQUEST',
+          status: 400,
+          message: JSON.stringify({ code: 'INQUIRY_VALIDATION_FAILED', fields: ['email'] }),
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Valid Buyer');
+  await email.fill('rejected@example.test');
+  await submit.click();
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
+  await expect(email).toBeFocused();
+  await expect(page.locator('[data-form-status]')).toContainText(f.errors.fieldSummary);
+  expect(inquiryPosts).toBe(1);
 
   // Tabbing away without editing preserves the server-rejected field error.
   await email.press('Tab');
@@ -3598,13 +3664,15 @@ test('server-rejected email keeps its error on unedited blur and recovers when e
   await expect(emailError).toBeVisible();
   await expect(emailError).toHaveText(f.errors.email.invalid);
 
-  // Editing to a valid address clears the field error immediately and allows submission.
+  // Editing to a valid address clears the field error immediately; manual re-submit sends POST #2.
   await email.fill('buyer@example.test');
   await expect(email).not.toHaveAttribute('aria-invalid', 'true');
   await expect(emailError).toBeHidden();
+  await expect(page.locator('[data-form-status]')).toHaveText('');
   await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
-  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await submit.click();
   await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  expect(inquiryPosts).toBe(2);
 });
 
 test('rate-limit cooldown blocks repeat submit until elapsed and still needs fresh token', async ({
@@ -4698,6 +4766,250 @@ test('manual Turnstile retry isolates stale callbacks and prevents duplicate wid
   await submit.click();
   await expect(page.locator('[data-form-status]')).toContainText('INQ-');
   expect(inquiryRequests).toBe(1);
+});
+
+test('post-submit Turnstile reset silent hang times out and recovers across real field-error and unknown Action paths', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  // Initial mount delivers a token cleanly; post-submit reset() emits no callback (silent hang).
+  const silentResetWidgetScript = `window.__turnstileAttempts=[];window.__turnstileResetCalls=0;window.turnstile={render(el,options){window.__turnstileAttempts.push(options);el.style.display='block';el.style.width='300px';const button=document.createElement('button');button.type='button';button.textContent='[Test] Widget '+window.__turnstileAttempts.length;el.append(button);if(window.__turnstileAttempts.length===1){queueMicrotask(()=>options.callback('initial-token'));}return 'widget-'+window.__turnstileAttempts.length;},reset(){window.__turnstileResetCalls+=1;},remove(){}};`;
+
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: silentResetWidgetScript,
+    }),
+  );
+
+  // Path 1: Real Action correctable field-error (fullName = '\u202e') with silent reset() hang.
+  let inquiryPosts = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    if (route.request().method() === 'POST') inquiryPosts += 1;
+    await route.continue();
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  const fullName = page.getByLabel(f.fullName, { exact: true });
+  const email = page.getByLabel(f.email, { exact: true });
+  const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+  const formStatus = page.locator('[data-form-status]');
+  const verificationStatus = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const submitHelper = page.locator('[data-submit-helper]');
+
+  await expect(submit).toBeEnabled();
+  await fullName.fill('\u202e');
+  await email.fill('buyer@example.test');
+  await message.fill('Need quote for valves.');
+  await submit.click();
+
+  await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+  await expect(formStatus).toContainText(f.errors.fieldSummary);
+  await expect(fullName).toBeFocused();
+  expect(inquiryPosts).toBe(1);
+
+  // Before 10s timeout: submit disabled with verificationRequired helper, retry hidden, no error note.
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.verificationRequired);
+  await expect(retry).toBeHidden();
+  await expect(verificationStatus).toHaveText('');
+  await page.clock.fastForward(9_000);
+  await expect(retry).toBeHidden();
+  await expect(verificationStatus).toHaveText('');
+  await expect(fullName).toBeFocused();
+
+  // After 10s timeout: error note + retry button appear without overwriting form status, draft, or focus.
+  await page.clock.fastForward(1_001);
+  await expect(verificationStatus).toHaveText(f.turnstile.unavailable);
+  await expect(verificationStatus).toHaveAttribute('data-tone', 'error');
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.verificationUnavailable);
+  await expect(formStatus).toContainText(f.errors.fieldSummary);
+  await expect(fullName).toHaveValue('\u202e');
+  await expect(message).toHaveValue('Need quote for valves.');
+  await expect(fullName).toBeFocused();
+
+  // Manual retry sends 0 POSTs, prevents duplicate widgets, and isolates stale callbacks from attempt 1.
+  await retry.click();
+  expect(inquiryPosts).toBe(1);
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(retry).toBeHidden();
+  await expect(formStatus).toContainText(f.errors.fieldSummary);
+
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[0]!.callback!('stale-attempt-1-token');
+    attempts[0]!['error-callback']!();
+  });
+  await expect(submit).toBeDisabled();
+  await expect(retry).toBeHidden();
+
+  // Fresh token on attempt 2 enables submit without auto-resubmitting; only manual submit sends POST #2.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[1]!.callback!('fresh-attempt-2-token');
+  });
+  await expect(submit).toBeEnabled();
+  expect(inquiryPosts).toBe(1);
+  await fullName.fill('Recovered Buyer');
+  await submit.click();
+  await expect(formStatus).toContainText('INQ-');
+  expect(inquiryPosts).toBe(2);
+
+  // Path 2: Real Action `unknown` outcome (DELIVERY_UNCONFIRMED) with silent reset() hang.
+  inquiryPosts = 0;
+  await request.post(controlURL, { data: { reset: true } });
+  await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await expect(submit).toBeEnabled();
+  await fullName.fill('Unknown Path Buyer');
+  await email.fill('unknown@example.test');
+  await message.fill('Keep this draft intact.');
+  await submit.click();
+
+  await expect(formStatus).toHaveAttribute('data-state', 'warning');
+  await expect(formStatus).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  await expect(formStatus).toBeFocused();
+  expect(inquiryPosts).toBe(1);
+
+  // Before 10s: retry hidden, warning status & draft intact.
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.verificationRequired);
+  await expect(retry).toBeHidden();
+  await page.clock.fastForward(9_000);
+  await expect(retry).toBeHidden();
+  await expect(formStatus).toBeFocused();
+
+  // After 10s: recovery entry appears, warning banner & draft & focus preserved.
+  await page.clock.fastForward(1_001);
+  await expect(verificationStatus).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+  await expect(formStatus).toHaveAttribute('data-state', 'warning');
+  await expect(formStatus).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  await expect(fullName).toHaveValue('Unknown Path Buyer');
+  await expect(message).toHaveValue('Keep this draft intact.');
+  await expect(formStatus).toBeFocused();
+
+  // Restore provider acceptance, click retry (0 POSTs), emit fresh token (no auto-resubmit), then manually submit.
+  await request.post(controlURL, { data: { email: 'accept', airtable: 'reject' } });
+  await retry.click();
+  expect(inquiryPosts).toBe(1);
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(formStatus).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[1]!.callback!('fresh-unknown-retry-token');
+  });
+  await expect(submit).toBeEnabled();
+  expect(inquiryPosts).toBe(1);
+  await submit.click();
+  await expect(formStatus).toContainText('INQ-');
+  expect(inquiryPosts).toBe(2);
+});
+
+test('post-submit Turnstile reset handles interactive callback, sync callback, and sync throw cleanly', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  // Mode controlled via window.__resetMode: 'interactive' | 'sync-token' | 'throw'
+  const controllableResetScript = `window.__turnstileAttempts=[];window.turnstile={render(el,options){window.__turnstileAttempts.push(options);el.style.display='block';el.style.width='300px';const button=document.createElement('button');button.type='button';button.textContent='[Test] Widget '+window.__turnstileAttempts.length;el.append(button);queueMicrotask(()=>options.callback('token-'+window.__turnstileAttempts.length));return 'widget-'+window.__turnstileAttempts.length;},reset(){const current=window.__turnstileAttempts.at(-1);if(window.__resetMode==='interactive'){current['before-interactive-callback']?.();}else if(window.__resetMode==='sync-token'){current.callback('sync-reset-token');}else if(window.__resetMode==='throw'){throw new Error('reset boom');}},remove(){}};`;
+
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: controllableResetScript,
+    }),
+  );
+
+  await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  const fullName = page.getByLabel(f.fullName, { exact: true });
+  const email = page.getByLabel(f.email, { exact: true });
+  const verificationStatus = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await expect(submit).toBeEnabled();
+  await fullName.fill('Edge Case Buyer');
+  await email.fill('edge@example.test');
+
+  // 1) Interactive callback during reset() cancels the 10s watchdog so user interaction is not interrupted.
+  await page.evaluate(() => {
+    (window as unknown as { __resetMode?: string }).__resetMode = 'interactive';
+  });
+  await submit.click();
+  await expect(submit).toBeDisabled();
+  await page.clock.fastForward(15_000);
+  await expect(retry).toBeHidden();
+  await expect(verificationStatus).toHaveText('');
+
+  // Complete interactive challenge manually -> submit re-enables.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts.at(-1)!.callback!('after-interactive-token');
+  });
+  await expect(submit).toBeEnabled();
+
+  // 2) Synchronous callback inside reset() keeps submit enabled and does not arm the 10s timeout.
+  await page.evaluate(() => {
+    (window as unknown as { __resetMode?: string }).__resetMode = 'sync-token';
+  });
+  await submit.click();
+  await expect(submit).toBeEnabled();
+  await page.clock.fastForward(15_000);
+  await expect(submit).toBeEnabled();
+  await expect(retry).toBeHidden();
+
+  // 3) Synchronous throw inside reset() immediately shows error + retry and recovers via manual retry.
+  await page.evaluate(() => {
+    (window as unknown as { __resetMode?: string }).__resetMode = 'throw';
+  });
+  await submit.click();
+  await expect(verificationStatus).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await retry.click();
+  await expect(retry).toBeHidden();
+  await expect(submit).toBeEnabled();
 });
 
 test('no-JS keeps Turnstile retry control hidden', async ({ browser, baseURL, site }) => {

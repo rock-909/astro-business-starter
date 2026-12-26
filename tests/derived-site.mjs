@@ -203,6 +203,7 @@ const rewriteRemovedLocaleImports = (filePath, removedLocale, fallbackLocale) =>
   }
   if (edits.length > 0) writeFileSync(filePath, applyEdits(text, edits));
 };
+const normalizePagePath = (path) => (path.length > 1 ? path.replace(/\/+$/, '') : path);
 const pickMenuKey = (existingKeys, preferred) => {
   if (!existingKeys.has(preferred)) return preferred;
   const base = `fixture-${preferred}`;
@@ -289,10 +290,17 @@ export function writeDerivedSite(repo = '.') {
   const keptLocales = (removedEntry ? localeEntries.slice(0, -1) : localeEntries).map(
     ({ key }) => key,
   );
-  const hasAboutPage = pagesNode.elements.some(
-    (element) =>
-      ts.isObjectLiteralExpression(element) && objectStringProperty(element, 'key') === 'about',
-  );
+  const existingPages = pagesNode.elements
+    .filter(ts.isObjectLiteralExpression)
+    .map((element) => ({
+      key: objectStringProperty(element, 'key'),
+      path: objectStringProperty(element, 'path'),
+    }))
+    .filter((entry) => entry.key !== null || entry.path !== null);
+  const existingAboutPage =
+    existingPages.find((page) => page.key === 'about') ??
+    existingPages.find((page) => page.path !== null && normalizePagePath(page.path) === '/about');
+  const aboutPageKey = existingAboutPage?.key ?? 'about';
   const existingMenuKeys = new Set(
     navMenusNode.elements
       .filter(ts.isObjectLiteralExpression)
@@ -302,11 +310,17 @@ export function writeDerivedSite(repo = '.') {
   const fixtureMenu = {
     ...derivedMenu,
     key: pickMenuKey(existingMenuKeys, derivedMenu.key),
+    groups: derivedMenu.groups.map((group) => ({
+      ...group,
+      links: group.links.map((link) =>
+        'page' in link && link.page === 'about' ? { ...link, page: aboutPageKey } : link,
+      ),
+    })),
   };
 
   const edits = [];
   if (removedEntry) edits.push(removeObjectProperty(registry, removedEntry.node));
-  if (!hasAboutPage)
+  if (!existingAboutPage)
     edits.push(
       appendArrayElement(
         sourceFile,
@@ -337,10 +351,12 @@ export function writeDerivedSite(repo = '.') {
   writeFileSync(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
   if (removedLocale)
     rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
-  for (const locale of keptLocales) {
-    const file = join(root, `src/content/${locale}/about.ts`);
-    if (!existsSync(file))
-      writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
+  if (!existingAboutPage) {
+    for (const locale of keptLocales) {
+      const file = join(root, `src/content/${locale}/${aboutPageKey}.ts`);
+      if (!existsSync(file))
+        writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
+    }
   }
   const identity = createIdentity(keptLocales);
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
