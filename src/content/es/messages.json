@@ -52,8 +52,7 @@
   "navigation": {
     "home": "Inicio",
     "contactSales": "Iniciar una consulta",
-    "language": "Idiomas",
-    "siteDescription": "Sitio de referencia neutral para consultas."
+    "language": "Idiomas"
   },
   "footer": {
     "columns": {
