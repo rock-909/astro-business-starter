@@ -29,14 +29,14 @@ function syncButton() {
   for (const name of ['fullName', 'email', 'message'])
     (form.elements.namedItem(name) as HTMLInputElement).disabled = pending;
 }
-function report(text: string, state: 'error' | 'success') {
+function report(text: string, state: 'error' | 'warning' | 'success') {
   const prefix = document.createElement('strong');
   prefix.textContent = copy.statusPrefix[state];
   status.replaceChildren(prefix, ` ${text}`);
   status.dataset.state = state;
 }
 // The status box takes the reference site's four tones; the text prefix carries the
-// outcome for success and error without relying on colour.
+// outcome for success, warning and error without relying on colour.
 function inform(text: string) {
   status.textContent = text;
   status.dataset.state = 'info';
@@ -229,13 +229,13 @@ form.addEventListener('submit', async (event) => {
         } catch {
           /* Never render unrecognized server messages. */
         }
-        if (!recognized) report(copy.unknown, 'error');
+        if (!recognized) report(copy.unknown, 'warning');
       } else if (result.error.message === 'RATE_LIMIT_EXCEEDED') {
         cooldownUntil = Date.now() + 60_000;
         report(copy.errors.rateLimitSummary, 'error');
         setTimeout(() => {
           if (!pending && Date.now() >= cooldownUntil) {
-            report(copy.errors.rateLimitReady, 'success');
+            inform(copy.errors.rateLimitReady);
             syncButton();
           }
         }, 60_000);
@@ -245,7 +245,7 @@ form.addEventListener('submit', async (event) => {
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')
         report(copy.errors.fieldSummary, 'error');
-      else report(copy.unknown, 'error');
+      else report(copy.unknown, 'warning');
     } else if (
       result.data?.success === true &&
       typeof result.data.referenceId === 'string' &&
@@ -255,9 +255,9 @@ form.addEventListener('submit', async (event) => {
       form.reset();
       clearDraft();
       document.dispatchEvent(new Event('inquiry:accepted'));
-    } else report(copy.unknown, 'error');
+    } else report(copy.unknown, 'warning');
   } catch {
-    report(copy.unknown, 'error');
+    report(copy.unknown, 'warning');
   } finally {
     if (timer) clearTimeout(timer);
     pending = false;

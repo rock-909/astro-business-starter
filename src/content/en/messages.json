@@ -99,6 +99,7 @@
       "referenceLabel": "Reference",
       "statusPrefix": {
         "success": "Done:",
+        "warning": "Notice:",
         "error": "Error:"
       },
       "privacyNotice": "By submitting this form, you agree to our {privacy} and {terms}.",
@@ -134,6 +135,7 @@
       },
       "website": "Website",
       "unknown": "We could not confirm the result. Your inquiry may have been received. Your details are kept below; retrying may create a duplicate. You can retry with a new verification, or if you don't hear back, email us at the address on this page.",
+      "unknownNoEmail": "We could not confirm the result. Your inquiry may have been received. Your details are kept below; retrying may create a duplicate. You can retry with a new verification.",
       "localePending": "Wait for the inquiry result before switching language.",
       "localeStorageUnavailable": "Your browser cannot preserve this draft across a language change. Copy or clear your details before switching."
     }
