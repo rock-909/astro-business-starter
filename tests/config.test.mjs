@@ -27,13 +27,7 @@ import {
   templateOnlyKeys,
 } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
-import {
-  appendSiteRoutePages,
-  derivedRoot,
-  listSiteRoutePages,
-  minimalPng,
-  writeDerivedSite,
-} from './derived-site.mjs';
+import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
 
 const identity = JSON.parse(
@@ -1501,64 +1495,13 @@ test('browser tests refuse a server already on their port instead of testing it'
   }
 });
 
-test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es locales, and single-language sites', async (suite) => {
-  // Deep-clone the active default locale's dictionary only for untested required message fields
-  // (keeping compatibility with full-schema message validation), while overriding all tested
-  // navigation, home, cookie, structured-data, and inquiry fields with independent frozen values.
-  const baseMessages = JSON.parse(
-    readFileSync(new URL(`../src/content/${locales[0]}/messages.json`, import.meta.url), 'utf8'),
-  );
-  const frozenMessages = (menus = {}, source = baseMessages) => {
-    const copy = structuredClone(source);
-    delete copy.navigation?.menus;
-    copy.cookie = { ...copy.cookie, rejectAll: 'Reject all' };
-    copy['structured-data'] = {
-      ...copy['structured-data'],
-      website: {
-        ...copy['structured-data']?.website,
-        description: 'Frozen site',
-      },
-    };
-    copy.navigation = {
-      ...copy.navigation,
-      home: 'Home',
-      contactSales: 'Start an inquiry',
-      language: 'Languages',
-      siteDescription: 'Frozen site',
-      ...(Object.keys(menus).length > 0 ? { menus: structuredClone(menus) } : {}),
-    };
-    copy.home = {
-      ...copy.home,
-      metadata: {
-        ...copy.home?.metadata,
-        title: 'Frozen home',
-        description: 'Frozen home description',
-      },
-      title: 'Frozen home',
-      description: 'Frozen home description',
-    };
-    copy.inquiry = {
-      ...copy.inquiry,
-      form: {
-        ...copy.inquiry?.form,
-        fullName: 'Full name',
-        submit: 'Send inquiry',
-        statusPrefix: {
-          ...copy.inquiry?.form?.statusPrefix,
-          success: 'Done:',
-          error: 'Error:',
-        },
-      },
-    };
-    return copy;
-  };
-
-  const frozenSiteRoutes = ({
-    localeTableCode,
-    extraPagesCode = '',
-    navMenusCode = '[]',
-    exportNavMenus = true,
-  }) => `export const localeTable = ${localeTableCode} as const satisfies Record<string, { name: string; ogLocale: string }>;
+const frozenSiteRoutes = ({
+  localeTableCode,
+  extraPagesCode = '',
+  navMenusCode = '[]',
+  exportNavMenus = true,
+  termsPageCode = "{ key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false }",
+}) => `export const localeTable = ${localeTableCode} as const satisfies Record<string, { name: string; ogLocale: string }>;
 export type Locale = keyof typeof localeTable;
 export const locales = Object.keys(localeTable) as [Locale, ...Locale[]];
 export const defaultLocale = locales[0];
@@ -1567,7 +1510,7 @@ export const pages = [
   { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
   { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
   { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
-  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },${extraPagesCode ? `\n  ${extraPagesCode}` : ''}
+  ${termsPageCode},${extraPagesCode ? `\n  ${extraPagesCode}` : ''}
 ] as const satisfies readonly {
   key: string;
   path: string;
@@ -1647,6 +1590,58 @@ export function unlocalizedPath(pathname: string): string {
   return prefix === '/' ? pathname : pathname.slice(prefix.length) || '/';
 }
 `;
+
+test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es locales, and single-language sites', async (suite) => {
+  // Deep-clone the active default locale's dictionary only for untested required message fields
+  // (keeping compatibility with full-schema message validation), while overriding all tested
+  // navigation, home, cookie, structured-data, and inquiry fields with independent frozen values.
+  const baseMessages = JSON.parse(
+    readFileSync(new URL(`../src/content/${locales[0]}/messages.json`, import.meta.url), 'utf8'),
+  );
+  const frozenMessages = (menus = {}, source = baseMessages) => {
+    const copy = structuredClone(source);
+    delete copy.navigation?.menus;
+    copy.cookie = { ...copy.cookie, rejectAll: 'Reject all' };
+    copy['structured-data'] = {
+      ...copy['structured-data'],
+      website: {
+        ...copy['structured-data']?.website,
+        description: 'Frozen site',
+      },
+    };
+    copy.navigation = {
+      ...copy.navigation,
+      home: 'Home',
+      contactSales: 'Start an inquiry',
+      language: 'Languages',
+      siteDescription: 'Frozen site',
+      ...(Object.keys(menus).length > 0 ? { menus: structuredClone(menus) } : {}),
+    };
+    copy.home = {
+      ...copy.home,
+      metadata: {
+        ...copy.home?.metadata,
+        title: 'Frozen home',
+        description: 'Frozen home description',
+      },
+      title: 'Frozen home',
+      description: 'Frozen home description',
+    };
+    copy.inquiry = {
+      ...copy.inquiry,
+      form: {
+        ...copy.inquiry?.form,
+        fullName: 'Full name',
+        submit: 'Send inquiry',
+        statusPrefix: {
+          ...copy.inquiry?.form?.statusPrefix,
+          success: 'Done:',
+          error: 'Error:',
+        },
+      },
+    };
+    return copy;
+  };
 
   // Independent frozen input tree so these regression tests never depend on the current
   // checkout's locales, empty navMenus, content files, or site-routes formatting.
@@ -2200,82 +2195,127 @@ test('custom footer navigation and support labels are preserved, fall back when 
     );
   }
 
-  // Real Astro build in an isolated derived fixture with one custom main page (`fixture-main`)
-  // and one custom support page (`fixture-support`).
-  const fixture = mkdtempSync(join(tmpdir(), 'astro-footer-labels-'));
-  try {
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
+  // Real Astro build in a self-owned minimal fixture that owns its own src/site-routes.ts,
+  // src/site-data.json, and src/content/ files rather than mutating or injecting routes into
+  // arbitrary consumer checkout content.
+  const fixtureLocales = ['en', 'es'];
+  const customPages = {
+    'fixture-main': { title: 'Our workshop', label: 'About us' },
+    constructor: { title: 'Construction Services', label: 'Builders' },
+    'fixture-support': { title: 'Shipping & Delivery', label: 'Shipping' },
+  };
+  const localeTitle = (locale, key) => `${customPages[key].title} (${locale})`;
+  const env = {
+    ...process.env,
+    PUBLIC_APP_ENV: 'experiment',
+    PUBLIC_SITE_URL: 'https://example.invalid',
+    ASTRO_TELEMETRY_DISABLED: '1',
+    WRANGLER_SEND_METRICS: 'false',
+    WRANGLER_HIDE_BANNER: 'true',
+    npm_config_offline: 'true',
+    npm_config_update_notifier: 'false',
+  };
+  const buildFixture = (fixtureRoot) => {
+    const result = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      { cwd: fixtureRoot, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  };
+  const footerLinkLabel = (html, href) => {
+    const footer = html.match(/<footer class="site-footer"[\s\S]*?<\/footer>/)?.[0] ?? '';
+    const escapedHref = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = footer.match(
+      new RegExp(`<a class="footer-link"[^>]*href="${escapedHref}"[^>]*>([\\s\\S]*?)<\\/a>`),
+    );
+    assert.ok(match, `footer renders link for ${href}`);
+    return decodeHtml(match[1].replace(/\s+/g, ' ').trim());
+  };
+  const createFooterLabelsFixture = (sourceRoot = resolve('.')) => {
+    const fixture = mkdtempSync(join(tmpdir(), 'astro-footer-labels-'));
+    const excludedSrcPaths = new Set([
+      resolve(sourceRoot, 'src/content'),
+      resolve(sourceRoot, 'src/site-routes.ts'),
+      resolve(sourceRoot, 'src/site-data.json'),
+    ]);
+    cpSync(resolve(sourceRoot, 'src'), join(fixture, 'src'), {
+      recursive: true,
+      filter: (source) => !excludedSrcPaths.has(source),
+    });
+    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(sourceRoot, name), join(fixture, name), { recursive: true });
+    mkdirSync(join(fixture, 'public'), { recursive: true });
+    writeFileSync(join(fixture, 'public/opengraph-image.png'), minimalPng);
+    writeFileSync(
+      join(fixture, 'public/icon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123"/></svg>\n',
+    );
     writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
     symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
 
-    const routesPath = join(fixture, 'src/site-routes.ts');
-    const routesSource = readFileSync(routesPath, 'utf8');
-    const existingPages = listSiteRoutePages(routesSource, routesPath);
-    const existingKeys = new Set(existingPages.map((page) => page.key).filter(Boolean));
-    const normalizeRoutePath = (path) =>
-      (path.length > 1 ? path.replace(/\/+$/, '') : path).toLowerCase();
-    const existingPaths = new Set(
-      existingPages
-        .map((page) => (page.path ? normalizeRoutePath(page.path) : null))
-        .filter(Boolean),
+    // Self-owned minimal route registry with multiline property-order-independent `terms`
+    // (`path` before `key`) and fixed fixture pages including `constructor`.
+    writeFileSync(
+      join(fixture, 'src/site-routes.ts'),
+      frozenSiteRoutes({
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        termsPageCode: `{
+    path: '/terms',
+    key: 'terms',
+    kind: 'legal',
+    nav: 'support',
+    sitemap: false,
+  }`,
+        extraPagesCode: [
+          "{ key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'constructor', path: '/constructor', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false },",
+        ].join('\n  '),
+      }),
     );
-    const pickUniqueKey = (preferred) => {
-      let candidate = preferred;
-      let suffix = 2;
-      while (existingKeys.has(candidate)) {
-        candidate = `${preferred}-${suffix}`;
-        suffix += 1;
-      }
-      existingKeys.add(candidate);
-      return candidate;
-    };
-    const pickUniquePath = (preferred) => {
-      let candidate = preferred;
-      let suffix = 2;
-      while (existingPaths.has(normalizeRoutePath(candidate))) {
-        candidate = `${preferred}-${suffix}`;
-        suffix += 1;
-      }
-      existingPaths.add(normalizeRoutePath(candidate));
-      return candidate;
-    };
-    const prototypeKeyCandidates = [
-      'constructor',
-      'toString',
-      'valueOf',
-      'hasOwnProperty',
-      'isPrototypeOf',
-      'propertyIsEnumerable',
-      'toLocaleString',
-    ];
-    const mainKey = pickUniqueKey('fixture-main');
-    const mainPath = pickUniquePath('/fixture-main');
-    const protoKey = prototypeKeyCandidates.find((key) => !existingKeys.has(key));
-    assert.ok(protoKey, 'at least one Object.prototype key is available for footer fixture');
-    existingKeys.add(protoKey);
-    const protoPath = pickUniquePath(`/fixture-${protoKey.toLowerCase()}`);
-    const supportKey = pickUniqueKey('fixture-support');
-    const supportPath = pickUniquePath('/fixture-support');
-    const updatedRoutes = appendSiteRoutePages(
-      routesSource,
-      [
-        `{ key: ${JSON.stringify(mainKey)}, path: ${JSON.stringify(mainPath)}, kind: 'content', nav: 'main', sitemap: true }`,
-        `{ key: ${JSON.stringify(protoKey)}, path: ${JSON.stringify(protoPath)}, kind: 'content', nav: 'main', sitemap: true }`,
-        `{ key: ${JSON.stringify(supportKey)}, path: ${JSON.stringify(supportPath)}, kind: 'content', nav: 'support', sitemap: false }`,
-      ],
-      routesPath,
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          name: 'Frozen Footer Fixture',
+          description: 'Self-owned minimal fixture for footer label rendering tests',
+          contact: { email: 'sales@frozen.example.com' },
+          social: { twitter: '', linkedin: '' },
+          brandAssets: { ogImage: '/opengraph-image.png', favicon: '/icon.svg' },
+          readiness: {
+            ownerConfirmedIdentity: false,
+            legalReviewed: Object.fromEntries(fixtureLocales.map((locale) => [locale, false])),
+          },
+          seo: {
+            titleTemplate: '%s | Frozen Footer Fixture',
+            defaultTitle: 'Frozen Footer Fixture',
+            defaultDescription: 'Self-owned minimal fixture description.',
+          },
+        },
+        null,
+        2,
+      ),
     );
-    writeFileSync(routesPath, updatedRoutes);
-
-    const fixtureLocales = contentLocales(fixture);
-    const customPages = {
-      [mainKey]: { title: 'Our workshop', label: 'About us' },
-      [protoKey]: { title: 'Construction Services', label: 'Builders' },
-      [supportKey]: { title: 'Shipping & Delivery', label: 'Shipping' },
-    };
-    const localeTitle = (locale, key) => `${customPages[key].title} (${locale})`;
     for (const locale of fixtureLocales) {
+      mkdirSync(join(fixture, `src/content/${locale}`), { recursive: true });
+      const msgs = structuredClone(sample);
+      delete msgs.navigation?.menus;
+      msgs.footer.sections.navigation = {
+        home: sample.footer.sections.navigation.home,
+        contact: sample.footer.sections.navigation.contact,
+      };
+      msgs.footer.sections.support = {
+        privacy: sample.footer.sections.support.privacy,
+        terms: sample.footer.sections.support.terms,
+      };
+      writeFileSync(join(fixture, `src/content/${locale}/messages.json`), JSON.stringify(msgs));
+      for (const page of ['contact', 'privacy', 'terms'])
+        writePage(fixture, locale, page, `Frozen ${locale} ${page} copy.`);
       for (const key of Object.keys(customPages)) {
         const title = localeTitle(locale, key);
         writeFileSync(
@@ -2291,95 +2331,80 @@ test('custom footer navigation and support labels are preserved, fall back when 
         );
       }
     }
-
-    const env = {
-      ...process.env,
-      PUBLIC_APP_ENV: 'experiment',
-      PUBLIC_SITE_URL: 'https://example.invalid',
-      ASTRO_TELEMETRY_DISABLED: '1',
-      WRANGLER_SEND_METRICS: 'false',
-      WRANGLER_HIDE_BANNER: 'true',
-      npm_config_offline: 'true',
-      npm_config_update_notifier: 'false',
-    };
-    const buildFixture = () => {
-      const result = spawnSync(
-        process.execPath,
-        [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
-        { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
-      );
-      assert.ifError(result.error);
-      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-    };
-    const footerLinkLabel = (html, href) => {
-      const footer = html.match(/<footer class="site-footer"[\s\S]*?<\/footer>/)?.[0] ?? '';
-      const escapedHref = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const match = footer.match(
-        new RegExp(`<a class="footer-link"[^>]*href="${escapedHref}"[^>]*>([\\s\\S]*?)<\\/a>`),
-      );
-      assert.ok(match, `footer renders link for ${href}`);
-      return decodeHtml(match[1].replace(/\s+/g, ' ').trim());
-    };
-
-    // 1. Dedicated custom labels configured in messages.json render in actual footer HTML,
-    // including for keys whose names also exist on Object.prototype (e.g. `constructor`).
+    return fixture;
+  };
+  const setFooterOverrides = (fixtureRoot, overrides) => {
     for (const locale of fixtureLocales) {
-      const msgFile = join(fixture, `src/content/${locale}/messages.json`);
+      const msgFile = join(fixtureRoot, `src/content/${locale}/messages.json`);
       const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-      msgs.footer.sections.navigation[mainKey] = customPages[mainKey].label;
-      msgs.footer.sections.navigation[protoKey] = customPages[protoKey].label;
-      msgs.footer.sections.support[supportKey] = customPages[supportKey].label;
+      for (const section of ['navigation', 'support']) {
+        for (const [key, value] of Object.entries(overrides[section] ?? {})) {
+          if (value === undefined) delete msgs.footer.sections[section][key];
+          else msgs.footer.sections[section][key] = value;
+        }
+      }
       writeFileSync(msgFile, JSON.stringify(msgs));
     }
-    buildFixture();
+  };
+
+  const fixture = createFooterLabelsFixture();
+  try {
+    // 1. Dedicated custom labels configured in messages.json render in actual footer HTML,
+    // always testing `constructor` directly alongside normal `navigation` and `support` keys.
+    setFooterOverrides(fixture, {
+      navigation: {
+        'fixture-main': customPages['fixture-main'].label,
+        constructor: customPages.constructor.label,
+      },
+      support: {
+        'fixture-support': customPages['fixture-support'].label,
+      },
+    });
+    buildFixture(fixture);
     const { pathFor } = await loadSite(fixture, env);
     for (const locale of fixtureLocales) {
       const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
       const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, mainKey)),
-        customPages[mainKey].label,
+        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+        customPages['fixture-main'].label,
         `${locale} main custom footer label`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, protoKey)),
-        customPages[protoKey].label,
-        `${locale} inherited-name custom footer label`,
+        footerLinkLabel(html, pathFor(locale, 'constructor')),
+        customPages.constructor.label,
+        `${locale} constructor custom footer label`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, supportKey)),
-        customPages[supportKey].label,
+        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+        customPages['fixture-support'].label,
         `${locale} support custom footer label`,
       );
     }
 
     // 2. Omitting custom labels falls back to each locale's metadata.title in actual footer HTML,
     // without resolving inherited Object.prototype properties such as `constructor`.
-    for (const locale of fixtureLocales) {
-      const msgFile = join(fixture, `src/content/${locale}/messages.json`);
-      const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-      delete msgs.footer.sections.navigation[mainKey];
-      delete msgs.footer.sections.navigation[protoKey];
-      delete msgs.footer.sections.support[supportKey];
-      writeFileSync(msgFile, JSON.stringify(msgs));
-    }
-    buildFixture();
+    setFooterOverrides(fixture, {
+      navigation: { 'fixture-main': undefined, constructor: undefined },
+      support: { 'fixture-support': undefined },
+    });
+    buildFixture(fixture);
     for (const locale of fixtureLocales) {
       const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
       const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, mainKey)),
-        localeTitle(locale, mainKey),
+        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+        localeTitle(locale, 'fixture-main'),
         `${locale} main fallback to metadata.title`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, protoKey)),
-        localeTitle(locale, protoKey),
-        `${locale} inherited-name fallback to metadata.title`,
+        footerLinkLabel(html, pathFor(locale, 'constructor')),
+        localeTitle(locale, 'constructor'),
+        `${locale} constructor fallback to metadata.title`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, supportKey)),
-        localeTitle(locale, supportKey),
+        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+        localeTitle(locale, 'fixture-support'),
         `${locale} support fallback to metadata.title`,
       );
     }
@@ -2390,31 +2415,27 @@ test('custom footer navigation and support labels are preserved, fall back when 
       ['empty', ''],
       ['whitespace-only', '   '],
     ]) {
-      for (const locale of fixtureLocales) {
-        const msgFile = join(fixture, `src/content/${locale}/messages.json`);
-        const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-        msgs.footer.sections.navigation[mainKey] = blankValue;
-        msgs.footer.sections.navigation[protoKey] = blankValue;
-        msgs.footer.sections.support[supportKey] = blankValue;
-        writeFileSync(msgFile, JSON.stringify(msgs));
-      }
-      buildFixture();
+      setFooterOverrides(fixture, {
+        navigation: { 'fixture-main': blankValue, constructor: blankValue },
+        support: { 'fixture-support': blankValue },
+      });
+      buildFixture(fixture);
       for (const locale of fixtureLocales) {
         const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
         const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
         assert.equal(
-          footerLinkLabel(html, pathFor(locale, mainKey)),
-          localeTitle(locale, mainKey),
+          footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+          localeTitle(locale, 'fixture-main'),
           `${locale} main ${kind} label falls back to metadata.title`,
         );
         assert.equal(
-          footerLinkLabel(html, pathFor(locale, protoKey)),
-          localeTitle(locale, protoKey),
-          `${locale} inherited-name ${kind} label falls back to metadata.title`,
+          footerLinkLabel(html, pathFor(locale, 'constructor')),
+          localeTitle(locale, 'constructor'),
+          `${locale} constructor ${kind} label falls back to metadata.title`,
         );
         assert.equal(
-          footerLinkLabel(html, pathFor(locale, supportKey)),
-          localeTitle(locale, supportKey),
+          footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+          localeTitle(locale, 'fixture-support'),
           `${locale} support ${kind} label falls back to metadata.title`,
         );
       }
@@ -2422,18 +2443,15 @@ test('custom footer navigation and support labels are preserved, fall back when 
 
     // 4. Non-string custom footer labels are rejected by src/site.ts loading.
     for (const [section, key] of [
-      ['navigation', mainKey],
-      ['support', supportKey],
+      ['navigation', 'fixture-main'],
+      ['navigation', 'constructor'],
+      ['support', 'fixture-support'],
     ]) {
-      for (const locale of fixtureLocales) {
-        const msgFile = join(fixture, `src/content/${locale}/messages.json`);
-        const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-        delete msgs.footer.sections.navigation[mainKey];
-        delete msgs.footer.sections.navigation[protoKey];
-        delete msgs.footer.sections.support[supportKey];
-        msgs.footer.sections[section][key] = 42;
-        writeFileSync(msgFile, JSON.stringify(msgs));
-      }
+      setFooterOverrides(fixture, {
+        navigation: { 'fixture-main': undefined, constructor: undefined },
+        support: { 'fixture-support': undefined },
+      });
+      setFooterOverrides(fixture, { [section]: { [key]: 42 } });
       await assert.rejects(
         loadSite(fixture, env),
         new RegExp(`Invalid messages[\\s\\S]*${key}`),
@@ -2442,5 +2460,120 @@ test('custom footer navigation and support labels are preserved, fall back when 
     }
   } finally {
     rmSync(fixture, { recursive: true, force: true });
+  }
+
+  // 5. Conflict immunity & consumer-page preservation proof: even when a consumer checkout
+  // already defines a prior `{ key: 'builder', path: '/constructor' }` entry, preexisting
+  // `fixture-main` / `/fixture-main` and `fixture-support` / `/fixture-support` pages, an
+  // existing `constructor` key, and multiline `path`-before-`key` route entries, the self-owned
+  // footer fixture builds cleanly without collisions and leaves every consumer file untouched.
+  const consumerCheckout = mkdtempSync(join(tmpdir(), 'astro-footer-consumer-'));
+  let isolatedFromConsumer;
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(consumerCheckout, name), { recursive: true });
+    const consumerRoutesPath = join(consumerCheckout, 'src/site-routes.ts');
+    writeFileSync(
+      consumerRoutesPath,
+      frozenSiteRoutes({
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+}`,
+        termsPageCode: `{
+    path: '/terms',
+    key: 'terms',
+    kind: 'legal',
+    nav: 'support',
+    sitemap: false,
+  }`,
+        extraPagesCode: [
+          "{ key: 'builder', path: '/constructor', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false },",
+          "{ key: 'constructor', path: '/custom-constructor', kind: 'content', nav: 'main', sitemap: true },",
+        ].join('\n  '),
+      }),
+    );
+    const consumerPages = {
+      builder: 'Door configurator',
+      'fixture-main': 'Consumer main page',
+      'fixture-support': 'Consumer support page',
+      constructor: 'Consumer constructor page',
+    };
+    const consumerSnapshot = new Map([
+      [consumerRoutesPath, readFileSync(consumerRoutesPath, 'utf8')],
+    ]);
+    for (const [key, title] of Object.entries(consumerPages)) {
+      const pageFile = join(consumerCheckout, `src/content/en/${key}.ts`);
+      const body = `export default ${JSON.stringify({
+        metadata: { title, updatedAt: '2026-10-25', seo: { title, description: `${title} copy` } },
+        content: `## ${title}\n\nConsumer content for ${key}.`,
+      })};\n`;
+      writeFileSync(pageFile, body);
+      consumerSnapshot.set(pageFile, body);
+    }
+    const consumerMessagesPath = join(consumerCheckout, 'src/content/en/messages.json');
+    const consumerMsgs = structuredClone(sample);
+    consumerMsgs.footer.sections.navigation.builder = 'Configurator';
+    consumerMsgs.footer.sections.navigation['fixture-main'] = 'Consumer main';
+    consumerMsgs.footer.sections.navigation.constructor = 'Consumer constructor';
+    consumerMsgs.footer.sections.support['fixture-support'] = 'Consumer support';
+    const consumerMsgsText = JSON.stringify(consumerMsgs, null, 2);
+    writeFileSync(consumerMessagesPath, consumerMsgsText);
+    consumerSnapshot.set(consumerMessagesPath, consumerMsgsText);
+
+    isolatedFromConsumer = createFooterLabelsFixture(consumerCheckout);
+    setFooterOverrides(isolatedFromConsumer, {
+      navigation: {
+        'fixture-main': customPages['fixture-main'].label,
+        constructor: customPages.constructor.label,
+      },
+      support: {
+        'fixture-support': customPages['fixture-support'].label,
+      },
+    });
+    buildFixture(isolatedFromConsumer);
+    const { pathFor: consumerIsolatedPathFor } = await loadSite(isolatedFromConsumer, env);
+    for (const locale of fixtureLocales) {
+      const indexFile = join(consumerIsolatedPathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(isolatedFromConsumer, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'fixture-main')),
+        customPages['fixture-main'].label,
+      );
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'constructor')),
+        customPages.constructor.label,
+      );
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'fixture-support')),
+        customPages['fixture-support'].label,
+      );
+    }
+
+    setFooterOverrides(isolatedFromConsumer, {
+      navigation: { 'fixture-main': undefined, constructor: undefined },
+      support: { 'fixture-support': undefined },
+    });
+    buildFixture(isolatedFromConsumer);
+    for (const locale of fixtureLocales) {
+      const indexFile = join(consumerIsolatedPathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(isolatedFromConsumer, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, consumerIsolatedPathFor(locale, 'constructor')),
+        localeTitle(locale, 'constructor'),
+      );
+    }
+
+    for (const [filePath, expectedContent] of consumerSnapshot) {
+      assert.equal(
+        readFileSync(filePath, 'utf8'),
+        expectedContent,
+        `consumer file remains unchanged: ${filePath}`,
+      );
+    }
+  } finally {
+    if (isolatedFromConsumer) rmSync(isolatedFromConsumer, { recursive: true, force: true });
+    rmSync(consumerCheckout, { recursive: true, force: true });
   }
 });

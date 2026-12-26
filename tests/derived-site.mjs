@@ -173,39 +173,6 @@ const applyEdits = (text, edits) =>
       (result, edit) => result.slice(0, edit.start) + edit.text + result.slice(edit.end),
       text,
     );
-export function listSiteRoutePages(source, filePath = 'src/site-routes.ts') {
-  const sourceFile = ts.createSourceFile(
-    filePath,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  const pagesNode = findExportedInitializer(sourceFile, 'pages');
-  if (!ts.isArrayLiteralExpression(pagesNode))
-    throw new Error('Expected pages in site-routes to be an array literal');
-  return pagesNode.elements
-    .filter(ts.isObjectLiteralExpression)
-    .map((element) => ({
-      key: objectStringProperty(element, 'key'),
-      path: objectStringProperty(element, 'path'),
-    }))
-    .filter((entry) => entry.key !== null || entry.path !== null);
-}
-export function appendSiteRoutePages(source, pageItems, filePath = 'src/site-routes.ts') {
-  if (pageItems.length === 0) return source;
-  const sourceFile = ts.createSourceFile(
-    filePath,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  const pagesNode = findExportedInitializer(sourceFile, 'pages');
-  if (!ts.isArrayLiteralExpression(pagesNode))
-    throw new Error('Expected pages in site-routes to be an array literal');
-  return applyEdits(source, [appendArrayElement(sourceFile, pagesNode, pageItems.join(',\n  '))]);
-}
 // When the derived copy drops the locale that `src/site.ts` imports for `Messages` (for example,
 // an `es, en` bilingual site keeping the default `en` type import), point the copy at a kept locale.
 const rewriteRemovedLocaleImports = (filePath, removedLocale, fallbackLocale) => {
