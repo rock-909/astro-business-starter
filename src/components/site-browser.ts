@@ -164,7 +164,7 @@ window.matchMedia('(max-height: 480px)').addEventListener('change', syncBannerSp
 
 const themeSwitcher = document.querySelector<HTMLElement>('[data-theme-switcher]')!;
 const themeButtons = [...themeSwitcher.querySelectorAll<HTMLButtonElement>('[data-theme-choice]')];
-// Like the reference site, a first visit is light; visitors can still choose dark or the system.
+// A first visit follows the system theme; visitors can still choose light or dark.
 function applyTheme(theme: string) {
   // Swap every colour at once instead of letting links and buttons fade through their transition.
   const root = document.documentElement;
@@ -177,13 +177,13 @@ function applyTheme(theme: string) {
   requestAnimationFrame(() => root.classList.remove('theme-switching'));
 }
 function syncTheme() {
-  let theme = 'light';
+  let theme = 'system';
   try {
-    theme = localStorage.getItem('theme') || 'light';
+    theme = localStorage.getItem('theme') || 'system';
   } catch {
-    /* Light is the default. */
+    /* System is the default. */
   }
-  if (!['light', 'dark', 'system'].includes(theme)) theme = 'light';
+  if (!['light', 'dark', 'system'].includes(theme)) theme = 'system';
   applyTheme(theme);
 }
 for (const button of themeButtons)
