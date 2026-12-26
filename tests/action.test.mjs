@@ -843,15 +843,140 @@ test('IP parsing retains strict segments, compression and embedded IPv4', () => 
   );
 });
 
+function parseHeadersBlocks(content) {
+  const blocks = new Map();
+  let currentRoute = null;
+  for (const [index, line] of content.split(/\r?\n/).entries()) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^[ \t]/.test(line)) {
+      if (currentRoute === null)
+        throw new Error(`_headers line ${index + 1}: header defined before any route block`);
+      const separator = trimmed.indexOf(':');
+      const name = separator > 0 ? trimmed.slice(0, separator).trim() : '';
+      const value = separator > 0 ? trimmed.slice(separator + 1).trim() : '';
+      if (separator <= 0 || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) || !value)
+        throw new Error(`_headers line ${index + 1}: malformed header line`);
+      blocks.get(currentRoute).push([name, value]);
+      continue;
+    }
+    if (!/^(?:\/|https?:\/\/)\S+$/.test(trimmed))
+      throw new Error(`_headers line ${index + 1}: malformed route line`);
+    currentRoute = trimmed;
+    if (!blocks.has(currentRoute)) blocks.set(currentRoute, []);
+  }
+  return blocks;
+}
+
+function assertGlobalSecurityHeaders(content, expected = securityHeaders) {
+  const globalEntries = parseHeadersBlocks(content).get('/*');
+  assert.ok(globalEntries, '_headers must define a /* route block');
+  const seen = new Set();
+  for (const [name] of globalEntries) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) throw new Error(`_headers /* block contains duplicate header: ${name}`);
+    seen.add(key);
+  }
+  assert.deepEqual(Object.fromEntries(globalEntries), expected);
+}
+
 test('static hosting and dynamic Worker security headers remain identical', () => {
-  const staticPolicy = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8')
-    .split('/_astro/*')[0]
-    .trim()
-    .split('\n')
-    .slice(1)
-    .map((line) => {
-      const separator = line.indexOf(':');
-      return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
-    });
-  assert.deepEqual(Object.fromEntries(staticPolicy), securityHeaders);
+  const content = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8');
+  assertGlobalSecurityHeaders(content, securityHeaders);
+});
+
+test('static _headers parser handles valid blocks and rejects missing, wrong, or malformed /* headers', () => {
+  const formatHeaders = (entries) =>
+    entries.map(([name, value]) => `  ${name}: ${value}`).join('\n');
+  const expectedEntries = Object.entries(securityHeaders);
+
+  // Positive: comments, blank lines, CRLF, and independent route blocks (including before /_astro/* and before /*).
+  assertGlobalSecurityHeaders(
+    [
+      '# Top-level comment',
+      '',
+      '/*',
+      '  # Global security headers',
+      formatHeaders(expectedEntries.slice(0, 3)),
+      '',
+      '  # Additional isolation and CSP headers',
+      formatHeaders(expectedEntries.slice(3)),
+      '',
+      '/fonts/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+      '',
+      '/_astro/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+      '',
+    ].join('\r\n'),
+  );
+  assertGlobalSecurityHeaders(
+    [
+      '/fonts/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+      '',
+      '/*',
+      formatHeaders(expectedEntries),
+      '/_astro/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+    ].join('\n'),
+  );
+
+  // Negative: missing required security header in /*, even when another route block defines it.
+  const [missingName, missingValue] = expectedEntries[0];
+  const withoutFirst = expectedEntries.slice(1);
+  assert.throws(() => assertGlobalSecurityHeaders(['/*', formatHeaders(withoutFirst)].join('\n')), {
+    code: 'ERR_ASSERTION',
+  });
+  assert.throws(
+    () =>
+      assertGlobalSecurityHeaders(
+        [
+          '/*',
+          formatHeaders(withoutFirst),
+          '/fonts/*',
+          `  ${missingName}: ${missingValue}`,
+          '/_astro/*',
+          `  ${missingName}: ${missingValue}`,
+        ].join('\n'),
+      ),
+    { code: 'ERR_ASSERTION' },
+  );
+
+  // Negative: wrong security header value in /*, even when another route block has the expected value.
+  const withWrongValue = expectedEntries.map(([name, value]) =>
+    name === 'X-Frame-Options' ? [name, 'SAMEORIGIN'] : [name, value],
+  );
+  assert.throws(
+    () => assertGlobalSecurityHeaders(['/*', formatHeaders(withWrongValue)].join('\n')),
+    { code: 'ERR_ASSERTION' },
+  );
+  assert.throws(
+    () =>
+      assertGlobalSecurityHeaders(
+        [
+          '/*',
+          formatHeaders(withWrongValue),
+          '/fonts/*',
+          `  X-Frame-Options: ${securityHeaders['X-Frame-Options']}`,
+          '/_astro/*',
+          `  X-Frame-Options: ${securityHeaders['X-Frame-Options']}`,
+        ].join('\n'),
+      ),
+    { code: 'ERR_ASSERTION' },
+  );
+
+  // Negative: missing /* block, malformed lines, or duplicate headers in /*.
+  assert.throws(
+    () => assertGlobalSecurityHeaders(['/fonts/*', formatHeaders(expectedEntries)].join('\n')),
+    { code: 'ERR_ASSERTION' },
+  );
+  for (const malformed of [
+    '  X-Frame-Options: DENY\n/*\n' + formatHeaders(expectedEntries),
+    '/*\n  X-Frame-Options DENY\n' + formatHeaders(withoutFirst),
+    '/*\nX-Frame-Options: DENY\n' + formatHeaders(withoutFirst),
+    '/*\n' + formatHeaders([...expectedEntries, ['X-Frame-Options', 'DENY']]),
+  ]) {
+    assert.throws(() => assertGlobalSecurityHeaders(malformed), /_headers/);
+  }
 });
