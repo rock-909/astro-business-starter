@@ -7,13 +7,14 @@ paths:
   - "playwright.config.ts"
   - "package.json"
   - "tsconfig.json"
+  - "tsconfig.tests.json"
   - "eslint.config.mjs"
   - "prettier.config.mjs"
 ---
 
 # 验证证据
 
-- **MUST** `check` 与 build 分开：Astro 编译成功不代表 TypeScript 检查通过。当前 `tsconfig` 不检查所有测试/脚本，不能把 `check` 描述为全仓类型证明。
+- **MUST** `check` 与 build 分开：Astro 编译成功不代表 TypeScript 检查通过。`check` 覆盖 Astro 应用源码（`tsconfig.json`）与 Playwright TypeScript 文件（`tsconfig.tests.json`），但 `.mjs` 测试与脚本仍未纳入类型检查，不能把 `check` 描述为全仓类型证明。
 - **MUST** workerd 测试使用当前锁定 Wrangler 附带的 Miniflare 和真实 `dist/server/entry.mjs`；Mock 只放在外部网络边界，未登记外连失败。不能用自己重写的 handler 证明 Action。
 - **MUST** 使用新鲜测试构建；会写同一 `dist` 的构建与读取它的测试串行。浏览器测试默认不复用端口上的已有服务；只有确认它服务当前构建后才用 `PLAYWRIGHT_REUSE_EXISTING_SERVER=true`，不能把旧进程的绿灯算进本次结果。并行工作副本用 `TEST_PORT` 错开端口。
 - **DEFAULT** 纯逻辑用最小真实函数测试，Action 用现有 harness，跨页面/焦点/存储交互用 Playwright，优先用角色/标签等用户可见定位。断言行为和独立期望，不复制实现、不依赖固定 sleep，不增加新测试框架。
@@ -24,7 +25,7 @@ paths:
 | --- | --- |
 | 代码格式（Prettier） | `npm run format:check` |
 | 可能缺陷（ESLint，零警告） | `npm run lint` |
-| Astro/应用类型 | `npm run check` |
+| Astro/应用与 Playwright TypeScript 类型 | `npm run check` |
 | 生成离线测试用构建 | `npm run build:test` |
 | 已构建 Worker 的契约 | `npm test` |
 | 浏览器旅程 | `npm run test:browser` |

@@ -1532,7 +1532,7 @@ test('the language menu opens on hover or click, checks the current language and
   const currentOption = list.locator('[aria-current="true"]');
   await expect(currentOption).toHaveText(name(locale));
   await expect(currentOption.locator('svg')).toHaveCount(1);
-  for (const language of site.locales.filter((language) => language !== locale))
+  for (const language of site.locales.filter((language): boolean => language !== locale))
     await expect(languageLink(page, site, language)).toHaveAttribute('hreflang', language);
   await expect(list.getByRole('link')).toHaveCount(site.locales.length - 1);
   await page.mouse.move(0, 500);
@@ -1667,7 +1667,7 @@ const recordDrawerTransitions = (page: Page) =>
     const started: DrawerTransition[] = [];
     (window as unknown as { drawerTransitions: DrawerTransition[] }).drawerTransitions = started;
     element.addEventListener('transitionrun', (event) => {
-      if (event.target !== element) return;
+      if (!(event instanceof TransitionEvent) || event.target !== element) return;
       const transition = document
         .getAnimations()
         .find(
@@ -1774,6 +1774,7 @@ test('with reduced motion the drawer and overlays stop moving but keep short fad
   await page.goto(site.pathFor(locale, 'home'));
   // The cookie card fades in over 200ms without rising.
   const entrance = await page.locator('[data-cookie-banner]').evaluate((card) => {
+    if (!(card instanceof HTMLElement)) throw new Error('Expected HTMLElement');
     card.style.animation = 'none';
     void card.offsetWidth;
     card.style.animation = '';
@@ -2687,7 +2688,8 @@ test('storage denial keeps unsent details on the current language page', async (
   });
   for (const locale of site.locales) {
     const f = form(site, locale);
-    const next = site.locales.find((language) => language !== locale)!;
+    const next = site.locales.find((language): boolean => language !== locale);
+    if (!next) throw new Error(`Expected an alternate locale for ${locale}`);
     await page.goto(contactPath(site, locale));
     await dismissConsent(page, site);
     await page.getByLabel(f.fullName, { exact: true }).fill('Unsaved Buyer');
