@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import ts from 'typescript';
 import { createServer } from 'vite';
 import { assertValidSiteConfig } from '../src/site-schema.ts';
 import { locales, navMenuIssues } from '../src/site-routes.ts';
@@ -35,7 +36,56 @@ const identity = JSON.parse(
 // Owner-rewritten copy for every template phrase a derived site must replace before launch,
 // plus its own share image and Worker name.
 const launchCopy = 'Owner approved copy';
-const contentLocales = (root) => readdirSync(join(root, 'src/content'));
+const unwrapTypeExpression = (node) => {
+  while (
+    ts.isAsExpression(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isParenthesizedExpression(node)
+  ) {
+    node = node.expression;
+  }
+  return node;
+};
+// Enabled locales in declared order from a checkout/fixture's `src/site-routes.ts`,
+// ignoring disabled locale directories that may remain on disk under `src/content/`.
+const contentLocales = (root) => {
+  const routesPath = join(root, 'src/site-routes.ts');
+  const source = ts.createSourceFile(
+    routesPath,
+    readFileSync(routesPath, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let table;
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'localeTable' &&
+      node.initializer
+    ) {
+      table = unwrapTypeExpression(node.initializer);
+      return;
+    }
+    if (!table) ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!table || !ts.isObjectLiteralExpression(table)) {
+    throw new Error(`Cannot read localeTable object literal from ${routesPath}`);
+  }
+  const enabled = table.properties.map((prop) => {
+    if (
+      !ts.isPropertyAssignment(prop) ||
+      (!ts.isIdentifier(prop.name) && !ts.isStringLiteral(prop.name))
+    ) {
+      throw new Error(`Unsupported localeTable entry in ${routesPath}`);
+    }
+    return prop.name.text;
+  });
+  if (!enabled.length)
+    throw new Error(`localeTable in ${routesPath} must define at least one locale`);
+  return enabled;
+};
 const rewriteTemplateLeaves = (node, path = '') => {
   for (const [key, value] of Object.entries(node)) {
     const leaf = path ? `${path}.${key}` : key;
@@ -84,6 +134,7 @@ function writeLaunchCopy(root) {
 function launchFixture() {
   const fixture = mkdtempSync(join(tmpdir(), 'astro-copy-'));
   cpSync(resolve('src/content'), join(fixture, 'src/content'), { recursive: true });
+  cpSync(resolve('src/site-routes.ts'), join(fixture, 'src/site-routes.ts'));
   cpSync(resolve('public'), join(fixture, 'public'), { recursive: true });
   cpSync(resolve('wrangler.jsonc'), join(fixture, 'wrangler.jsonc'));
   writeLaunchCopy(fixture);
@@ -938,6 +989,32 @@ test('readiness rejects the starter share image as a launch share image', () => 
       ),
       ['brandAssets.ogImage /starter-share.png is still the template share image'],
     );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('readiness fixture locale detection follows enabled site-routes locales and order even with disabled content directories on disk', () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-locales-'));
+  try {
+    mkdirSync(join(fixture, 'src/content/en'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/es'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/zz-disabled'), { recursive: true });
+    const writeRoutes = (entries) =>
+      writeFileSync(
+        join(fixture, 'src/site-routes.ts'),
+        `export const localeTable = {\n${entries}\n} as const satisfies Record<string, { name: string; ogLocale: string }>;\n`,
+      );
+    writeRoutes("  en: { name: 'English', ogLocale: 'en_US' },");
+    assert.deepEqual(contentLocales(fixture), ['en']);
+    writeRoutes("  es: { name: 'Español', ogLocale: 'es_ES' },");
+    assert.deepEqual(contentLocales(fixture), ['es']);
+    writeRoutes(
+      "  es: { name: 'Español', ogLocale: 'es_ES' },\n  en: { name: 'English', ogLocale: 'en_US' },",
+    );
+    assert.deepEqual(contentLocales(fixture), ['es', 'en']);
+    writeRoutes('');
+    assert.throws(() => contentLocales(fixture), /must define at least one locale/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
