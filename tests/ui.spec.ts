@@ -4316,10 +4316,15 @@ test('first permitted attribution survives navigation, then withdrawal clears it
   const stored = await page.evaluate(() =>
     JSON.parse(sessionStorage.getItem('inquiry_attribution')!),
   );
-  await page.evaluate(() =>
-    history.replaceState(null, '', '?utm_source=LaterMarker&gclid=LaterClick#inquiry'),
-  );
-  if (second) await switchLanguage(page, site, second);
+  const laterCampaign = '?utm_source=LaterMarker&gclid=LaterClick#inquiry';
+  await page.evaluate((nextUrl) => history.replaceState(null, '', nextUrl), laterCampaign);
+  if (second) {
+    const targetUrl = new URL(`${contactPath(site, second)}${laterCampaign}`, page.url()).href;
+    await Promise.all([
+      page.waitForURL((url) => url.href === targetUrl, { waitUntil: 'load' }),
+      switchLanguage(page, site, second),
+    ]);
+  }
   await page.reload();
   expect(
     await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry_attribution')!)),
