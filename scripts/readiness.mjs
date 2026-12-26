@@ -48,6 +48,10 @@ export const templateShareImages = new Set([
   'ce982e42c3a15c1ef92ce508adb91a070363bb5013ec42c3bc7b8c189bb51d8b',
   'b496fcbf531621afff41352876c0feab803f41630455a5e8417b2447cb8c0012',
 ]);
+// SHA-256 of the starter favicon (public/icon.svg); a derived site must ship its own.
+export const templateFavicons = new Set([
+  '1168856d98cbc261193018066cd10f2704cb3c2ee3a80bf5046fe81bf84b4989',
+]);
 const templateWorkerName = 'astro-business-starter';
 const wranglerConfig = (root) =>
   unstable_readConfig(
@@ -193,6 +197,13 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
       templateShareImages.has(createHash('sha256').update(readFileSync(file)).digest('hex'))
     )
       issues.push(`${path} ${value} is still the template share image`);
+    else if (
+      path === 'brandAssets.favicon' &&
+      templateFavicons.has(createHash('sha256').update(readFileSync(file)).digest('hex'))
+    )
+      issues.push(
+        `${path} ${value} is still the template favicon; replace it with your own site icon`,
+      );
   }
   if (data.company?.established > new Date().getFullYear())
     issues.push('company.established must not be later than the current year');
