@@ -1103,7 +1103,7 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     assert.ifError(build.error);
     assert.equal(build.status, 0, build.stdout + build.stderr);
 
-    const { site, pages, pathFor, messages, pageContent } = await loadSite(fixture, env);
+    const { site, pages, pathFor, canonical, messages, pageContent } = await loadSite(fixture, env);
     const built = (file) => readFileSync(join(fixture, 'dist/client', file), 'utf8');
     const llms = built('llms.txt');
     const htmlText = (html, tag) => {
@@ -1173,9 +1173,12 @@ test('optional metadata.seo.title falls back to localized metadata.title without
         assert.equal(webPage.name, expectedBase);
 
         if (sitemap) {
+          const expectedUrl = canonical(locale, key);
           assert.ok(
-            llms.includes(`- [${expectedBase}](`),
-            `llms.txt should list ${locale}/${key} with its resolved SEO title`,
+            llms
+              .split('\n')
+              .some((line) => line.startsWith(`- [${expectedBase}](${expectedUrl}):`)),
+            `llms.txt should list ${locale}/${key} (${expectedUrl}) with its resolved SEO title`,
           );
         }
       }
