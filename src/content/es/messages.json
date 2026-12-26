@@ -115,8 +115,9 @@
       "contactAriaLabel": "Consulta de contacto",
       "turnstile": {
         "loading": "Cargando la verificación de seguridad…",
-        "unavailable": "La verificación de seguridad no está disponible temporalmente. Inténtalo de nuevo en unos minutos o escríbenos a la dirección de correo de esta página.",
-        "loadFailed": "No se ha podido cargar la verificación de seguridad. Recarga la página o escríbenos a la dirección de correo de esta página.",
+        "unavailable": "La verificación de seguridad no está disponible temporalmente. Vuelve a intentar cargarla o inténtalo de nuevo en unos minutos.",
+        "loadFailed": "No se ha podido cargar la verificación de seguridad. Vuelve a intentar cargarla o recarga la página.",
+        "retry": "Reintentar verificación",
         "expired": "La verificación de seguridad ha caducado. Complétala de nuevo.",
         "rescueAfterEmail": "Incluye tus requisitos y datos de contacto."
       },
@@ -141,7 +142,8 @@
         "rateLimitReady": "Ya puedes volver a enviar la consulta."
       },
       "website": "Sitio web",
-      "unknown": "No hemos podido confirmar el resultado. Es posible que se haya recibido tu consulta. Conservamos tus datos; reintentar puede crear un duplicado. Puedes volver a intentarlo con una nueva verificación o, si no recibes respuesta, escríbenos a la dirección de correo de esta página.",
+      "unknown": "No hemos podido confirmar el resultado. Es posible que se haya recibido tu consulta. Conservamos tus datos; reintentar puede crear un duplicado. Puedes volver a intentarlo con una nueva verificación.",
+      "unknownEmailSuffix": "Si no recibes respuesta, escríbenos a la dirección de correo de esta página.",
       "localePending": "Espera al resultado de la consulta antes de cambiar de idioma.",
       "localeStorageUnavailable": "El navegador no permite conservar el borrador al cambiar de idioma. Copia o borra tus datos antes de cambiar."
     }

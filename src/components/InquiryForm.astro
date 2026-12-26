@@ -8,6 +8,7 @@ interface Props {
 const { locale } = Astro.props;
 const t = messages(locale).inquiry.form;
 const legal = messages(locale).footer.sections.support;
+const hasFallbackEmail = Boolean(site.contact.email);
 // Link the policy names inside the sentence instead of repeating them after it.
 const privacyNotice = t.privacyNotice.split(/(\{privacy\}|\{terms\})/);
 const numberFormat = new Intl.NumberFormat(locale);
@@ -27,6 +28,7 @@ const initialMessageCounter = t.messageCounter
     data-copy={JSON.stringify(t)}
     data-locale={locale}
     data-site-key={import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || ''}
+    data-has-fallback-email={hasFallbackEmail ? 'true' : 'false'}
     novalidate
   >
     <div class="field-pair">
@@ -83,7 +85,21 @@ const initialMessageCounter = t.messageCounter
     </div>
     <div class="verification">
       <div data-turnstile></div>
-      <p data-verification-status role="status"></p>
+      <p data-verification-status role="status" tabindex="-1"></p>
+      <div class="verification-recovery" data-turnstile-recovery hidden>
+        <button type="button" class="button outline verification-retry" data-turnstile-retry hidden>
+          {t.turnstile.retry}
+        </button>
+        {site.contact.email && (
+          <p class="verification-fallback" data-turnstile-fallback hidden>
+            {t.noJsEmailPrefix}{' '}
+            <a class="text-link" href={`mailto:${site.contact.email}`}>
+              {site.contact.email}
+            </a>
+            . {t.turnstile.rescueAfterEmail}
+          </p>
+        )}
+      </div>
     </div>
     <div
       data-form-status

@@ -16,7 +16,12 @@ function isFieldName(name: string): name is FieldName {
 interface Turnstile {
   render(element: HTMLElement, options: Record<string, unknown>): string;
   reset(id: string): void;
+  remove?(id: string): void;
 }
+const TURNSTILE_SCRIPT_SRC =
+  'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+const TURNSTILE_LOAD_TIMEOUT_MS = 10_000;
+const TURNSTILE_READY_TIMEOUT_MS = 10_000;
 const globals = window as unknown as { turnstile?: Turnstile };
 const form = document.querySelector<HTMLFormElement>('[data-inquiry-form]')!;
 const copy: Copy = JSON.parse(form.dataset.copy!);
@@ -27,10 +32,22 @@ const submitLabel = submit.querySelector<HTMLElement>('[data-submit-label]')!;
 const submitHelper = form.querySelector<HTMLElement>('[data-submit-helper]')!;
 const messageCounter = form.querySelector<HTMLElement>('[data-message-counter]')!;
 const status = form.querySelector<HTMLElement>('[data-form-status]')!;
+const turnstileSlot = form.querySelector<HTMLElement>('[data-turnstile]')!;
 const verification = form.querySelector<HTMLElement>('[data-verification-status]')!;
+const recovery = form.querySelector<HTMLElement>('[data-turnstile-recovery]');
+const retryButton = form.querySelector<HTMLButtonElement>('[data-turnstile-retry]');
+const fallbackNote = form.querySelector<HTMLElement>('[data-turnstile-fallback]');
 const siteKey = form.dataset.siteKey || '';
+const hasFallbackEmail = form.dataset.hasFallbackEmail === 'true';
+const unknownMessage = hasFallbackEmail
+  ? `${copy.unknown} ${copy.unknownEmailSuffix}`
+  : copy.unknown;
 let token = '';
 let widget: string | undefined;
+let attemptId = 0;
+let loadTimer: ReturnType<typeof setTimeout> | undefined;
+let readyTimer: ReturnType<typeof setTimeout> | undefined;
+let activeScript: HTMLScriptElement | undefined;
 let pending = false;
 let cooldownUntil = 0;
 let showingFieldSummary = false;
@@ -60,6 +77,7 @@ function syncButton() {
   submitHelper.textContent = helper;
   submitHelper.hidden = !helper;
   form.setAttribute('aria-busy', String(pending));
+  if (retryButton) retryButton.disabled = pending;
   for (const name of fieldNames) fieldControl(name).disabled = pending;
 }
 function updateMessageCounter() {
@@ -96,6 +114,71 @@ function verificationNote(text: string, tone?: 'error' | 'warning') {
   if (tone) verification.dataset.tone = tone;
   else delete verification.dataset.tone;
 }
+function clearTurnstileTimers() {
+  if (loadTimer !== undefined) {
+    clearTimeout(loadTimer);
+    loadTimer = undefined;
+  }
+  if (readyTimer !== undefined) {
+    clearTimeout(readyTimer);
+    readyTimer = undefined;
+  }
+}
+function setRecoveryVisible(showRetry: boolean, showFallback = showRetry): boolean {
+  const hideRetry = !showRetry;
+  const hideFallback = !showFallback;
+  const hideContainer = !(showRetry || (showFallback && Boolean(fallbackNote)));
+  const active = document.activeElement;
+  const hadFocus =
+    active instanceof Node &&
+    ((hideRetry && Boolean(retryButton?.contains(active))) ||
+      (hideFallback && Boolean(fallbackNote?.contains(active))) ||
+      (hideContainer && Boolean(recovery?.contains(active))));
+  if (retryButton) retryButton.hidden = hideRetry;
+  if (fallbackNote) fallbackNote.hidden = hideFallback;
+  if (recovery) recovery.hidden = hideContainer;
+  return hadFocus;
+}
+function tryFocusVisible(element: HTMLElement | null | undefined): boolean {
+  if (!element || !element.isConnected) return false;
+  if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+  const style = getComputedStyle(element);
+  if (
+    style.display === 'none' ||
+    style.visibility === 'hidden' ||
+    style.visibility === 'collapse'
+  ) {
+    return false;
+  }
+  if (element.getClientRects().length === 0) return false;
+  const rect = element.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  element.focus();
+  return document.activeElement === element;
+}
+function focusVerificationRecoveryTarget() {
+  if (!submit.disabled && tryFocusVisible(submit)) return;
+  const widgetControls = turnstileSlot.querySelectorAll<HTMLElement>(
+    'iframe, button:not(:disabled), [href], input:not([type="hidden"]):not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+  );
+  for (const control of widgetControls) {
+    if (tryFocusVisible(control)) return;
+  }
+  if (retryButton && !retryButton.disabled && tryFocusVisible(retryButton)) return;
+  const lastField = form.elements.namedItem('message') as HTMLTextAreaElement | null;
+  if (lastField && !lastField.disabled) tryFocusVisible(lastField);
+}
+function removeWidget() {
+  if (widget !== undefined) {
+    try {
+      globals.turnstile?.remove?.(widget);
+    } catch {
+      /* Best-effort cleanup before re-rendering. */
+    }
+    widget = undefined;
+  }
+  turnstileSlot.replaceChildren();
+}
 function resetVerification() {
   token = '';
   verificationState = siteKey ? 'pending' : 'unavailable';
@@ -105,6 +188,7 @@ function resetVerification() {
     } catch {
       verificationState = 'unavailable';
       verificationNote(copy.turnstile.unavailable, 'error');
+      setRecoveryVisible(true);
     }
   }
   syncButton();
@@ -215,71 +299,204 @@ for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-li
     }
   });
 }
-function renderWidget() {
+function renderWidget(currentAttempt: number, handoffFocus = false) {
+  if (currentAttempt !== attemptId) return;
+  clearTurnstileTimers();
+  let pendingFocusHandoff = handoffFocus;
+  const consumeFocusHandoff = (hadLocalFocus = false) => {
+    const shouldMove = pendingFocusHandoff || hadLocalFocus;
+    pendingFocusHandoff = false;
+    return shouldMove;
+  };
   if (!globals.turnstile) {
+    token = '';
     verificationState = 'unavailable';
     verificationNote(copy.turnstile.loadFailed, 'error');
+    setRecoveryVisible(true);
     syncButton();
+    if (consumeFocusHandoff()) verification.focus();
     return;
   }
+  let lifecycleReceived = false;
   try {
-    const slot = form.querySelector<HTMLElement>('[data-turnstile]')!;
-    widget = globals.turnstile.render(slot, {
+    removeWidget();
+    widget = globals.turnstile.render(turnstileSlot, {
       sitekey: siteKey,
       // The fixed 300px "normal" widget overflows narrow phones (WCAG 1.4.10).
-      ...(slot.clientWidth < 300 ? { size: 'compact' } : {}),
+      ...(turnstileSlot.clientWidth < 300 ? { size: 'compact' } : {}),
       action: 'product_inquiry',
       language: form.dataset.locale,
       callback: (value: string) => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = value;
         verificationState = 'ready';
+        const hadRecoveryFocus = setRecoveryVisible(false);
+        const hadFocus = consumeFocusHandoff(
+          hadRecoveryFocus || document.activeElement === verification,
+        );
         verificationNote('');
         syncButton();
+        if (hadFocus) focusVerificationRecoveryTarget();
+      },
+      'before-interactive-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
+        if (!token) verificationState = 'pending';
+        const hadRecoveryFocus = setRecoveryVisible(false);
+        syncButton();
+        if (
+          verification.dataset.tone === 'error' ||
+          verification.textContent === copy.turnstile.loading
+        ) {
+          const hadFocus = consumeFocusHandoff(
+            hadRecoveryFocus || document.activeElement === verification,
+          );
+          verificationNote('');
+          if (hadFocus) focusVerificationRecoveryTarget();
+        } else if (consumeFocusHandoff(hadRecoveryFocus)) {
+          if (verification.textContent) verification.focus();
+          else focusVerificationRecoveryTarget();
+        }
       },
       'expired-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = '';
+<<<<<<< HEAD
         verificationState = 'expired';
+=======
+        const hadRecoveryFocus = setRecoveryVisible(false);
+        const hadFocus = consumeFocusHandoff(hadRecoveryFocus);
+>>>>>>> 916c4be542b24749d729a4d9f470efaf88ebb943
         verificationNote(copy.turnstile.expired, 'warning');
         syncButton();
+        if (hadFocus) verification.focus();
       },
       'error-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = '';
         verificationState = 'unavailable';
         verificationNote(copy.turnstile.unavailable, 'error');
+        setRecoveryVisible(true);
         syncButton();
+        if (consumeFocusHandoff()) verification.focus();
       },
       'timeout-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = '';
         verificationState = 'expired';
+        const hadRecoveryFocus = setRecoveryVisible(false);
+        const hadFocus = consumeFocusHandoff(hadRecoveryFocus);
         verificationNote(copy.turnstile.expired, 'warning');
         syncButton();
+        if (hadFocus) verification.focus();
       },
     });
-    if (!token) verificationState = 'pending';
-    // The widget is on screen and prompts for itself; only failures need words here.
-    if (verification.textContent === copy.turnstile.loading) verificationNote('');
-    syncButton();
+    if (!lifecycleReceived) {
+      if (!token) verificationState = 'pending';
+      // The widget is on screen and prompts for itself; only failures need words here.
+      if (
+        verification.textContent === copy.turnstile.loading ||
+        verification.dataset.tone === 'error'
+      ) {
+        const hadFocus = consumeFocusHandoff(document.activeElement === verification);
+        verificationNote('');
+        if (hadFocus) focusVerificationRecoveryTarget();
+      } else if (consumeFocusHandoff()) {
+        if (verification.textContent) verification.focus();
+        else focusVerificationRecoveryTarget();
+      }
+      syncButton();
+      readyTimer = setTimeout(() => {
+        if (currentAttempt !== attemptId || lifecycleReceived) return;
+        readyTimer = undefined;
+        token = '';
+        verificationState = 'unavailable';
+        verificationNote(copy.turnstile.unavailable, 'error');
+        setRecoveryVisible(true);
+        syncButton();
+      }, TURNSTILE_READY_TIMEOUT_MS);
+    }
   } catch {
+    clearTurnstileTimers();
+    token = '';
     verificationState = 'unavailable';
     verificationNote(copy.turnstile.unavailable, 'error');
+    setRecoveryVisible(true);
     syncButton();
+    if (consumeFocusHandoff()) verification.focus();
   }
 }
-if (!siteKey) verificationNote(copy.turnstile.unavailable, 'error');
-else {
+function startVerificationAttempt() {
+  attemptId += 1;
+  const currentAttempt = attemptId;
+  clearTurnstileTimers();
+  token = '';
+  verificationState = 'loading';
+  removeWidget();
+  setRecoveryVisible(false);
   verificationNote(copy.turnstile.loading);
+  syncButton();
+  if (globals.turnstile) {
+    renderWidget(currentAttempt);
+    return;
+  }
+  activeScript?.remove();
+  activeScript = undefined;
   const script = document.createElement('script');
-  script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  script.src =
+    currentAttempt === 1
+      ? TURNSTILE_SCRIPT_SRC
+      : `${TURNSTILE_SCRIPT_SRC}&retry=${currentAttempt - 1}`;
   script.async = true;
   script.defer = true;
-  script.addEventListener('load', renderWidget);
-  script.addEventListener('error', () => {
+  activeScript = script;
+  loadTimer = setTimeout(() => {
+    if (currentAttempt !== attemptId) return;
+    loadTimer = undefined;
+    token = '';
     verificationState = 'unavailable';
     verificationNote(copy.turnstile.loadFailed, 'error');
+    setRecoveryVisible(true);
+    syncButton();
+  }, TURNSTILE_LOAD_TIMEOUT_MS);
+  script.addEventListener('load', () => {
+    if (currentAttempt !== attemptId) return;
+    clearTurnstileTimers();
+    const hadRecoveryFocus = setRecoveryVisible(false);
+    renderWidget(currentAttempt, hadRecoveryFocus);
+  });
+  script.addEventListener('error', () => {
+    if (currentAttempt !== attemptId) return;
+    clearTurnstileTimers();
+    token = '';
+    verificationState = 'unavailable';
+    verificationNote(copy.turnstile.loadFailed, 'error');
+    setRecoveryVisible(true);
     syncButton();
   });
   document.head.append(script);
 }
+retryButton?.addEventListener('click', () => {
+  if (pending || !siteKey) return;
+  const returnFocus = document.activeElement === retryButton;
+  startVerificationAttempt();
+  if (!returnFocus) return;
+  if (verification.textContent) verification.focus();
+  else focusVerificationRecoveryTarget();
+});
+if (!siteKey) {
+  verificationNote(copy.turnstile.unavailable, 'error');
+  setRecoveryVisible(false, true);
+} else startVerificationAttempt();
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (pending || Date.now() < cooldownUntil) return;
@@ -357,7 +574,7 @@ form.addEventListener('submit', async (event) => {
         } catch {
           /* Never render unrecognized server messages. */
         }
-        if (!recognized) report(copy.unknown, 'error');
+        if (!recognized) report(unknownMessage, 'error');
       } else if (result.error.message === 'RATE_LIMIT_EXCEEDED') {
         cooldownUntil = Date.now() + 60_000;
         report(copy.errors.rateLimitSummary, 'error');
@@ -373,7 +590,7 @@ form.addEventListener('submit', async (event) => {
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')
         report(copy.errors.fieldSummary, 'error');
-      else report(copy.unknown, 'error');
+      else report(unknownMessage, 'error');
     } else if (
       result.data?.success === true &&
       typeof result.data.referenceId === 'string' &&
@@ -384,9 +601,9 @@ form.addEventListener('submit', async (event) => {
       updateMessageCounter();
       clearDraft();
       document.dispatchEvent(new Event('inquiry:accepted'));
-    } else report(copy.unknown, 'error');
+    } else report(unknownMessage, 'error');
   } catch {
-    report(copy.unknown, 'error');
+    report(unknownMessage, 'error');
   } finally {
     if (timer) clearTimeout(timer);
     pending = false;

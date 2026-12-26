@@ -3871,3 +3871,698 @@ test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear
     await expect(helper).toHaveText('');
   }
 });
+
+test('hanging Turnstile script times out cleanly, preserves drafts without storage, and recovers via keyboard retry', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const context = await browser.newContext({ baseURL });
+    const page = await context.newPage();
+    await installColorProbe(page);
+    await page.addInitScript(() => {
+      const denied = () => {
+        throw new DOMException('Storage disabled', 'SecurityError');
+      };
+      Object.defineProperty(window, 'sessionStorage', {
+        configurable: true,
+        value: {
+          getItem: denied,
+          setItem: denied,
+          removeItem: denied,
+          clear: denied,
+          key: () => null,
+          length: 0,
+        },
+      });
+    });
+    await page.clock.install();
+    let scriptRequests = 0;
+    let shouldHang = true;
+    await page.route(`${turnstileUrl}*`, async (route) => {
+      scriptRequests += 1;
+      if (shouldHang) return;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+    let inquiryRequests = 0;
+    await page.route('**/_actions/inquiry', async (route) => {
+      inquiryRequests += 1;
+      await route.continue();
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await page.getByLabel(f.fullName, { exact: true }).fill('Alice Buyer');
+    await page.getByLabel(f.email, { exact: true }).fill('buyer@example.test');
+    await page.getByLabel(messageLabel(site, locale), { exact: true }).fill('Need 200 valves');
+
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+    await expect(status).toHaveText(f.turnstile.loading);
+    await expect(retry).toBeHidden();
+    await expect(submit).toBeDisabled();
+
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    expect(await status.evaluate((note) => window.rgba(getComputedStyle(note).color).join())).toBe(
+      await tokenColor(page, '--error-foreground'),
+    );
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    const email = site.site.contact.email;
+    if (email) {
+      const fallback = page.locator('[data-turnstile-fallback]');
+      await expect(fallback).toBeVisible();
+      await expect(fallback.getByRole('link', { name: email, exact: true })).toHaveAttribute(
+        'href',
+        `mailto:${email}`,
+      );
+    } else {
+      await expect(page.locator('[data-turnstile-fallback]')).toHaveCount(0);
+      await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
+      await expect(status).not.toContainText(/email us at the address on this page/i);
+      await expect(status).not.toContainText(/dirección de correo de esta página/i);
+    }
+
+    // Attempting submission without a token must never invoke the inquiry Action.
+    await page.locator('[data-inquiry-form]').dispatchEvent('submit');
+    expect(inquiryRequests).toBe(0);
+    expect(scriptRequests).toBe(1);
+
+    // Activate manual retry via keyboard after network recovers.
+    shouldHang = false;
+    await retry.focus();
+    await expect(retry).toBeFocused();
+    await page.keyboard.press('Enter');
+
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+    await expect(submit).toBeEnabled();
+    await expect(submit).toBeFocused();
+    expect(scriptRequests).toBe(2);
+
+    // All typed draft fields survive in-page retry even with sessionStorage blocked.
+    await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Alice Buyer');
+    await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('buyer@example.test');
+    await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue(
+      'Need 200 valves',
+    );
+
+    await submit.click();
+    await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+    expect(inquiryRequests).toBe(1);
+    await context.close();
+  }
+});
+
+test('late Turnstile script load after timeout auto-recovers before manual retry', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  await page.clock.install();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, async (route) => {
+    await held;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: widgetScript,
+    });
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.loadFailed);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Original script arrives late before the user clicks retry: auto-recover cleanly.
+  release();
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(submit).toBeEnabled();
+});
+
+test('silent Turnstile mount times out without blank lock, cancels watchdog on interactive callback, and auto-recovers on late token', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: pendingWidgetScript,
+    }),
+  );
+
+  // Part A: normal interactive challenge fires before-interactive-callback -> watchdog cancels.
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+  await page.evaluate(() =>
+    (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+      'before-interactive-callback'
+    ]!(),
+  );
+  await page.clock.fastForward(15_000);
+  await expect(status).toHaveText('');
+  await expect(retry).toBeHidden();
+  await expect(submit).toBeDisabled();
+
+  // Part B: silent mount with no callbacks -> times out to error + retry, then recovers on late callback.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+  await expect(status).toHaveText('');
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  await page.evaluate(() =>
+    (window as unknown as { __turnstileOptions: Record<string, (token: string) => void> })
+      .__turnstileOptions.callback!('fixture-token'),
+  );
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(submit).toBeEnabled();
+});
+
+test('manual Turnstile retry isolates stale callbacks and prevents duplicate widgets or submissions', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  const multiAttemptWidgetScript = `window.__turnstileAttempts=[];window.turnstile={render(el,options){window.__turnstileAttempts.push(options);el.style.display='block';el.style.width='300px';const button=document.createElement('button');button.type='button';button.textContent='[Test] Widget '+window.__turnstileAttempts.length;el.append(button);return 'widget-'+window.__turnstileAttempts.length;},reset(){},remove(){}};`;
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: multiAttemptWidgetScript,
+    }),
+  );
+  let inquiryRequests = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    inquiryRequests += 1;
+    await route.continue();
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __turnstileAttempts?: unknown[] }).__turnstileAttempts?.length ??
+          0,
+      ),
+    )
+    .toBe(1);
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+
+  await retry.click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __turnstileAttempts?: unknown[] }).__turnstileAttempts?.length ??
+          0,
+      ),
+    )
+    .toBe(2);
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(retry).toBeHidden();
+
+  // Stale callbacks from attempt 1 must be ignored completely.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[0]!.callback!('stale-token');
+    attempts[0]!['error-callback']!();
+  });
+  await expect(submit).toBeDisabled();
+  await expect(retry).toBeHidden();
+
+  // Current attempt 2 callback unlocks submit cleanly.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[1]!.callback!('fixture-token');
+  });
+  await expect(submit).toBeEnabled();
+  await page.getByLabel(f.fullName, { exact: true }).fill('Alice Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('buyer@example.test');
+  await submit.click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  expect(inquiryRequests).toBe(1);
+});
+
+test('no-JS keeps Turnstile retry control hidden', async ({ browser, baseURL, site }) => {
+  const locale = homeLocale(site);
+  const context = await browser.newContext({ javaScriptEnabled: false, baseURL });
+  const page = await context.newPage();
+  await page.goto(contactPath(site, locale));
+  await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
+  await expect(page.locator('[data-turnstile-recovery]')).toBeHidden();
+  await context.close();
+});
+
+test('keyboard Turnstile retry keeps visible focus across loading, re-failure, success, and forced-colors without stealing focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+
+  const assertVisibleFocus = async (
+    target: ReturnType<typeof page.locator>,
+    forcedColors: 'none' | 'active',
+  ) => {
+    await expect(target).toBeFocused();
+    const state = await target.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth),
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    expect(state.focusVisible).toBe(true);
+    expect(state.outlineStyle).not.toBe('none');
+    expect(state.outlineWidth).toBeGreaterThanOrEqual(forcedColors === 'active' ? 3 : 2);
+    expect(state.width).toBeGreaterThan(0);
+    expect(state.height).toBeGreaterThan(0);
+  };
+
+  for (const forcedColors of ['none', 'active'] as const) {
+    await page.emulateMedia({ forcedColors });
+    let nextMode: 'error' | 'hold-then-error' | 'hold-then-ok' = 'error';
+    let releaseHeld: (() => void) | undefined;
+
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      const mode = nextMode;
+      if (mode === 'error') {
+        await route.abort('failed');
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        releaseHeld = resolve;
+      });
+      if (mode === 'hold-then-error') {
+        await route.abort('failed');
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/javascript',
+          body: widgetScript,
+        });
+      }
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+
+    const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const fullNameField = page.getByLabel(f.fullName, { exact: true });
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+
+    // Reach retry button via keyboard Tab from the preceding field.
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    // 1) Loading state -> re-failure state -> next Tab returns to retry button.
+    nextMode = 'hold-then-error';
+    await page.keyboard.press('Enter');
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+
+    releaseHeld?.();
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+    await assertVisibleFocus(status, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    // 2) Loading state -> next Tab reaches privacy link, and user-moved focus is NOT stolen on success.
+    nextMode = 'hold-then-ok';
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    await fullNameField.focus();
+    await expect(fullNameField).toBeFocused();
+    releaseHeld?.();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await expect(fullNameField).toBeFocused();
+
+    // 3) Success while status still holds focus -> focus moves to enabled submit, next Tab reaches privacy link.
+    nextMode = 'error';
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    nextMode = 'hold-then-ok';
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+
+    releaseHeld?.();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+  }
+});
+
+test('late Turnstile auto-recovery preserves visible focus without trapping on hidden inputs or stealing external focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  const hiddenInputWidgetScript = `window.turnstile={render(el,options){window.__turnstileOptions=options;el.style.display='block';el.style.width=options.size==='compact'?'150px':'300px';const hiddenInput=document.createElement('input');hiddenInput.type='hidden';hiddenInput.name='cf-turnstile-response';hiddenInput.value='';const invisibleButton=document.createElement('button');invisibleButton.type='button';invisibleButton.style.display='none';invisibleButton.textContent='Hidden';el.append(hiddenInput,invisibleButton);return 'fixture-widget';},reset(){}};`;
+
+  const assertVisibleFocus = async (
+    target: ReturnType<typeof page.locator>,
+    forcedColors: 'none' | 'active',
+  ) => {
+    await expect(target).toBeFocused();
+    const state = await target.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        isBody: document.activeElement === document.body,
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth),
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    expect(state.isBody).toBe(false);
+    expect(state.focusVisible).toBe(true);
+    expect(state.outlineStyle).not.toBe('none');
+    expect(state.outlineWidth).toBeGreaterThanOrEqual(forcedColors === 'active' ? 3 : 2);
+    expect(state.width).toBeGreaterThan(0);
+    expect(state.height).toBeGreaterThan(0);
+  };
+
+  await page.clock.install();
+
+  for (const forcedColors of ['none', 'active'] as const) {
+    await page.emulateMedia({ forcedColors });
+
+    // 1) Initial script timeout -> user Tabs to retry without pressing Enter -> late script load recovers.
+    let releaseScript!: () => void;
+    let heldScript = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      await heldScript;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+
+    const fullNameField = page.getByLabel(f.fullName, { exact: true });
+    const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    releaseScript();
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 2) Post-mount silent timeout -> user Tabs to retry without pressing Enter -> late callback recovers.
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: pendingWidgetScript,
+      }),
+    );
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.unavailable);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, (token: string) => void> })
+        .__turnstileOptions.callback!('fixture-token'),
+    );
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 3) Hidden <input type="hidden" name="cf-turnstile-response"> in widget slot does not trap focus.
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: hiddenInputWidgetScript,
+      }),
+    );
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.unavailable);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'before-interactive-callback'
+      ]!(),
+    );
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeDisabled();
+    await assertVisibleFocus(messageField, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 4) Non-stealing: if user moves focus away from retry before late recovery fires, keep their focus.
+    heldScript = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      await heldScript;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+    await fullNameField.focus();
+    await expect(fullNameField).toBeFocused();
+
+    releaseScript();
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await expect(fullNameField).toBeFocused();
+  }
+});
+
+test('synchronous Turnstile error-callback inside render() preserves error message, retry UI, and focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  const syncErrorWidgetScript = `window.turnstile={render(el,options){window.__syncRenderCalls=(window.__syncRenderCalls||0)+1;if(window.__syncRenderCalls<=2){options['error-callback']?.();return 'sync-error-widget';}el.style.display='block';el.style.width=options.size==='compact'?'150px':'300px';options.callback('fixture-token');return 'recovered-widget';},reset(){},remove(){}};`;
+
+  await page.clock.install();
+
+  // 1) Initial load + manual keyboard retry with synchronous error-callback inside render().
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: syncErrorWidgetScript,
+    }),
+  );
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Keyboard retry triggers a second synchronous error-callback: message stays intact and focused.
+  await messageField.focus();
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(status).toBeFocused();
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Next retry succeeds normally and unlocks submission.
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(submit).toBeEnabled();
+  await expect(submit).toBeFocused();
+
+  // 2) Late script load while retry holds focus (without Enter) firing synchronous error-callback.
+  let releaseScript!: () => void;
+  const heldScript = new Promise<void>((resolve) => {
+    releaseScript = resolve;
+  });
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, async (route) => {
+    await heldScript;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: `window.turnstile={render(_el,options){options['error-callback']?.();return 'late-sync-error';},reset(){},remove(){}};`,
+    });
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.loadFailed);
+  await expect(retry).toBeVisible();
+
+  await messageField.focus();
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+
+  releaseScript();
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(status).toBeFocused();
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+});

@@ -115,8 +115,9 @@
       "contactAriaLabel": "Contact inquiry",
       "turnstile": {
         "loading": "Loading security check…",
-        "unavailable": "Security verification is temporarily unavailable. Try again in a few minutes, or email us at the address on this page.",
-        "loadFailed": "Security check did not load. Reload the page, or email us at the address on this page.",
+        "unavailable": "Security verification is temporarily unavailable. Retry loading the security check or try again in a few minutes.",
+        "loadFailed": "Security check did not load. Retry loading the security check or reload the page.",
+        "retry": "Retry security check",
         "expired": "Security verification expired. Please complete it again.",
         "rescueAfterEmail": "Include your requirement and contact details."
       },
@@ -141,7 +142,8 @@
         "rateLimitReady": "You can send your inquiry again now."
       },
       "website": "Website",
-      "unknown": "We could not confirm the result. Your inquiry may have been received. Your details are kept below; retrying may create a duplicate. You can retry with a new verification, or if you don't hear back, email us at the address on this page.",
+      "unknown": "We could not confirm the result. Your inquiry may have been received. Your details are kept below; retrying may create a duplicate. You can retry with a new verification.",
+      "unknownEmailSuffix": "If you don't hear back, email us at the address on this page.",
       "localePending": "Wait for the inquiry result before switching language.",
       "localeStorageUnavailable": "Your browser cannot preserve this draft across a language change. Copy or clear your details before switching."
     }
