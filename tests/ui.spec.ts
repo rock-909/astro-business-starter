@@ -3616,6 +3616,8 @@ test('plus-prefixed email is rejected locally with zero POSTs, keeps its error o
 
 test('server-rejected email sends POST, keeps its error on unedited blur, clears on edit, and succeeds on manual re-submit', async ({
   page,
+  request,
+  controlURL,
   site,
 }) => {
   const locale = secondLocale(site) ?? homeLocale(site);
@@ -3631,15 +3633,11 @@ test('server-rejected email sends POST, keeps its error on unedited blur, clears
     }
     inquiryPosts += 1;
     if (inquiryPosts === 1) {
-      await route.fulfill({
-        status: 400,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          type: 'AstroActionError',
-          code: 'BAD_REQUEST',
-          status: 400,
-          message: JSON.stringify({ code: 'INQUIRY_VALIDATION_FAILED', fields: ['email'] }),
-        }),
+      // Forward to the real local Astro Action / workerd, altering only the outgoing email to
+      // trigger genuine server-side validation rejection without synthesizing any response.
+      const payload = route.request().postDataJSON() as Record<string, unknown>;
+      await route.continue({
+        postData: JSON.stringify({ ...payload, email: '+buyer@example.test' }),
       });
       return;
     }
@@ -3649,13 +3647,36 @@ test('server-rejected email sends POST, keeps its error on unedited blur, clears
   await dismissConsent(page, site);
   await page.getByLabel(f.fullName, { exact: true }).fill('Valid Buyer');
   await email.fill('rejected@example.test');
+  const firstActionResponse = page.waitForResponse(
+    (response) =>
+      response.url().includes('/_actions/inquiry') && response.request().method() === 'POST',
+  );
   await submit.click();
+  const rejectionResponse = await firstActionResponse;
+  expect(rejectionResponse.status()).toBe(400);
+  const rejectionBody = (await rejectionResponse.json()) as {
+    type?: string;
+    code?: string;
+    message?: string;
+  };
+  expect(rejectionBody.type).toBe('AstroActionError');
+  expect(rejectionBody.code).toBe('BAD_REQUEST');
+  expect(JSON.parse(rejectionBody.message ?? '')).toEqual({
+    code: 'INQUIRY_VALIDATION_FAILED',
+    fields: ['email'],
+  });
   await expect(email).toHaveAttribute('aria-invalid', 'true');
   await expect(emailError).toBeVisible();
   await expect(emailError).toHaveText(f.errors.email.invalid);
   await expect(email).toBeFocused();
   await expect(page.locator('[data-form-status]')).toContainText(f.errors.fieldSummary);
   expect(inquiryPosts).toBe(1);
+  const { calls: callsAfterReject } = await (await request.get(controlURL)).json();
+  expect(
+    callsAfterReject.filter((call: { url: string }) =>
+      /api\.(resend|airtable)\.com/.test(call.url),
+    ),
+  ).toHaveLength(0);
 
   // Tabbing away without editing preserves the server-rejected field error.
   await email.press('Tab');

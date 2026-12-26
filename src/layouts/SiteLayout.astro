@@ -41,7 +41,8 @@ const otherLocales: Locale[] = locales.filter((language) => language !== locale)
 const navPages = (place: 'main' | 'support') =>
   pages.filter((item) => 'nav' in item && item.nav === place);
 const navLabel = (key: PageKey, labels: Partial<Record<string, string>>) =>
-  labels[key] ?? (key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title);
+  labels[key]?.trim() ||
+  (key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title);
 // Brand names for the configured social keys; they are the same in every language.
 const socialNames = { linkedin: 'LinkedIn', twitter: 'X' } satisfies Record<
   keyof typeof site.social,

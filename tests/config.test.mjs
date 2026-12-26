@@ -2225,8 +2225,10 @@ test('custom footer navigation and support labels are preserved, fall back when 
       'fixture-main': { title: 'Our workshop', label: 'About us' },
       'fixture-support': { title: 'Shipping & Delivery', label: 'Shipping' },
     };
+    const localeTitle = (locale, key) => `${customPages[key].title} (${locale})`;
     for (const locale of fixtureLocales) {
-      for (const [key, { title }] of Object.entries(customPages)) {
+      for (const key of Object.keys(customPages)) {
+        const title = localeTitle(locale, key);
         writeFileSync(
           join(fixture, `src/content/${locale}/${key}.ts`),
           `export default ${JSON.stringify({
@@ -2295,7 +2297,7 @@ test('custom footer navigation and support labels are preserved, fall back when 
       );
     }
 
-    // 2. Omitting custom labels falls back to each page's metadata.title in actual footer HTML.
+    // 2. Omitting custom labels falls back to each locale's metadata.title in actual footer HTML.
     for (const locale of fixtureLocales) {
       const msgFile = join(fixture, `src/content/${locale}/messages.json`);
       const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
@@ -2309,17 +2311,47 @@ test('custom footer navigation and support labels are preserved, fall back when 
       const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
       assert.equal(
         footerLinkLabel(html, pathFor(locale, 'fixture-main')),
-        customPages['fixture-main'].title,
+        localeTitle(locale, 'fixture-main'),
         `${locale} main fallback to metadata.title`,
       );
       assert.equal(
         footerLinkLabel(html, pathFor(locale, 'fixture-support')),
-        customPages['fixture-support'].title,
+        localeTitle(locale, 'fixture-support'),
         `${locale} support fallback to metadata.title`,
       );
     }
 
-    // 3. Non-string custom footer labels are rejected by src/site.ts loading.
+    // 3. Empty and whitespace-only custom labels in both sections fall back to each locale's
+    // metadata.title rather than rendering an empty focusable link.
+    for (const [kind, blankValue] of [
+      ['empty', ''],
+      ['whitespace-only', '   '],
+    ]) {
+      for (const locale of fixtureLocales) {
+        const msgFile = join(fixture, `src/content/${locale}/messages.json`);
+        const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
+        msgs.footer.sections.navigation['fixture-main'] = blankValue;
+        msgs.footer.sections.support['fixture-support'] = blankValue;
+        writeFileSync(msgFile, JSON.stringify(msgs));
+      }
+      buildFixture();
+      for (const locale of fixtureLocales) {
+        const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
+        const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
+        assert.equal(
+          footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+          localeTitle(locale, 'fixture-main'),
+          `${locale} main ${kind} label falls back to metadata.title`,
+        );
+        assert.equal(
+          footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+          localeTitle(locale, 'fixture-support'),
+          `${locale} support ${kind} label falls back to metadata.title`,
+        );
+      }
+    }
+
+    // 4. Non-string custom footer labels are rejected by src/site.ts loading.
     for (const [section, key] of [
       ['navigation', 'fixture-main'],
       ['support', 'fixture-support'],
