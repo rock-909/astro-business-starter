@@ -4237,6 +4237,8 @@ test('secondary mobile touch targets meet 40-44px hit areas with spacing and ali
   }
 
   await context.close();
+});
+
 test('inquiry fields validate inline on blur and clear errors immediately on valid input', async ({
   page,
   site,

@@ -1924,6 +1924,8 @@ export function unlocalizedPath(pathname: string): string {
       assert.equal(callerMenus.products.label, 'Products');
     },
   );
+});
+
 // Frozen independent copy ensures unknown-outcome email selection stays tested even if
 // a derived checkout sets identical or overlapping unknown / unknownNoEmail strings.
 test('inquiry form selects unknownNoEmail only when contact email is unset, and unknown when configured', async () => {
@@ -1989,6 +1991,9 @@ test('inquiry form selects unknownNoEmail only when contact email is unset, and 
     } finally {
       rmSync(fixture, { recursive: true, force: true });
     }
+  }
+});
+
 test('brandAssets.logo.invertInDark is optional boolean and controls header data-invert-in-dark attribute', () => {
   const baseLogo = { status: 'ready', horizontal: '/brand/logo.svg', width: 160, height: 40 };
   const withLogo = (logo) => ({

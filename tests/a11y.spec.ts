@@ -283,7 +283,7 @@ for (const theme of themes) {
   test.describe(`control borders and non-text contrast, ${theme} theme`, () => {
     test.use({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
     test.beforeEach(async ({ page }) => {
-      if (theme === 'dark') await page.addInitScript(() => localStorage.setItem('theme', 'dark'));
+      await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
     });
 
     test('--control-border meets >= 3:1 contrast on all surfaces and scales in prefers-contrast', async ({
@@ -387,7 +387,7 @@ for (const theme of themes) {
         expect(expanded.chevronRotate).toBe('180deg');
       }).toPass();
 
-      // Theme switcher uses real CSS borders, no ring box-shadow, and keeps 24x24 buttons.
+      // Theme switcher uses real CSS borders, no ring box-shadow, and keeps 40x40 buttons.
       const switcher = page.locator('.theme-switcher');
       const switcherStyles = await switcher.evaluate((el) => {
         const s = getComputedStyle(el);
@@ -420,8 +420,8 @@ for (const theme of themes) {
       );
       expect(await measureContrast(page, switcherStyles.borderColor, bg)).toBeGreaterThanOrEqual(3);
       for (const b of switcherStyles.buttons) {
-        expect(b.width).toBe(24);
-        expect(b.height).toBe(24);
+        expect(b.width).toBe(40);
+        expect(b.height).toBe(40);
         expect(b.borderWidth).toBe('1px');
         expect(b.borderStyle).toBe('solid');
         if (b.pressed === 'true') {
