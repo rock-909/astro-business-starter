@@ -16,6 +16,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import { stringify as stringifyYaml } from 'yaml';
 import ts from 'typescript';
 
 export const derivedRoot = 'dist/derived-site';
@@ -255,6 +256,9 @@ const setPath = (object, path, value) => {
   parent[keys.at(-1)] = value;
 };
 
+const markdownPage = (metadata, content) =>
+  `---\n${stringifyYaml(metadata).trimEnd()}\n---\n\n${content}\n`;
+
 // Recreates the fixture source tree from the current checkout; its build lands in
 // `${derivedRoot}/dist`.
 export function writeDerivedSite(repo = '.') {
@@ -333,6 +337,10 @@ export function writeDerivedSite(repo = '.') {
   const root = resolve(repo, derivedRoot);
   rmSync(root, { recursive: true, force: true });
   const removedContentDir = removedLocale ? resolve(repo, 'src/content', removedLocale) : null;
+  const removedPagesDir = removedLocale ? resolve(repo, 'src/content/pages', removedLocale) : null;
+  const removedArticlesDir = removedLocale
+    ? resolve(repo, 'src/content/articles', removedLocale)
+    : null;
   for (const name of [
     'src',
     'public',
@@ -345,6 +353,8 @@ export function writeDerivedSite(repo = '.') {
       recursive: true,
       filter: (source) =>
         source !== removedContentDir &&
+        source !== removedPagesDir &&
+        source !== removedArticlesDir &&
         (name !== 'public' ||
           !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
     });
@@ -353,9 +363,12 @@ export function writeDerivedSite(repo = '.') {
     rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
   if (!existingAboutPage) {
     for (const locale of keptLocales) {
-      const file = join(root, `src/content/${locale}/${aboutPageKey}.ts`);
-      if (!existsSync(file))
-        writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
+      const file = join(root, `src/content/pages/${locale}/${aboutPageKey}.md`);
+      const mdxFile = join(root, `src/content/pages/${locale}/${aboutPageKey}.mdx`);
+      if (!existsSync(file) && !existsSync(mdxFile)) {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, markdownPage(aboutPage.metadata, aboutPage.content));
+      }
     }
   }
   const identity = createIdentity(keptLocales);
@@ -385,23 +398,34 @@ export function writeDerivedSite(repo = '.') {
     messages.navigation.menus = { ...existingMenus, [fixtureMenu.key]: menuLabels };
     writeFileSync(file, JSON.stringify(messages, null, 2));
     if (locale in copy) {
-      for (const [page, title] of Object.entries(copy[locale].pages))
+      for (const [page, title] of Object.entries(copy[locale].pages)) {
+        for (const ext of ['md', 'mdx']) {
+          rmSync(join(root, `src/content/pages/${locale}/${page}.${ext}`), { force: true });
+        }
+        const pageFile = join(root, `src/content/pages/${locale}/${page}.md`);
+        mkdirSync(dirname(pageFile), { recursive: true });
         writeFileSync(
-          join(root, `src/content/${locale}/${page}.ts`),
-          `export default ${JSON.stringify(
+          pageFile,
+          markdownPage(
             {
-              metadata: {
-                title,
-                description: `${identity.name} ${page} page.`,
-                updatedAt: '2026-10-01',
-                seo: { title, description: `${title} — ${identity.name}` },
-              },
-              content: `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
+              title,
+              description: `${identity.name} ${page} page.`,
+              updatedAt: '2026-10-01',
+              seo: { title, description: `${title} — ${identity.name}` },
             },
-            null,
-            2,
-          )};\n`,
+            `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
+          ),
         );
+      }
+    }
+  }
+  // Publish a frozen derived-site article with a custom slug while template drafts stay unpublished.
+  for (const locale of keptLocales) {
+    const fixtureDir = resolve(repo, 'tests/fixtures/articles', locale);
+    if (existsSync(fixtureDir)) {
+      const targetDir = join(root, 'src/content/articles', locale);
+      mkdirSync(targetDir, { recursive: true });
+      cpSync(fixtureDir, targetDir, { recursive: true });
     }
   }
   return root;

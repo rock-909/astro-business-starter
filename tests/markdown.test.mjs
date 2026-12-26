@@ -11,8 +11,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { createServer } from 'vite';
+import { dirname, join, resolve } from 'node:path';
+import { stringify as stringifyYaml } from 'yaml';
 import { loadSite, testBuildEnv } from './site-config.mjs';
 
 const decodeHtml = (text) =>
@@ -24,43 +24,10 @@ const decodeHtml = (text) =>
     .replace(/&#39;/g, "'");
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const markdownPage = (metadata, content) =>
+  `---\n${stringifyYaml(metadata).trimEnd()}\n---\n\n${content}\n`;
 
-async function loadParser() {
-  const server = await createServer({
-    root: process.cwd(),
-    server: { middlewareMode: true },
-    appType: 'custom',
-    logLevel: 'silent',
-  });
-  try {
-    return await server.ssrLoadModule('/src/components/content/static-markdown-blocks.ts');
-  } finally {
-    await server.close();
-  }
-}
-
-test('parseStaticMarkdownBlocks preserves raw bold syntax for InlineMarkdown', async () => {
-  const { parseStaticMarkdownBlocks } = await loadParser();
-  const blocks = parseStaticMarkdownBlocks(
-    [
-      '## Overview',
-      '',
-      '**Important notice**',
-      '',
-      '**Note:** review our **privacy policy**',
-      '',
-      '****',
-    ].join('\n'),
-  );
-  assert.deepEqual(blocks, [
-    { kind: 'heading', level: 'h2', displayText: 'Overview', id: 'overview' },
-    { kind: 'paragraph', text: '**Important notice**' },
-    { kind: 'paragraph', text: '**Note:** review our **privacy policy**' },
-    { kind: 'paragraph', text: '****' },
-  ]);
-});
-
-test('rendered static markdown handles multi-bold paragraphs, ****, and external link cues', async () => {
+test('rendered Content Collections markdown handles multi-bold paragraphs, thematic breaks, and external link cues', async () => {
   const checkout = resolve('.');
   const { locales, pages, localizedPath, messages } = await loadSite(checkout);
   const contactPath = pages.find(({ key }) => key === 'contact')?.path ?? '/contact';
@@ -91,12 +58,32 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
     }
     symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
 
+    for (const locale of locales) {
+      const pageFile = join(fixture, `src/content/pages/${locale}/markdown-fixture.md`);
+      mkdirSync(dirname(pageFile), { recursive: true });
+      writeFileSync(
+        pageFile,
+        markdownPage(
+          {
+            title: `Markdown fixture (${locale})`,
+            updatedAt: '2026-10-01',
+            seo: {
+              title: `Markdown fixture (${locale})`,
+              description: 'Markdown fixture page',
+            },
+          },
+          fixtureMarkdown,
+        ),
+      );
+    }
+
     const routeDir = join(fixture, 'src/pages/markdown-fixture');
     mkdirSync(routeDir, { recursive: true });
     writeFileSync(
       join(routeDir, '[locale].astro'),
       [
         '---',
+        "import { getEntry, render } from 'astro:content';",
         "import StaticContent from '../../components/content/StaticContent.astro';",
         "import { locales, type Locale } from '../../site';",
         'export const prerender = true;',
@@ -104,9 +91,11 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
         '  return locales.map((locale) => ({ params: { locale }, props: { locale } }));',
         '}',
         'const { locale } = Astro.props as { locale: Locale };',
-        `const content = ${JSON.stringify(fixtureMarkdown)};`,
+        "const entry = await getEntry('pages', locale + '/markdown-fixture');",
+        "if (!entry) throw new Error('Missing markdown-fixture for ' + locale);",
+        'const { Content, headings } = await render(entry);',
         '---',
-        '<StaticContent content={content} locale={locale} />',
+        '<StaticContent headings={headings} locale={locale}><Content /></StaticContent>',
         '',
       ].join('\n'),
     );
@@ -150,14 +139,14 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
       );
       assert.doesNotMatch(html, /<strong>[^<]*<strong>/, file);
 
-      // Degenerate **** stays plain text instead of producing an empty <strong>.
-      assert.match(html, /<p>\s*\*\*\*\*\s*<\/p>/, file);
+      // Standard CommonMark renders **** as a thematic break, never an empty <strong>.
+      assert.match(html, /<hr\s*\/?>/, file);
       assert.doesNotMatch(html, /<strong>\s*<\/strong>/, file);
 
       // Internal link stays in-tab with localized path, no external arrow, no opensInNewTab, and no trailing space.
       const internal = html.match(
         new RegExp(
-          `<a class="text-link" href="${escapeRegExp(expectedInternalHref)}"[^>]*>([\\s\\S]*?)</a>`,
+          `<a href="${escapeRegExp(expectedInternalHref)}" class="text-link"[^>]*>([\\s\\S]*?)</a>`,
         ),
       );
       assert.ok(internal, `${file} links ${expectedInternalHref}`);

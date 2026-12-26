@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -13,13 +14,16 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { stringify as stringifyYaml } from 'yaml';
 import { createServer } from 'vite';
 import { loadSite, testBuildEnv } from './site-config.mjs';
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normalizeRoutePath = (pathname) =>
   pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+const markdownPage = (metadata, content) =>
+  `---\n${stringifyYaml(metadata).trimEnd()}\n---\n\n${content}\n`;
 
 function collectPublicPaths(dir, prefix = '', out = new Set()) {
   if (!existsSync(dir)) return out;
@@ -57,7 +61,7 @@ function pickUnusedDottedPath(dir, stem, ext, usedPaths, locales, localizedPath)
   return candidate;
 }
 
-async function loadInlineMarkdown() {
+async function loadRehypeContent() {
   const server = await createServer({
     root: process.cwd(),
     server: { middlewareMode: true },
@@ -65,14 +69,14 @@ async function loadInlineMarkdown() {
     logLevel: 'silent',
   });
   try {
-    return await server.ssrLoadModule('/src/components/content/inline-markdown.ts');
+    return await server.ssrLoadModule('/src/lib/rehype-content.ts');
   } finally {
     await server.close();
   }
 }
 
-test('resolveInlineLink distinguishes registered dotted routes from static files and supports #anchors', async () => {
-  const { resolveInlineLink } = await loadInlineMarkdown();
+test('resolveMarkdownHref distinguishes registered dotted routes from static files and supports #anchors', async () => {
+  const { resolveMarkdownHref } = await loadRehypeContent();
   const { locales, defaultLocale, localizedPath } = await loadSite('.');
   const nonDefault = locales.find((locale) => locale !== defaultLocale);
   const registeredPages = [
@@ -84,71 +88,56 @@ test('resolveInlineLink distinguishes registered dotted routes from static files
   ];
 
   // Default locale keeps registered dotted routes unprefixed.
-  assert.deepEqual(resolveInlineLink('/products/sample.v2', defaultLocale, registeredPages), {
-    href: '/products/sample.v2',
-    external: false,
-  });
-  assert.deepEqual(resolveInlineLink('/docs/datasheet.pdf', defaultLocale, registeredPages), {
-    href: '/docs/datasheet.pdf',
-    external: false,
-  });
+  assert.equal(
+    resolveMarkdownHref('/products/sample.v2', defaultLocale, registeredPages),
+    '/products/sample.v2',
+  );
+  assert.equal(
+    resolveMarkdownHref('/docs/datasheet.pdf', defaultLocale, registeredPages),
+    '/docs/datasheet.pdf',
+  );
 
   if (nonDefault) {
     // B39: registered dotted routes (including static-looking pages) localize properly on non-default locales.
-    assert.deepEqual(resolveInlineLink('/products/sample.v2', nonDefault, registeredPages), {
-      href: localizedPath(nonDefault, '/products/sample.v2'),
-      external: false,
-    });
-    assert.deepEqual(
-      resolveInlineLink('/products/sample.v2?topic=valve#specs', nonDefault, registeredPages),
-      {
-        href: localizedPath(nonDefault, '/products/sample.v2?topic=valve#specs'),
-        external: false,
-      },
+    assert.equal(
+      resolveMarkdownHref('/products/sample.v2', nonDefault, registeredPages),
+      localizedPath(nonDefault, '/products/sample.v2'),
     );
-    assert.deepEqual(resolveInlineLink('/products/sample.v2/', nonDefault, registeredPages), {
-      href: localizedPath(nonDefault, '/products/sample.v2/'),
-      external: false,
-    });
-    assert.deepEqual(resolveInlineLink('/docs/release.2026.1', nonDefault, registeredPages), {
-      href: localizedPath(nonDefault, '/docs/release.2026.1'),
-      external: false,
-    });
-    assert.deepEqual(
-      resolveInlineLink('/docs/datasheet.pdf?rev=3#specs', nonDefault, registeredPages),
-      {
-        href: localizedPath(nonDefault, '/docs/datasheet.pdf?rev=3#specs'),
-        external: false,
-      },
+    assert.equal(
+      resolveMarkdownHref('/products/sample.v2?topic=valve#specs', nonDefault, registeredPages),
+      localizedPath(nonDefault, '/products/sample.v2?topic=valve#specs'),
+    );
+    assert.equal(
+      resolveMarkdownHref('/products/sample.v2/', nonDefault, registeredPages),
+      localizedPath(nonDefault, '/products/sample.v2/'),
+    );
+    assert.equal(
+      resolveMarkdownHref('/docs/release.2026.1', nonDefault, registeredPages),
+      localizedPath(nonDefault, '/docs/release.2026.1'),
+    );
+    assert.equal(
+      resolveMarkdownHref('/docs/datasheet.pdf?rev=3#specs', nonDefault, registeredPages),
+      localizedPath(nonDefault, '/docs/datasheet.pdf?rev=3#specs'),
     );
 
     // Already-localized paths (dotted or plain) are never double-prefixed.
     const prefixedDotted = localizedPath(nonDefault, '/products/sample.v2?topic=quote#specs');
-    assert.deepEqual(resolveInlineLink(prefixedDotted, nonDefault, registeredPages), {
-      href: prefixedDotted,
-      external: false,
-    });
+    assert.equal(resolveMarkdownHref(prefixedDotted, nonDefault, registeredPages), prefixedDotted);
 
     // Real static files (unregistered dotted paths) stay non-localized.
-    assert.deepEqual(resolveInlineLink('/files/brochure.pdf', nonDefault, registeredPages), {
-      href: '/files/brochure.pdf',
-      external: false,
-    });
-    assert.deepEqual(
-      resolveInlineLink('/downloads/spec.v2.pdf?v=2#page=1', nonDefault, registeredPages),
-      {
-        href: '/downloads/spec.v2.pdf?v=2#page=1',
-        external: false,
-      },
+    assert.equal(
+      resolveMarkdownHref('/files/brochure.pdf', nonDefault, registeredPages),
+      '/files/brochure.pdf',
+    );
+    assert.equal(
+      resolveMarkdownHref('/downloads/spec.v2.pdf?v=2#page=1', nonDefault, registeredPages),
+      '/downloads/spec.v2.pdf?v=2#page=1',
     );
 
     // Standard registered routes preserve query and hash.
-    assert.deepEqual(
-      resolveInlineLink('/contact?topic=sales#contact-methods', nonDefault, registeredPages),
-      {
-        href: localizedPath(nonDefault, '/contact?topic=sales#contact-methods'),
-        external: false,
-      },
+    assert.equal(
+      resolveMarkdownHref('/contact?topic=sales#contact-methods', nonDefault, registeredPages),
+      localizedPath(nonDefault, '/contact?topic=sales#contact-methods'),
     );
   }
 
@@ -161,19 +150,19 @@ test('resolveInlineLink distinguishes registered dotted routes from static files
       '#section_2',
       '#常见问题',
     ]) {
-      assert.deepEqual(
-        resolveInlineLink(anchor, locale, registeredPages),
-        { href: anchor, external: false },
+      assert.equal(
+        resolveMarkdownHref(anchor, locale, registeredPages),
+        anchor,
         `${locale} ${anchor}`,
       );
     }
   }
 
-  // External http(s) links stay external.
-  assert.deepEqual(resolveInlineLink('https://example.com/docs', defaultLocale, registeredPages), {
-    href: 'https://example.com/docs',
-    external: true,
-  });
+  // External http(s) links stay as written.
+  assert.equal(
+    resolveMarkdownHref('https://example.com/docs', defaultLocale, registeredPages),
+    'https://example.com/docs',
+  );
 
   // Security boundaries: invalid anchors, protocols, control chars, and protocol-relative URLs are rejected.
   for (const invalid of [
@@ -190,14 +179,14 @@ test('resolveInlineLink distinguishes registered dotted routes from static files
     '/bad\npath',
   ]) {
     assert.equal(
-      resolveInlineLink(invalid, defaultLocale, registeredPages),
+      resolveMarkdownHref(invalid, defaultLocale, registeredPages),
       undefined,
       `should reject ${JSON.stringify(invalid)}`,
     );
   }
 });
 
-test('rendered InlineMarkdown localizes registered dotted routes, preserves static PDFs, and renders #anchor links', async () => {
+test('rendered Content Collections pages localize registered dotted routes, preserve static PDFs, and render #anchor links', async () => {
   const checkout = resolve('.');
   const { locales, defaultLocale, localizedPath, pages: ownerPages } = await loadSite(checkout);
   const nonDefault = locales.find((locale) => locale !== defaultLocale);
@@ -220,10 +209,11 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
     // Collect every owner key, content file, registered route, and public file so fixture additions never collide.
     const usedKeys = new Set(ownerPages.map((page) => page.key));
     for (const locale of locales) {
-      const contentDir = join(fixture, 'src/content', locale);
+      const contentDir = join(fixture, 'src/content/pages', locale);
       if (!existsSync(contentDir)) continue;
       for (const file of readdirSync(contentDir)) {
-        if (file.endsWith('.ts')) usedKeys.add(file.slice(0, -3));
+        if (file.endsWith('.md')) usedKeys.add(file.slice(0, -3));
+        else if (file.endsWith('.mdx')) usedKeys.add(file.slice(0, -4));
       }
     }
     const usedPaths = collectPublicPaths(join(fixture, 'public'));
@@ -306,51 +296,46 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
       : `${dottedPath}?prefixed=1#overview`;
 
     for (const locale of locales) {
+      const dottedFile = join(fixture, `src/content/pages/${locale}/${dottedKey}.md`);
+      mkdirSync(dirname(dottedFile), { recursive: true });
       writeFileSync(
-        join(fixture, `src/content/${locale}/${dottedKey}.ts`),
-        `export default ${JSON.stringify(
+        dottedFile,
+        markdownPage(
           {
-            metadata: {
-              title: `Sample v2 (${locale})`,
-              updatedAt: '2026-10-01',
-              seo: { title: `Sample v2 (${locale})`, description: 'Sample v2 product specs' },
-              faq: [{ question: 'How is v2 supplied?', answer: 'Tested to ISO standards.' }],
-            },
-            content: [
-              '## Overview {#overview}',
-              '',
-              `Visit [Sample v2](${dottedPath}), [Sample v2 specs](${dottedPath}?topic=valve#overview), [Datasheet page](${staticLookingPath}), [Datasheet rev](${staticLookingPath}?rev=3#specs), and [Prefixed sample](${prefixedSampleHref}).`,
-              '',
-              `Download [Brochure](${unregisteredPdfPath}) or [Spec sheet](${unregisteredDottedPdfPath}?v=2#page=1).`,
-              '',
-              'Jump to [FAQ](#page-faq), [Overview](#overview), or **[Bold FAQ](#page-faq)**.',
-              '',
-              'Unsafe links stay text: [Empty](#), [Double](##faq), [Proto](javascript:alert(1)), [Bad anchor](#javascript:alert(1)).',
-              '',
-              'External reference: [External docs](https://example.com/docs).',
-            ].join('\n'),
+            title: `Sample v2 (${locale})`,
+            updatedAt: '2026-10-01',
+            seo: { title: `Sample v2 (${locale})`, description: 'Sample v2 product specs' },
+            faq: [{ question: 'How is v2 supplied?', answer: 'Tested to ISO standards.' }],
           },
-          null,
-          2,
-        )};\n`,
+          [
+            '## Overview',
+            '',
+            `Visit [Sample v2](${dottedPath}), [Sample v2 specs](${dottedPath}?topic=valve#overview), [Datasheet page](${staticLookingPath}), [Datasheet rev](${staticLookingPath}?rev=3#specs), and [Prefixed sample](${prefixedSampleHref}).`,
+            '',
+            `Download [Brochure](${unregisteredPdfPath}) or [Spec sheet](${unregisteredDottedPdfPath}?v=2#page=1).`,
+            '',
+            'Jump to [FAQ](#page-faq), [Overview](#overview), or **[Bold FAQ](#page-faq)**.',
+            '',
+            'Unsafe links stripped: [Empty](#), [Double](##faq), [Proto](javascript:alert(1)), [Bad anchor](#javascript:alert(1)).',
+            '',
+            'External reference: [External docs](https://example.com/docs).',
+          ].join('\n'),
+        ),
       );
+      const staticFile = join(fixture, `src/content/pages/${locale}/${staticLookingKey}.md`);
       writeFileSync(
-        join(fixture, `src/content/${locale}/${staticLookingKey}.ts`),
-        `export default ${JSON.stringify(
+        staticFile,
+        markdownPage(
           {
-            metadata: {
+            title: `Datasheet (${locale})`,
+            updatedAt: '2026-10-01',
+            seo: {
               title: `Datasheet (${locale})`,
-              updatedAt: '2026-10-01',
-              seo: {
-                title: `Datasheet (${locale})`,
-                description: 'Registered static-looking page',
-              },
+              description: 'Registered static-looking page',
             },
-            content: `## Specs {#specs}\n\nBack to [Sample v2](${dottedPath}).`,
           },
-          null,
-          2,
-        )};\n`,
+          `## Specs\n\nBack to [Sample v2](${dottedPath}).`,
+        ),
       );
     }
 
@@ -392,39 +377,39 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
       const expectedDatasheetQuery = localizedPath(locale, `${staticLookingPath}?rev=3#specs`);
       assert.match(
         html,
-        new RegExp(`<a class="text-link" href="${escapeRegExp(expectedSample)}">Sample v2</a>`),
+        new RegExp(`<a href="${escapeRegExp(expectedSample)}" class="text-link">Sample v2</a>`),
         `${locale} dotted route`,
       );
       assert.match(
         html,
         new RegExp(
-          `<a class="text-link" href="${escapeRegExp(expectedSampleQuery)}">Sample v2 specs</a>`,
+          `<a href="${escapeRegExp(expectedSampleQuery)}" class="text-link">Sample v2 specs</a>`,
         ),
         `${locale} dotted route with query/hash`,
       );
       assert.match(
         html,
         new RegExp(
-          `<a class="text-link" href="${escapeRegExp(expectedDatasheet)}">Datasheet page</a>`,
+          `<a href="${escapeRegExp(expectedDatasheet)}" class="text-link">Datasheet page</a>`,
         ),
         `${locale} static-looking registered page`,
       );
       assert.match(
         html,
         new RegExp(
-          `<a class="text-link" href="${escapeRegExp(expectedDatasheetQuery)}">Datasheet rev</a>`,
+          `<a href="${escapeRegExp(expectedDatasheetQuery)}" class="text-link">Datasheet rev</a>`,
         ),
         `${locale} static-looking registered page with query/hash`,
       );
       assert.match(
         staticLookingHtml,
-        new RegExp(`<a class="text-link" href="${escapeRegExp(expectedSample)}">Sample v2</a>`),
+        new RegExp(`<a href="${escapeRegExp(expectedSample)}" class="text-link">Sample v2</a>`),
         `${locale} built static-looking registered page links back to localized dotted route`,
       );
       assert.match(
         html,
         new RegExp(
-          `<a class="text-link" href="${escapeRegExp(prefixedSampleHref)}">Prefixed sample</a>`,
+          `<a href="${escapeRegExp(prefixedSampleHref)}" class="text-link">Prefixed sample</a>`,
         ),
         `${locale} already-localized dotted route`,
       );
@@ -432,13 +417,13 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
       // Unregistered static files keep non-localized paths.
       assert.match(
         html,
-        new RegExp(`<a class="text-link" href="${escapeRegExp(unregisteredPdfPath)}">Brochure</a>`),
+        new RegExp(`<a href="${escapeRegExp(unregisteredPdfPath)}" class="text-link">Brochure</a>`),
         `${locale} static PDF`,
       );
       assert.match(
         html,
         new RegExp(
-          `<a class="text-link" href="${escapeRegExp(`${unregisteredDottedPdfPath}?v=2#page=1`)}">Spec sheet</a>`,
+          `<a href="${escapeRegExp(`${unregisteredDottedPdfPath}?v=2#page=1`)}" class="text-link">Spec sheet</a>`,
         ),
         `${locale} dotted static PDF`,
       );
@@ -446,31 +431,30 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
       // B63: in-page #anchor links render as native same-page jumps without target/rel or locale prefix.
       assert.match(
         html,
-        /<a class="text-link" href="#page-faq">FAQ<\/a>/,
+        /<a href="#page-faq" class="text-link">FAQ<\/a>/,
         `${locale} #page-faq anchor`,
       );
       assert.match(
         html,
-        /<a class="text-link" href="#overview">Overview<\/a>/,
+        /<a href="#overview" class="text-link">Overview<\/a>/,
         `${locale} #overview anchor`,
       );
       assert.match(
         html,
-        /<strong>\s*<a class="text-link" href="#page-faq">Bold FAQ<\/a>\s*<\/strong>/,
+        /<strong>\s*<a href="#page-faq" class="text-link">Bold FAQ<\/a>\s*<\/strong>/,
         `${locale} bold #page-faq anchor`,
       );
 
-      // Unsafe / invalid links remain plain text, not <a> tags.
-      assert.match(
-        html,
-        /Unsafe links stay text: \[Empty\]\(#\), \[Double\]\(##faq\), \[Proto\]\(javascript:alert\(1\)\), \[Bad anchor\]\(#javascript:alert\(1\)\)\./,
-        `${locale} unsafe links stay literal text`,
-      );
+      // Unsafe / invalid links have href stripped.
+      assert.doesNotMatch(html, /href="#"/, `${locale} empty anchor stripped`);
+      assert.doesNotMatch(html, /href="##faq"/, `${locale} double hash anchor stripped`);
+      assert.doesNotMatch(html, /href="javascript:/i, `${locale} javascript protocol stripped`);
+      assert.doesNotMatch(html, /href="#javascript:/i, `${locale} bad anchor with colon stripped`);
 
       // External links retain target="_blank" and rel="noopener noreferrer".
       assert.match(
         html,
-        /<a class="text-link" href="https:\/\/example\.com\/docs" target="_blank" rel="noopener noreferrer">[\s\S]*?External docs[\s\S]*?<\/a>/,
+        /<a href="https:\/\/example\.com\/docs" class="text-link" target="_blank" rel="noopener noreferrer">[\s\S]*?External docs[\s\S]*?<\/a>/,
         `${locale} external link`,
       );
     }

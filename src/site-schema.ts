@@ -165,6 +165,17 @@ const messagesSchema = object({
     tableOfContents: string(),
     faq: string(),
   }),
+  articles: object({
+    title: string(),
+    description: string(),
+    readMore: string(),
+    backToArticles: string(),
+    publishedOn: string(),
+    updatedOn: string(),
+    byAuthor: string(),
+    rssFeed: string(),
+    empty: string(),
+  }),
   navigation: object({
     home: string(),
     contactSales: string(),

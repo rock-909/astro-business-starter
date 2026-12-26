@@ -1,0 +1,79 @@
+---
+import SiteLayout from '../layouts/SiteLayout.astro';
+import { messages, type Locale } from '../site';
+import {
+  allArticleIndexAlternates,
+  articleIndexPath,
+  articlePath,
+  getPublishedArticles,
+} from '../lib/articles';
+
+interface Props {
+  locale: Locale;
+}
+const { locale } = Astro.props;
+const t = messages(locale);
+const allArticles = await getPublishedArticles();
+const articles = allArticles.filter((item) => item.locale === locale);
+const alternates = allArticleIndexAlternates();
+const formatDate = (date: Date) =>
+  new Intl.DateTimeFormat(locale, {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    timeZone: 'UTC',
+  }).format(date);
+---
+
+<SiteLayout
+  locale={locale}
+  title={t.articles.title}
+  description={t.articles.description}
+  canonicalPath={articleIndexPath(locale)}
+  alternates={alternates}
+  indexable={import.meta.env.PUBLIC_APP_ENV === 'production' && articles.length > 0}
+>
+  <section class="page-narrow articles-page">
+    <header class="page-header">
+      <h1>{t.articles.title}</h1>
+      <p class="page-description">{t.articles.description}</p>
+      <p class="articles-feed-link">
+        <a class="text-link" href="/rss.xml">
+          {t.articles.rssFeed}
+        </a>
+      </p>
+    </header>
+    {articles.length === 0 ? (
+      <p class="page-description">{t.articles.empty}</p>
+    ) : (
+      <ol class="article-list">
+        {articles.map(({ entry, slug }) => (
+          <li class="article-card">
+            <article>
+              <p class="article-meta">
+                <time datetime={entry.data.publishDate.toISOString().slice(0, 10)}>
+                  {formatDate(entry.data.publishDate)}
+                </time>
+                <span aria-hidden="true"> · </span>
+                <span>{t.articles.byAuthor.replace('{author}', entry.data.author)}</span>
+              </p>
+              <h2>
+                <a class="text-link" href={articlePath(locale, slug)}>
+                  {entry.data.title}
+                </a>
+              </h2>
+              <p class="article-excerpt">{entry.data.description}</p>
+              {entry.data.tags.length > 0 && (
+                <ul class="article-tags" aria-label={entry.data.title}>
+                  {entry.data.tags.map((tag) => (
+                    <li>{tag}</li>
+                  ))}
+                </ul>
+              )}
+            </article>
+          </li>
+        ))}
+      </ol>
+    )}
+  </section>
+</SiteLayout>

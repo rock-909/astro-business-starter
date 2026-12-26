@@ -21,7 +21,7 @@ export type PageKind = 'home' | 'contact' | 'legal' | 'content';
 // the text when they have sections (h2), `contact` pages put the form beside it. `nav` places the link in the header and footer
 // `main` column or the footer `support` column; the header shows the contact page as its
 // call-to-action button instead of a navigation link. Non-home pages read
-// `src/content/<locale>/<key>.ts`.
+// `src/content/pages/<locale>/<key>.md` (or `.mdx`).
 export const pages = [
   { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
   { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },

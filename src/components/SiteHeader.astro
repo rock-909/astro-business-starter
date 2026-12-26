@@ -10,6 +10,7 @@ import {
   menuLabels,
   pageContent,
   pathFor,
+  localizedPath,
   type Locale,
   type NavMenu,
   type NavMenuLink,
@@ -17,10 +18,11 @@ import {
 } from '../site';
 interface Props {
   locale: Locale;
-  page: PageKey;
+  page?: PageKey;
   notFound: boolean;
+  alternates?: { locale: Locale; path: string }[];
 }
-const { locale, page, notFound } = Astro.props;
+const { locale, page, notFound, alternates } = Astro.props;
 const t = messages(locale);
 // The contact page is the call-to-action button, so the navigation does not repeat it.
 const navPages = pages.filter(
@@ -28,9 +30,18 @@ const navPages = pages.filter(
 );
 const pageLabel = (key: PageKey) =>
   key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title;
-const current = (key: PageKey) => (key === page && !notFound ? ('page' as const) : undefined);
-const languageHref = (language: Locale) =>
-  notFound ? pathFor(language, 'home') : pathFor(language, page);
+const current = (key: PageKey) =>
+  page && key === page && !notFound ? ('page' as const) : undefined;
+const languageHref = (language: Locale) => {
+  if (notFound) return pathFor(language, 'home');
+  if (alternates) {
+    return (
+      alternates.find((alt) => alt.locale === language)?.path ??
+      localizedPath(language, '/articles')
+    );
+  }
+  return pathFor(language, page ?? 'home');
+};
 // Typed wide: on a single-language site the comparisons below would otherwise infer `never`.
 const languages: Locale[] = locales;
 const multilingual = languages.length > 1;
