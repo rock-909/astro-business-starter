@@ -2462,22 +2462,34 @@ test('custom footer navigation and support labels are preserved, fall back when 
     rmSync(fixture, { recursive: true, force: true });
   }
 
-  // 5. Conflict immunity & consumer-page preservation proof: even when a consumer checkout
-  // already defines a prior `{ key: 'builder', path: '/constructor' }` entry, preexisting
-  // `fixture-main` / `/fixture-main` and `fixture-support` / `/fixture-support` pages, an
-  // existing `constructor` key, and multiline `path`-before-`key` route entries, the self-owned
-  // footer fixture builds cleanly without collisions and leaves every consumer file untouched.
+  // 5. Conflict immunity & consumer-page preservation proof: even when a non-English consumer
+  // checkout (with no `src/content/en` directory) already defines a prior
+  // `{ key: 'builder', path: '/constructor' }` entry, preexisting `fixture-main` / `/fixture-main`
+  // and `fixture-support` / `/fixture-support` pages, an existing `constructor` key, and multiline
+  // `path`-before-`key` route entries, the self-owned footer fixture builds cleanly without
+  // collisions and leaves every consumer file untouched.
   const consumerCheckout = mkdtempSync(join(tmpdir(), 'astro-footer-consumer-'));
   let isolatedFromConsumer;
   try {
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+    const consumerExcludedSrcPaths = new Set([
+      resolve('src/content'),
+      resolve('src/site-routes.ts'),
+      resolve('src/site-data.json'),
+    ]);
+    cpSync(resolve('src'), join(consumerCheckout, 'src'), {
+      recursive: true,
+      filter: (source) => !consumerExcludedSrcPaths.has(source),
+    });
+    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc'])
       cpSync(resolve(name), join(consumerCheckout, name), { recursive: true });
+    const consumerLocale = 'es';
+    mkdirSync(join(consumerCheckout, `src/content/${consumerLocale}`), { recursive: true });
     const consumerRoutesPath = join(consumerCheckout, 'src/site-routes.ts');
     writeFileSync(
       consumerRoutesPath,
       frozenSiteRoutes({
         localeTableCode: `{
-  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
 }`,
         termsPageCode: `{
     path: '/terms',
@@ -2494,6 +2506,28 @@ test('custom footer navigation and support labels are preserved, fall back when 
         ].join('\n  '),
       }),
     );
+    const consumerDataPath = join(consumerCheckout, 'src/site-data.json');
+    const consumerDataText = JSON.stringify(
+      {
+        name: 'Consumer Non-English Fixture',
+        description: 'Self-contained non-English consumer checkout fixture',
+        contact: { email: 'sales@consumer.example.com' },
+        social: { twitter: '', linkedin: '' },
+        brandAssets: { ogImage: '/opengraph-image.png', favicon: '/icon.svg' },
+        readiness: {
+          ownerConfirmedIdentity: false,
+          legalReviewed: { [consumerLocale]: false },
+        },
+        seo: {
+          titleTemplate: '%s | Consumer Non-English Fixture',
+          defaultTitle: 'Consumer Non-English Fixture',
+          defaultDescription: 'Self-contained non-English consumer checkout fixture description.',
+        },
+      },
+      null,
+      2,
+    );
+    writeFileSync(consumerDataPath, consumerDataText);
     const consumerPages = {
       builder: 'Door configurator',
       'fixture-main': 'Consumer main page',
@@ -2502,9 +2536,15 @@ test('custom footer navigation and support labels are preserved, fall back when 
     };
     const consumerSnapshot = new Map([
       [consumerRoutesPath, readFileSync(consumerRoutesPath, 'utf8')],
+      [consumerDataPath, consumerDataText],
     ]);
+    for (const page of ['contact', 'privacy', 'terms']) {
+      writePage(consumerCheckout, consumerLocale, page, `Consumer ${consumerLocale} ${page} copy.`);
+      const pageFile = join(consumerCheckout, `src/content/${consumerLocale}/${page}.ts`);
+      consumerSnapshot.set(pageFile, readFileSync(pageFile, 'utf8'));
+    }
     for (const [key, title] of Object.entries(consumerPages)) {
-      const pageFile = join(consumerCheckout, `src/content/en/${key}.ts`);
+      const pageFile = join(consumerCheckout, `src/content/${consumerLocale}/${key}.ts`);
       const body = `export default ${JSON.stringify({
         metadata: { title, updatedAt: '2026-10-25', seo: { title, description: `${title} copy` } },
         content: `## ${title}\n\nConsumer content for ${key}.`,
@@ -2512,7 +2552,10 @@ test('custom footer navigation and support labels are preserved, fall back when 
       writeFileSync(pageFile, body);
       consumerSnapshot.set(pageFile, body);
     }
-    const consumerMessagesPath = join(consumerCheckout, 'src/content/en/messages.json');
+    const consumerMessagesPath = join(
+      consumerCheckout,
+      `src/content/${consumerLocale}/messages.json`,
+    );
     const consumerMsgs = structuredClone(sample);
     consumerMsgs.footer.sections.navigation.builder = 'Configurator';
     consumerMsgs.footer.sections.navigation['fixture-main'] = 'Consumer main';
