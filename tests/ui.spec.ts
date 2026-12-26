@@ -2315,11 +2315,7 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
   const status = page.locator('[data-form-status]');
   await expect(status).toHaveAttribute('data-state', 'warning');
   await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
-  await expect(status).toContainText(expectedUnknown);
-  if (!site.site.contact.email) {
-    await expect(status).not.toContainText(f.unknown);
-    await expect(status).not.toContainText(/email us|dirección de correo/i);
-  }
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
   expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Retry Buyer');
   await expect(submit).toBeDisabled();
@@ -2419,7 +2415,7 @@ test('losing the real Action response after provider acceptance retains data and
   const status = page.locator('[data-form-status]');
   await expect(status).toHaveAttribute('data-state', 'warning');
   await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
-  await expect(status).toContainText(expectedUnknown);
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
   expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Response Lost Buyer');
   await expect(page.getByRole('button', { name: f.submit, exact: true })).toBeDisabled();
@@ -2457,11 +2453,7 @@ test('30s client timeout renders warning status, preserves draft, and does not a
   await page.clock.fastForward(30001);
   await expect(status).toHaveAttribute('data-state', 'warning');
   await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
-  await expect(status).toContainText(expectedUnknown);
-  if (!site.site.contact.email) {
-    await expect(status).not.toContainText(f.unknown);
-    await expect(status).not.toContainText(/email us|dirección de correo/i);
-  }
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
   expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Timeout Buyer');
   expect(

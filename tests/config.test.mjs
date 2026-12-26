@@ -981,3 +981,71 @@ test('browser tests refuse a server already on their port instead of testing it'
     rmSync(output, { recursive: true, force: true });
   }
 });
+
+// Frozen independent copy ensures unknown-outcome email selection stays tested even if
+// a derived checkout sets identical or overlapping unknown / unknownNoEmail strings.
+test('inquiry form selects unknownNoEmail only when contact email is unset, and unknown when configured', async () => {
+  const frozenUnknown = 'Frozen unknown with email fallback: email us at the address on this page.';
+  const frozenUnknownNoEmail = 'Frozen unknown without email fallback: please try again shortly.';
+  const checkout = resolve('.');
+  for (const [email, expected, unexpected] of [
+    ['', frozenUnknownNoEmail, frozenUnknown],
+    ['sales@supplier.co.uk', frozenUnknown, frozenUnknownNoEmail],
+  ]) {
+    const fixture = mkdtempSync(join(tmpdir(), 'astro-unknown-copy-'));
+    try {
+      for (const name of [
+        'src',
+        'public',
+        'scripts',
+        'astro.config.mjs',
+        'wrangler.jsonc',
+        'tsconfig.json',
+        'package.json',
+      ]) {
+        cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+      }
+      symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+      writeFileSync(
+        join(fixture, 'src/site-data.json'),
+        JSON.stringify({ ...identity, contact: { ...identity.contact, email } }),
+      );
+      for (const locale of contentLocales(fixture)) {
+        const file = join(fixture, `src/content/${locale}/messages.json`);
+        const messages = JSON.parse(readFileSync(file, 'utf8'));
+        messages.inquiry.form.unknown = frozenUnknown;
+        messages.inquiry.form.unknownNoEmail = frozenUnknownNoEmail;
+        writeFileSync(file, JSON.stringify(messages));
+      }
+      const env = {
+        ...process.env,
+        ASTRO_TELEMETRY_DISABLED: '1',
+        WRANGLER_SEND_METRICS: 'false',
+        WRANGLER_HIDE_BANNER: 'true',
+        npm_config_offline: 'true',
+        npm_config_update_notifier: 'false',
+      };
+      delete env.PUBLIC_APP_ENV;
+      delete env.PUBLIC_SITE_URL;
+      const result = spawnSync(
+        process.execPath,
+        [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+        { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      );
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      const { locales: fixtureLocales, pathFor } = await loadSite(fixture, env);
+      for (const locale of fixtureLocales) {
+        const file = join(pathFor(locale, 'contact'), 'index.html').slice(1);
+        const html = readFileSync(join(fixture, 'dist/client', file), 'utf8');
+        const rawCopy = html.match(/data-copy="([^"]*)"/)?.[1];
+        assert.ok(rawCopy, `${file} renders data-copy`);
+        const copy = JSON.parse(decodeHtml(rawCopy));
+        assert.equal(copy.unknown, expected, `${email || 'empty email'} (${locale})`);
+        assert.notEqual(copy.unknown, unexpected, `${email || 'empty email'} (${locale})`);
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  }
+});
