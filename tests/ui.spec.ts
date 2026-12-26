@@ -2830,13 +2830,19 @@ test('secondary mobile touch targets meet 40-44px hit areas with spacing and ali
 }) => {
   const first = homeLocale(site);
   const second = secondLocale(site);
-  const tocPage = site.pages.find(
-    ({ key, kind }) =>
-      kind !== 'home' &&
-      kind !== 'contact' &&
-      /^## /m.test(site.pageContent(first, key as Exclude<typeof key, 'home'>).content),
-  );
   const targetLocale = second ?? first;
+  const findTocPage = (locale: Locale) =>
+    site.pages.find(
+      ({ key, kind }) =>
+        kind !== 'home' &&
+        kind !== 'contact' &&
+        site
+          .pageContent(locale, key as Exclude<typeof key, 'home'>)
+          .content.split('\n')
+          .some((line) => line.trim().startsWith('## ')),
+    );
+  const tocPage = findTocPage(targetLocale);
+  const fallbackTocPage = !tocPage && second ? findTocPage(first) : undefined;
   const context = await browser.newContext({
     baseURL,
     locale: first,
@@ -2865,15 +2871,16 @@ test('secondary mobile touch targets meet 40-44px hit areas with spacing and ali
     ).toBeGreaterThanOrEqual(4);
 
   // Mobile TOC links: each link is at least 44px tall.
-  if (tocPage) {
+  const assertTocLinkHeight = async (locale: Locale, minHeight: number) => {
     const tocLinks = page
-      .getByRole('navigation', { name: site.messages(targetLocale).legal.tableOfContents })
+      .getByRole('navigation', { name: site.messages(locale).legal.tableOfContents })
       .getByRole('link');
     const count = await tocLinks.count();
     expect(count).toBeGreaterThan(0);
     for (const link of await tocLinks.all())
-      expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-  }
+      expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(minHeight);
+  };
+  if (tocPage) await assertTocLinkHeight(targetLocale, 44);
 
   // Language suggestion dismiss button: >= 40x40px and aligned with the header menu button below.
   if (second) {
@@ -2901,11 +2908,14 @@ test('secondary mobile touch targets meet 40-44px hit areas with spacing and ali
 
   if (tocPage) {
     await page.setViewportSize({ width: 1280, height: 900 });
-    const tocLinks = page
-      .getByRole('navigation', { name: site.messages(targetLocale).legal.tableOfContents })
-      .getByRole('link');
-    for (const link of await tocLinks.all())
-      expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(40);
+    await assertTocLinkHeight(targetLocale, 40);
+  } else if (fallbackTocPage) {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(site.pathFor(first, fallbackTocPage.key));
+    await dismissConsent(page, site);
+    await assertTocLinkHeight(first, 44);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await assertTocLinkHeight(first, 40);
   }
 
   await context.close();
