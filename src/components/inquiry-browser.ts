@@ -53,8 +53,12 @@ let cooldownUntil = 0;
 let showingFieldSummary = false;
 let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
 const rejectedValues: Partial<Record<FieldName, string>> = {};
+const untouchedRestored: Partial<Record<FieldName, string>> = {};
 function clearRejectedValues() {
   for (const name of fieldNames) delete rejectedValues[name];
+}
+function clearUntouchedRestored() {
+  for (const name of fieldNames) delete untouchedRestored[name];
 }
 function fieldControl(name: FieldName): HTMLInputElement | HTMLTextAreaElement {
   return form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
@@ -72,6 +76,10 @@ function disabledReason(): string {
 }
 function setDraftNoticeVisible(visible: boolean) {
   if (draftNotice) draftNotice.hidden = !visible;
+}
+function retireDraftNotice() {
+  clearUntouchedRestored();
+  setDraftNoticeVisible(false);
 }
 function syncButton() {
   submit.disabled = pending || !token || Date.now() < cooldownUntil;
@@ -288,18 +296,35 @@ function applyFieldValidation(name: FieldName): boolean {
   clearFieldError(name);
   return true;
 }
-setDraftNoticeVisible(restoreDraft(form));
+const restoredDraft = restoreDraft(form);
+for (const name of fieldNames) {
+  if (restoredDraft[name] !== undefined) untouchedRestored[name] = restoredDraft[name];
+}
+setDraftNoticeVisible(fieldNames.some((name) => untouchedRestored[name] !== undefined));
 updateMessageCounter();
 discardDraftButton?.addEventListener('click', () => {
   if (pending) return;
-  clearDraft();
-  form.reset();
-  clearErrors();
-  clearRejectedValues();
+  let firstCleared: HTMLInputElement | HTMLTextAreaElement | null = null;
+  for (const name of fieldNames) {
+    const restoredValue = untouchedRestored[name];
+    if (restoredValue === undefined) continue;
+    const control = fieldControl(name);
+    if (control.value !== restoredValue) {
+      delete untouchedRestored[name];
+      continue;
+    }
+    control.value = '';
+    clearFieldError(name);
+    delete rejectedValues[name];
+    delete untouchedRestored[name];
+    if (!firstCleared) firstCleared = control;
+  }
+  if (fieldNames.some((name) => fieldControl(name).value.trim())) saveDraft(form);
+  else clearDraft();
   updateMessageCounter();
-  if (showingFieldSummary) clearStatus();
+  if (showingFieldSummary && !form.querySelector('[aria-invalid="true"]')) clearStatus();
   setDraftNoticeVisible(false);
-  fieldControl('fullName').focus();
+  (firstCleared ?? fieldControl('fullName')).focus();
 });
 for (const name of fieldNames) {
   fieldControl(name).addEventListener('blur', (event) => {
@@ -308,31 +333,51 @@ for (const name of fieldNames) {
     applyFieldValidation(name);
   });
 }
-form.addEventListener('input', (event) => {
-  saveDraft(form);
-  if (!fieldNames.some((name) => fieldControl(name).value.trim())) {
-    setDraftNoticeVisible(false);
-  }
-  updateMessageCounter();
-  const target = event.target;
+function inquiryFieldFromEvent(
+  target: EventTarget | null,
+): HTMLInputElement | HTMLTextAreaElement | null {
   if (
     !(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) ||
     !isFieldName(target.name) ||
-    form.elements.namedItem(target.name) !== target ||
-    target.getAttribute('aria-invalid') !== 'true'
+    form.elements.namedItem(target.name) !== target
   ) {
+    return null;
+  }
+  return target;
+}
+form.addEventListener('input', (event) => {
+  const target = inquiryFieldFromEvent(event.target);
+  if (target) {
+    delete untouchedRestored[target.name as FieldName];
+    setDraftNoticeVisible(false);
+  }
+  saveDraft(form);
+  if (!fieldNames.some((name) => fieldControl(name).value.trim())) {
+    retireDraftNotice();
+  }
+  updateMessageCounter();
+  if (!target || target.getAttribute('aria-invalid') !== 'true') {
     return;
   }
   if (
-    applyFieldValidation(target.name) &&
+    applyFieldValidation(target.name as FieldName) &&
     showingFieldSummary &&
     !form.querySelector('[aria-invalid="true"]')
   ) {
     clearStatus();
   }
 });
+form.addEventListener('change', (event) => {
+  const target = inquiryFieldFromEvent(event.target);
+  if (!target) return;
+  delete untouchedRestored[target.name as FieldName];
+  setDraftNoticeVisible(false);
+  saveDraft(form);
+  updateMessageCounter();
+});
 form.addEventListener('reset', () => {
   clearRejectedValues();
+  clearUntouchedRestored();
   queueMicrotask(updateMessageCounter);
 });
 for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-link]')) {
@@ -645,7 +690,7 @@ form.addEventListener('submit', async (event) => {
       form.reset();
       updateMessageCounter();
       clearDraft();
-      setDraftNoticeVisible(false);
+      retireDraftNotice();
       document.dispatchEvent(new Event('inquiry:accepted'));
     } else report(copy.unknown, 'warning');
   } catch {
