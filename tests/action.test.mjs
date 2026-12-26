@@ -909,7 +909,33 @@ for (const root of ['.', derivedRoot]) {
         assert.equal(response.status, 404, path);
         assertIsolationHeaders(response);
         // Rendered by the Worker, so this checks src/security-headers.ts, not public/_headers.
-        assertInlineScriptsAllowed(response, await response.text(), path);
+        const html = await response.text();
+        assertInlineScriptsAllowed(response, html, path);
+        assert.match(html, /<meta\s+name="robots"\s+content="noindex,nofollow"/, path);
+        assert.ok(!html.includes('data-language-suggestion'), `${path} must not suggest languages`);
+        const localeLinks = [...html.matchAll(/<a\b[^>]*\bdata-locale-link="([^"]+)"[^>]*>/g)];
+        if (locales.length === 1) {
+          assert.equal(localeLinks.length, 0, `${path} single-locale 404 has no locale links`);
+          assert.ok(
+            !html.includes('data-language-menu'),
+            `${path} single-locale 404 has no language menu`,
+          );
+        } else {
+          // Both desktop and mobile switchers render links for every other registered locale.
+          assert.equal(
+            localeLinks.length,
+            (locales.length - 1) * 2,
+            `${path} expected desktop and mobile locale links`,
+          );
+          for (const [tag, targetLocale] of localeLinks) {
+            const href = tag.match(/\bhref="([^"]*)"/)?.[1];
+            assert.equal(
+              href,
+              pathFor(targetLocale, 'home'),
+              `${path} locale link for ${targetLocale} must target its homepage`,
+            );
+          }
+        }
       }
       const client = readdirSync(`${root}/dist/client`, { recursive: true })
         .filter((file) => /\.(js|html)$/.test(file))
