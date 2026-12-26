@@ -22,7 +22,18 @@ const initialMessageCounter = t.messageCounter
 
 <section class="inquiry" id="inquiry" aria-label={t.contactAriaLabel}>
   <noscript>
-    <p class="fallback">{t.noJsExplanation}</p>
+    <div class="fallback">
+      <p>{t.noJsExplanation}</p>
+      {site.contact.email && (
+        <p>
+          {t.noJsEmailPrefix}{' '}
+          <a class="text-link" href={`mailto:${site.contact.email}`}>
+            {site.contact.email}
+          </a>
+          . {t.turnstile.rescueAfterEmail}
+        </p>
+      )}
+    </div>
   </noscript>
   <form
     method="post"
@@ -33,6 +44,14 @@ const initialMessageCounter = t.messageCounter
     data-site-key={import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || ''}
     novalidate
   >
+    {t.draft && (
+      <div class="draft-notice" data-draft-notice hidden>
+        <p>{t.draft.restored}</p>
+        <button type="button" class="button outline draft-discard" data-draft-discard>
+          {t.draft.discard}
+        </button>
+      </div>
+    )}
     <div class="field-pair">
       <div class="field">
         <label for="fullName">{t.fullName}</label>
@@ -139,15 +158,6 @@ const initialMessageCounter = t.messageCounter
       )}
     </p>
   </form>
-  {site.contact.email && (
-    <p class="fallback">
-      {t.noJsEmailPrefix}{' '}
-      <a class="text-link" href={`mailto:${site.contact.email}`}>
-        {site.contact.email}
-      </a>
-      . {t.turnstile.rescueAfterEmail}
-    </p>
-  )}
 </section>
 <script>
   import './inquiry-browser';

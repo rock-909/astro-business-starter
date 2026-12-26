@@ -100,8 +100,11 @@
         "verificationRequired": "Completa la verificación de seguridad para habilitar el envío.",
         "verificationExpired": "Completa de nuevo la verificación de seguridad para habilitar el envío.",
         "verificationUnavailable": "La verificación de seguridad no está disponible en este momento.",
-        "submitting": "Enviando tu consulta…",
         "cooldown": "Espera aproximadamente un minuto antes de enviar otra consulta."
+      },
+      "draft": {
+        "restored": "Borrador restaurado de esta sesión.",
+        "discard": "Descartar borrador"
       },
       "success": "Recibido. El equipo puede revisar tu consulta y responder con el siguiente paso útil o con los datos que aún falten.",
       "referenceLabel": "Referencia",

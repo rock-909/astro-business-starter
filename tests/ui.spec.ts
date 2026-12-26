@@ -58,8 +58,6 @@ async function withLongCompanyEmail(page: Page, site: Site) {
           '</div><div class="page-aside">',
           `${methods}</div><div class="page-aside">`,
         );
-      if (!/class="fallback"[^>]*>[^<]*<a [^>]*href="mailto:/.test(html))
-        html = html.replace('</form>', `</form><p class="fallback">${link}</p>`);
       await route.fulfill({ response, body: html });
     },
   );
@@ -671,7 +669,7 @@ test('no-JS content, legal links, and secure fallback remain readable', async ({
   );
   // Playwright's text engine deliberately skips noscript descendants even when
   // scripting is disabled; assert the actual rendered fallback element instead.
-  await expect(page.locator('noscript .fallback')).toHaveText(f.noJsExplanation);
+  await expect(page.locator('noscript .fallback > p').first()).toHaveText(f.noJsExplanation);
   await expect(page.locator('noscript .fallback')).toBeVisible();
   await expect(page.getByRole('button', { name: f.submit })).toBeDisabled();
   // Nothing claims the check is broken, and the no-JS notice comes before the fields.
@@ -696,11 +694,13 @@ test('no-JS content, legal links, and secure fallback remain readable', async ({
   await expect(page.locator('html')).not.toHaveAttribute('data-theme');
   // Without the form, a configured mailbox is the way to reach the business.
   const email = site.site.contact.email;
-  if (email)
-    await expect(
-      page.getByRole('region', { name: f.contactAriaLabel }).getByRole('link', { name: email }),
-    ).toHaveAttribute('href', `mailto:${email}`);
-  else await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
+  if (email) {
+    await expect(page.locator('noscript .fallback a[href^="mailto:"]')).toHaveCount(1);
+    await expect(page.locator('noscript .fallback a[href^="mailto:"]')).toHaveAttribute(
+      'href',
+      `mailto:${email}`,
+    );
+  } else await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
   // The language menu and the phone menu still open as native disclosures.
   const t = site.messages(locale);
   if (site.locales.length > 1) {
@@ -5693,6 +5693,573 @@ test('typography scales with browser default font size without overflow or overl
         `${viewport.name} ${defaultPx}px contact horizontal overflow`,
       ).toBe(false);
       expect(contactLayout.overlaps, `${viewport.name} ${defaultPx}px form overlaps`).toBe(0);
+    }
+  }
+});
+
+test('in-form direct-email fallback renders only when needed across desktop, mobile, Turnstile failure, and no-JS', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const email = site.site.contact.email;
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    for (const viewport of viewports) {
+      // 1. Healthy JS-enabled form: 0 visible in-form mailto links; .contact-methods preserved.
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(contactPath(site, locale));
+      await dismissConsent(page, site);
+
+      await expect(
+        page.locator('section.inquiry a[href^="mailto:"]:visible'),
+        `${locale} ${viewport.name} healthy form visible mailto links`,
+      ).toHaveCount(0);
+
+      if (email) {
+        await expect(
+          page.locator('.contact-methods a[href^="mailto:"]'),
+          `${locale} ${viewport.name} independent contact-methods panel`,
+        ).toHaveAttribute('href', `mailto:${email}`);
+      } else {
+        await expect(page.locator('section.inquiry a[href^="mailto:"]')).toHaveCount(0);
+        await expect(page.locator('.contact-methods a[href^="mailto:"]')).toHaveCount(0);
+      }
+
+      // 2. Turnstile unavailable/error: 1 visible in-form mailto link when configured, 0 when empty;
+      //    recovers back to 0 when verification succeeds.
+      await page.evaluate(() =>
+        (window as unknown as { __turnstileOptions: Record<string, () => void> })
+          .__turnstileOptions['error-callback']!(),
+      );
+      const fallback = page.locator('[data-turnstile-fallback]');
+      if (email) {
+        await expect(fallback).toBeVisible();
+        await expect(
+          page.locator('section.inquiry a[href^="mailto:"]:visible'),
+          `${locale} ${viewport.name} Turnstile-failed visible mailto links`,
+        ).toHaveCount(1);
+        await expect(fallback.getByRole('link', { name: email, exact: true })).toHaveAttribute(
+          'href',
+          `mailto:${email}`,
+        );
+      } else {
+        await expect(fallback).toHaveCount(0);
+        await expect(page.locator('section.inquiry a[href^="mailto:"]')).toHaveCount(0);
+      }
+      await expect(page.locator('[data-turnstile-retry]')).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+        `${locale} ${viewport.name} Turnstile-failed horizontal overflow`,
+      ).toBe(true);
+
+      await page.evaluate(() =>
+        (
+          window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+        ).__turnstileOptions.callback('recovered-token'),
+      );
+      await expect(
+        page.locator('section.inquiry a[href^="mailto:"]:visible'),
+        `${locale} ${viewport.name} recovered form visible mailto links`,
+      ).toHaveCount(0);
+      await context.close();
+
+      // 3. No-JS: 1 in-form mailto link inside <noscript> .fallback when configured, 0 when empty.
+      const noJsContext = await browser.newContext({
+        baseURL,
+        javaScriptEnabled: false,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const noJsPage = await noJsContext.newPage();
+      await noJsPage.goto(contactPath(site, locale));
+      const noJsFallback = noJsPage.locator('section.inquiry noscript .fallback');
+      await expect(noJsFallback).toBeVisible();
+      await expect(noJsFallback).toContainText(f.noJsExplanation);
+      if (email) {
+        await expect(noJsFallback.locator('a[href^="mailto:"]')).toHaveCount(1);
+        await expect(noJsFallback.locator('a[href^="mailto:"]')).toHaveAttribute(
+          'href',
+          `mailto:${email}`,
+        );
+        await expect(noJsPage.locator('section.inquiry a[href^="mailto:"]:visible')).toHaveCount(1);
+      } else {
+        await expect(noJsFallback.locator('a[href^="mailto:"]')).toHaveCount(0);
+        await expect(noJsPage.locator('a[href^="mailto:"]')).toHaveCount(0);
+      }
+      expect(
+        await noJsPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+        `${locale} ${viewport.name} no-JS horizontal overflow`,
+      ).toBe(true);
+      await noJsContext.close();
+    }
+  }
+});
+
+test('pending submission drops redundant submit-helper while keeping single live status and aria-busy', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  await request.post(controlURL, { data: { delay: 1200 } });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+
+  await page.getByLabel(f.fullName, { exact: true }).fill('Clara Mendoza');
+  await page.getByLabel(f.email, { exact: true }).fill('clara.mendoza@northstar.test');
+  await page
+    .getByLabel(messageLabel(site, locale), { exact: true })
+    .fill('Requesting lead time for 50 DN80 flanged gate valves.');
+
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+
+  await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.getByRole('button', { name: f.submitting, exact: true })).toBeDisabled();
+  await expect(page.locator('[data-form-status]')).toHaveText(f.submitting);
+  await expect(page.locator('[data-submit-helper]')).toBeHidden();
+  await expect(page.locator('[data-submit-helper]')).toHaveText('');
+
+  await expect(page.locator('[data-form-status]')).toContainText(`${f.referenceLabel}: INQ-`);
+  await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'false');
+});
+
+test('draft restoration notice, explicit discard, focus management, and draft safety across desktop and mobile', async ({
+  browser,
+  baseURL,
+  request,
+  controlURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+
+      // Fresh visit: no draft notice.
+      await page.goto(contactPath(site, locale));
+      await dismissConsent(page, site);
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      if (f.draft) {
+        await expect(notice).toBeHidden();
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
+
+      // Whitespace-only draft does not trigger restored notice.
+      await page.evaluate(() => {
+        sessionStorage.setItem('other-session-key', 'preserve-me');
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({ fullName: '   ', email: '', message: '\n  ' }),
+        );
+      });
+      await page.reload();
+      await expect(notice).toBeHidden();
+
+      // Real draft saved -> reload restores values and shows localized notice + discard action when configured.
+      await page.getByLabel(f.fullName, { exact: true }).fill('Tomasz Nowak');
+      await page.getByLabel(f.email, { exact: true }).fill('not-an-email');
+      await page
+        .getByLabel(messageLabel(site, locale), { exact: true })
+        .fill('Need stainless check valves for Q3 delivery.');
+      await page.reload();
+
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Tomasz Nowak');
+      if (f.draft) {
+        await expect(notice).toBeVisible();
+        await expect(notice).toContainText(f.draft.restored);
+        await expect(discard).toBeVisible();
+        await expect(discard).toHaveText(f.draft.discard);
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+          `${locale} ${viewport.name} draft notice horizontal overflow`,
+        ).toBe(true);
+
+        // Blur the untouched restored invalid email to confirm discard clears errors on cleared restored fields.
+        await page.getByLabel(f.email, { exact: true }).focus();
+        await page.getByLabel(f.email, { exact: true }).blur();
+        await expect(page.locator('#email-error')).toBeVisible();
+
+        // Explicit discard clears inquiry-draft, preserves unrelated sessionStorage keys,
+        // resets fields/errors/counter, hides notice, and focuses fullName.
+        await discard.click();
+        await expect(notice).toBeHidden();
+        await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
+        await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('');
+        await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue('');
+        await expect(page.locator('#email-error')).toBeHidden();
+        await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+        await expect(page.getByLabel(f.fullName, { exact: true })).toBeFocused();
+        expect(
+          await page.evaluate(() => ({
+            draft: sessionStorage.getItem('inquiry-draft'),
+            other: sessionStorage.getItem('other-session-key'),
+          })),
+        ).toEqual({ draft: null, other: 'preserve-me' });
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
+
+      // Uncertain delivery preserves draft and restored notice does not vanish on reload without explicit discard.
+      await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
+      await page.getByLabel(f.fullName, { exact: true }).fill('Hana Sato');
+      await page.getByLabel(f.email, { exact: true }).fill('hana.sato@pipeline.test');
+      await page
+        .getByLabel(messageLabel(site, locale), { exact: true })
+        .fill('Confirm pressure rating options.');
+      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      await expect(page.locator('[data-form-status]')).toHaveAttribute('data-state', 'warning');
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Hana Sato');
+      expect(
+        await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft')!).fullName),
+      ).toBe('Hana Sato');
+
+      // Confirmed success hides notice, clears draft, resets form, and shows reference ID;
+      // discard button is disabled while submission is pending.
+      await page.reload();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+      await request.post(controlURL, { data: { delay: 600, email: 'accept', airtable: 'accept' } });
+      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      if (f.draft) await expect(discard).toBeDisabled();
+      await expect(page.locator('[data-form-status]')).toHaveAttribute('data-state', 'success');
+      await expect(page.locator('[data-form-status]')).toContainText(`${f.referenceLabel}: INQ-`);
+      await expect(notice).toBeHidden();
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      expect(await page.evaluate(() => sessionStorage.getItem('other-session-key'))).toBe(
+        'preserve-me',
+      );
+      await request.post(controlURL, { data: { delay: 0 } });
+
+      // Newer non-empty input already present before restoreDraft runs is never overwritten.
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Older Stored Name',
+            email: 'stored@example.test',
+            message: '',
+          }),
+        );
+      });
+      await page.route(
+        (url) => url.pathname === contactPath(site, locale),
+        async (route) => {
+          if (route.request().resourceType() !== 'document') return route.continue();
+          const response = await route.fetch();
+          const html = (await response.text()).replace(
+            'id="fullName"',
+            'id="fullName" value="Newer User Edit"',
+          );
+          await route.fulfill({ response, body: html });
+        },
+      );
+      await page.reload();
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Newer User Edit');
+      await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('stored@example.test');
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+
+      await context.close();
+    }
+  }
+});
+
+test('draft discard preserves autofilled/edited fields, errors, hidden inputs, handles disabled storage and uncertain delivery across desktop and mobile', async ({
+  browser,
+  baseURL,
+  request,
+  controlURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      // (i) Partial restore + independent autofill, unrelated error, hidden inputs, and unrelated storage key.
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await page.addInitScript(() => {
+        if (window.name !== 'simulate-autofill') return;
+        window.name = '';
+        const observer = new MutationObserver(() => {
+          const fullName = document.getElementById('fullName') as HTMLInputElement | null;
+          const email = document.getElementById('email') as HTMLInputElement | null;
+          if (fullName && email) {
+            fullName.value = 'Autofilled Buyer';
+            email.value = 'bad-autofill-email';
+            observer.disconnect();
+          }
+        });
+        observer.observe(document, { childList: true, subtree: true });
+      });
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      await page.evaluate(() => {
+        sessionStorage.setItem('unrelated-app-key', 'keep-intact');
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Stale Stored Name',
+            email: 'stale@example.test',
+            message: 'Restored draft message only.',
+          }),
+        );
+        window.name = 'simulate-autofill';
+      });
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue('Autofilled Buyer');
+      await expect(emailInput).toHaveValue('bad-autofill-email');
+      await expect(messageInput).toHaveValue('Restored draft message only.');
+
+      if (f.draft) {
+        await expect(notice).toBeVisible();
+
+        // Trigger an unrelated validation error on the independently autofilled email field
+        // and populate hidden honeypot + Turnstile hidden input before clicking discard.
+        await emailInput.focus();
+        await emailInput.blur();
+        await expect(page.locator('#email-error')).toBeVisible();
+        await page.evaluate(() => {
+          const website = document.getElementById('website') as HTMLInputElement;
+          website.value = 'honeypot-sentinel';
+          const slot = document.querySelector('[data-turnstile]')!;
+          const ts = document.createElement('input');
+          ts.type = 'hidden';
+          ts.name = 'cf-turnstile-response';
+          ts.value = 'turnstile-sentinel';
+          slot.append(ts);
+        });
+
+        await discard.click();
+        await expect(notice).toBeHidden();
+        await expect(messageInput).toHaveValue('');
+        await expect(fullNameInput).toHaveValue('Autofilled Buyer');
+        await expect(emailInput).toHaveValue('bad-autofill-email');
+        await expect(page.locator('#email-error')).toBeVisible();
+        await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+        await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+        await expect(messageInput).toBeFocused();
+        expect(
+          await page.evaluate(() => ({
+            website: (document.getElementById('website') as HTMLInputElement).value,
+            turnstile: (
+              document.querySelector(
+                'input[name="cf-turnstile-response"]',
+              ) as HTMLInputElement | null
+            )?.value,
+            draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+            other: sessionStorage.getItem('unrelated-app-key'),
+          })),
+        ).toEqual({
+          website: 'honeypot-sentinel',
+          turnstile: 'turnstile-sentinel',
+          draft: {
+            fullName: 'Autofilled Buyer',
+            email: 'bad-autofill-email',
+            message: '',
+          },
+          other: 'keep-intact',
+        });
+
+        // Reload: preserved fields survive and discarded message is not re-injected.
+        await page.reload();
+        await expect(fullNameInput).toHaveValue('Autofilled Buyer');
+        await expect(emailInput).toHaveValue('bad-autofill-email');
+        await expect(messageInput).toHaveValue('');
+        expect(await page.evaluate(() => sessionStorage.getItem('unrelated-app-key'))).toBe(
+          'keep-intact',
+        );
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
+
+      // (ii) User edits a restored field or adds another field after restore:
+      // notice retires immediately (when present), newer edits persist across reload, unrelated errors & hidden inputs stay intact.
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Restored Name',
+            email: '',
+            message: 'Restored Note',
+          }),
+        );
+      });
+      await page.reload();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+
+      await page.evaluate(() => {
+        const website = document.getElementById('website') as HTMLInputElement;
+        website.value = 'hp-after-edit';
+        const slot = document.querySelector('[data-turnstile]')!;
+        const ts = document.createElement('input');
+        ts.type = 'hidden';
+        ts.name = 'cf-turnstile-response';
+        ts.value = 'ts-after-edit';
+        slot.append(ts);
+      });
+      await emailInput.focus();
+      await emailInput.blur();
+      await expect(page.locator('#email-error')).toBeVisible();
+
+      // Editing a restored field retires the notice without clearing unrelated error or hidden inputs.
+      await fullNameInput.fill('Edited Buyer Name');
+      await expect(notice).toBeHidden();
+      await expect(page.locator('#email-error')).toBeVisible();
+      expect(
+        await page.evaluate(() => ({
+          website: (document.getElementById('website') as HTMLInputElement).value,
+          turnstile: (
+            document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null
+          )?.value,
+        })),
+      ).toEqual({ website: 'hp-after-edit', turnstile: 'ts-after-edit' });
+
+      // Reload preserves newer edit; then adding input to another empty field also retires notice.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('Edited Buyer Name');
+      await expect(messageInput).toHaveValue('Restored Note');
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+
+      await emailInput.fill('added.buyer@example.test');
+      await expect(notice).toBeHidden();
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('Edited Buyer Name');
+      await expect(emailInput).toHaveValue('added.buyer@example.test');
+      await expect(messageInput).toHaveValue('Restored Note');
+      expect(await page.evaluate(() => sessionStorage.getItem('unrelated-app-key'))).toBe(
+        'keep-intact',
+      );
+
+      // (iv) Uncertain delivery (DELIVERY_UNCONFIRMED) preserves edits with no automatic retry.
+      await request.post(controlURL, {
+        data: { reset: true, email: 'reject', airtable: 'reject' },
+      });
+      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      await expect(page.locator('[data-form-status]')).toHaveAttribute('data-state', 'warning');
+      await page.waitForTimeout(400);
+      const afterUncertain = await (await request.get(controlURL)).json();
+      expect(
+        afterUncertain.calls.filter((call: { url: string }) => call.url.includes('api.resend.com')),
+      ).toHaveLength(1);
+      await expect(fullNameInput).toHaveValue('Edited Buyer Name');
+      await expect(emailInput).toHaveValue('added.buyer@example.test');
+      await expect(messageInput).toHaveValue('Restored Note');
+      expect(
+        await page.evaluate(() => ({
+          draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({
+        draft: {
+          fullName: 'Edited Buyer Name',
+          email: 'added.buyer@example.test',
+          message: 'Restored Note',
+        },
+        other: 'keep-intact',
+      });
+      await context.close();
+
+      // (iii) Disabled sessionStorage: no bogus draft notice and submission still works normally.
+      await request.post(controlURL, {
+        data: { reset: true, email: 'accept', airtable: 'accept' },
+      });
+      const noStorageContext = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const noStoragePage = await noStorageContext.newPage();
+      await noStoragePage.addInitScript(() => {
+        const denied = () => {
+          throw new DOMException('Storage disabled', 'SecurityError');
+        };
+        Object.defineProperty(window, 'sessionStorage', {
+          configurable: true,
+          value: {
+            getItem: denied,
+            setItem: denied,
+            removeItem: denied,
+            clear: denied,
+            key: () => null,
+            length: 0,
+          },
+        });
+      });
+      await mockWidget(noStoragePage);
+      await noStoragePage.goto(routePath);
+      await dismissConsent(noStoragePage, site);
+      await expect(noStoragePage.locator('[data-draft-notice]')).toBeHidden();
+      await noStoragePage.getByLabel(f.fullName, { exact: true }).fill('No Storage Buyer');
+      await noStoragePage.getByLabel(f.email, { exact: true }).fill('nostorage@example.test');
+      await noStoragePage
+        .getByLabel(messageLabel(site, locale), { exact: true })
+        .fill('Submitting with storage denied.');
+      await noStoragePage.getByRole('button', { name: f.submit, exact: true }).click();
+      await expect(noStoragePage.locator('[data-form-status]')).toHaveAttribute(
+        'data-state',
+        'success',
+      );
+      await expect(noStoragePage.locator('[data-form-status]')).toContainText(
+        `${f.referenceLabel}: INQ-`,
+      );
+      await noStorageContext.close();
     }
   }
 });

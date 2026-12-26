@@ -1477,9 +1477,35 @@ input[type='checkbox'] {
 [data-inquiry-form] > * + * {
   margin-top: 32px;
 }
-/* Empty live regions keep their place in the DOM without adding a gap. */
-[data-inquiry-form] > .form-status:empty {
+/* Empty live regions and hidden draft notices keep their place in the DOM without adding a gap. */
+[data-inquiry-form] > .form-status:empty,
+[data-inquiry-form] > .draft-notice[hidden] + * {
   margin-top: 0;
+}
+.draft-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--card);
+  color: var(--card-foreground);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+.draft-notice p {
+  margin: 0;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.draft-discard {
+  height: auto;
+  min-height: 36px;
+  padding: 6px 12px;
+  white-space: normal;
 }
 .field-pair {
   display: grid;
@@ -1656,7 +1682,7 @@ textarea[aria-invalid='true'] {
   line-height: 1.25rem;
   color: var(--muted-foreground);
 }
-/* No-JS and mailbox notes: quiet cards like the reference site's static fallback. */
+/* No-JS fallback note: quiet card like the reference site's static fallback. */
 .fallback {
   margin: 0 0 24px;
   padding: 24px;
@@ -1667,8 +1693,11 @@ textarea[aria-invalid='true'] {
   font-size: 0.875rem;
   line-height: 1.5rem;
 }
-.inquiry > .fallback {
-  margin: 24px 0 0;
+.fallback p {
+  margin: 0;
+}
+.fallback p + p {
+  margin-top: 12px;
 }
 .fallback a {
   overflow-wrap: anywhere;

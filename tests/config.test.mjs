@@ -28,7 +28,7 @@ import {
 } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
-import { loadSite } from './site-config.mjs';
+import { loadSite, testBuildEnv } from './site-config.mjs';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -1500,6 +1500,7 @@ const frozenSiteRoutes = ({
   extraPagesCode = '',
   navMenusCode = '[]',
   exportNavMenus = true,
+  contactPageCode = "{ key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true }",
   termsPageCode = "{ key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false }",
 }) => `export const localeTable = ${localeTableCode} as const satisfies Record<string, { name: string; ogLocale: string }>;
 export type Locale = keyof typeof localeTable;
@@ -1508,7 +1509,7 @@ export const defaultLocale = locales[0];
 export type PageKind = 'home' | 'contact' | 'legal' | 'content';
 export const pages = [
   { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
-  { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+  ${contactPageCode},
   { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
   ${termsPageCode},${extraPagesCode ? `\n  ${extraPagesCode}` : ''}
 ] as const satisfies readonly {
@@ -2618,5 +2619,297 @@ test('custom footer navigation and support labels are preserved, fall back when 
   } finally {
     if (isolatedFromConsumer) rmSync(isolatedFromConsumer, { recursive: true, force: true });
     rmSync(consumerCheckout, { recursive: true, force: true });
+  }
+});
+
+test('inquiry.form.draft schema validation and derived-site fallback/custom-copy HTML scoping', async () => {
+  const sampleLocale = locales[0];
+  const sample = JSON.parse(
+    readFileSync(new URL(`../src/content/${sampleLocale}/messages.json`, import.meta.url), 'utf8'),
+  );
+  const customDraft = structuredClone(sample);
+  customDraft.inquiry.form.draft = {
+    restored: 'Saved inquiry draft loaded.',
+    discard: 'Clear saved draft',
+  };
+  assert.deepEqual(
+    assertValidMessages(sampleLocale, customDraft).inquiry.form.draft,
+    customDraft.inquiry.form.draft,
+  );
+
+  // Legacy derived-site locale without inquiry.form.draft and with legacy submitHelper.submitting must remain valid.
+  const legacyLocale = structuredClone(sample);
+  delete legacyLocale.inquiry.form.draft;
+  legacyLocale.inquiry.form.submitHelper.submitting = 'Sending your inquiry…';
+  assert.equal(assertValidMessages(sampleLocale, legacyLocale).inquiry.form.draft, undefined);
+
+  const missingRestored = structuredClone(customDraft);
+  delete missingRestored.inquiry.form.draft.restored;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, missingRestored),
+    /Invalid messages[\s\S]*restored/,
+  );
+
+  const missingDiscard = structuredClone(customDraft);
+  delete missingDiscard.inquiry.form.draft.discard;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, missingDiscard),
+    /Invalid messages[\s\S]*discard/,
+  );
+
+  for (const blank of ['', '   ']) {
+    const blankRestored = structuredClone(customDraft);
+    blankRestored.inquiry.form.draft.restored = blank;
+    assert.throws(
+      () => assertValidMessages(sampleLocale, blankRestored),
+      /Invalid messages[\s\S]*restored/,
+    );
+
+    const blankDiscard = structuredClone(customDraft);
+    blankDiscard.inquiry.form.draft.discard = blank;
+    assert.throws(
+      () => assertValidMessages(sampleLocale, blankDiscard),
+      /Invalid messages[\s\S]*discard/,
+    );
+  }
+
+  const wrongType = structuredClone(customDraft);
+  wrongType.inquiry.form.draft.discard = 42;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, wrongType),
+    /Invalid messages[\s\S]*discard/,
+  );
+
+  // Derived-site HTML verification: configured .test email vs empty email vs single-locale custom/legacy draft copy.
+  const env = {
+    ...process.env,
+    ...testBuildEnv,
+    PUBLIC_SITE_URL: 'https://alpine-pumps.test',
+    PUBLIC_TURNSTILE_SITE_KEY: '1x00000000000000000000AA',
+  };
+  const buildInFixture = (fixtureRoot) => {
+    const result = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixtureRoot,
+        encoding: 'utf8',
+        env,
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  };
+  const contactHtmlPath = (fixtureRoot, locale, pathFor) =>
+    join(fixtureRoot, 'dist/client', join(pathFor(locale, 'contact'), 'index.html').slice(1));
+
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-form-fallback-'));
+  const singleFixture = mkdtempSync(join(tmpdir(), 'astro-form-single-locale-'));
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const siteDataPath = join(fixture, 'src/site-data.json');
+    const siteData = JSON.parse(readFileSync(siteDataPath, 'utf8'));
+
+    // 1. Configured .test email: mailto appears only inside <noscript>, [data-turnstile-fallback] (hidden),
+    //    and .contact-methods (never as a trailing static <p class="fallback"> after </form>).
+    siteData.contact = { ...siteData.contact, email: 'inquiries@alpine-pumps.test' };
+    writeFileSync(siteDataPath, JSON.stringify(siteData, null, 2));
+    buildInFixture(fixture);
+    const { defaultLocale: fixtureDefaultLocale, pathFor: fixturePathFor } = await loadSite(
+      fixture,
+      env,
+    );
+    const fixtureContactHtmlFile = contactHtmlPath(fixture, fixtureDefaultLocale, fixturePathFor);
+    const withEmailHtml = readFileSync(fixtureContactHtmlFile, 'utf8');
+    const inquiryMatch = withEmailHtml.match(/<section class="inquiry"[\s\S]*?<\/section>/);
+    assert.ok(inquiryMatch, 'contact page should render inquiry section');
+    const inquiryHtml = inquiryMatch[0];
+    assert.match(
+      inquiryHtml,
+      /<noscript>\s*<div class="fallback">[\s\S]*?mailto:inquiries@alpine-pumps\.test[\s\S]*?<\/div>\s*<\/noscript>/,
+    );
+    assert.match(
+      inquiryHtml,
+      /data-turnstile-fallback[^>]*hidden[\s\S]*?mailto:inquiries@alpine-pumps\.test/,
+    );
+    assert.equal(
+      inquiryHtml.match(/<\/form>[\s\S]*?mailto:/),
+      null,
+      'must not render a static mailto fallback after </form>',
+    );
+
+    // 2. Empty email: 0 generated fallback mailto links in the inquiry section (without banning unrelated page content).
+    siteData.contact = { ...siteData.contact, email: '' };
+    writeFileSync(siteDataPath, JSON.stringify(siteData, null, 2));
+    buildInFixture(fixture);
+    const noEmailHtml = readFileSync(fixtureContactHtmlFile, 'utf8');
+    const noEmailInquiryMatch = noEmailHtml.match(/<section class="inquiry"[\s\S]*?<\/section>/);
+    assert.ok(
+      noEmailInquiryMatch,
+      'contact page should render inquiry section when email is empty',
+    );
+    assert.equal(
+      noEmailInquiryMatch[0].includes('mailto:'),
+      false,
+      'must never fabricate a fallback email in the inquiry section',
+    );
+
+    // 3. Single-locale site with a self-owned registry (quoted locale key + custom contact path)
+    //    and custom draft copy renders custom strings and scoped fallback in built contact HTML.
+    const excludedSrcPaths = new Set([
+      resolve('src/content'),
+      resolve('src/site-routes.ts'),
+      resolve('src/site-data.json'),
+    ]);
+    cpSync(resolve('src'), join(singleFixture, 'src'), {
+      recursive: true,
+      filter: (source) => !excludedSrcPaths.has(source),
+    });
+    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc', 'tsconfig.json'])
+      cpSync(resolve(name), join(singleFixture, name), { recursive: true });
+    mkdirSync(join(singleFixture, 'public'), { recursive: true });
+    writeFileSync(join(singleFixture, 'public/opengraph-image.png'), minimalPng);
+    writeFileSync(
+      join(singleFixture, 'public/icon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123"/></svg>\n',
+    );
+    writeFileSync(
+      join(singleFixture, 'package.json'),
+      JSON.stringify({ type: 'module', private: true }),
+    );
+    symlinkSync(resolve('node_modules'), join(singleFixture, 'node_modules'), 'dir');
+
+    const singleLocale = 'fr-CA';
+    writeFileSync(
+      join(singleFixture, 'src/site-routes.ts'),
+      frozenSiteRoutes({
+        localeTableCode: `{
+  'fr-CA': { name: 'Français (Canada)', ogLocale: 'fr_CA' },
+}`,
+        contactPageCode:
+          "{ key: 'contact', path: '/request-quote', kind: 'contact', nav: 'main', sitemap: true }",
+      }),
+    );
+    writeFileSync(
+      join(singleFixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          name: 'Alpine Pumps',
+          description: 'Self-owned single-locale inquiry fixture',
+          contact: { email: 'inquiries@alpine-pumps.test' },
+          social: { twitter: '', linkedin: '' },
+          brandAssets: { ogImage: '/opengraph-image.png', favicon: '/icon.svg' },
+          readiness: {
+            ownerConfirmedIdentity: false,
+            legalReviewed: { [singleLocale]: false },
+          },
+          seo: {
+            titleTemplate: '%s | Alpine Pumps',
+            defaultTitle: 'Alpine Pumps',
+            defaultDescription: 'Self-owned single-locale inquiry fixture description.',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    mkdirSync(join(singleFixture, `src/content/${singleLocale}`), { recursive: true });
+    const singleMessages = structuredClone(sample);
+    delete singleMessages.navigation?.menus;
+    singleMessages.footer.sections.navigation = {
+      home: sample.footer.sections.navigation.home,
+      contact: sample.footer.sections.navigation.contact,
+    };
+    singleMessages.footer.sections.support = {
+      privacy: sample.footer.sections.support.privacy,
+      terms: sample.footer.sections.support.terms,
+    };
+    singleMessages.inquiry.form.draft = {
+      restored: 'Custom restored draft notice.',
+      discard: 'Clear saved draft',
+    };
+    writeFileSync(
+      join(singleFixture, `src/content/${singleLocale}/messages.json`),
+      JSON.stringify(singleMessages, null, 2),
+    );
+    for (const page of ['contact', 'privacy', 'terms'])
+      writePage(singleFixture, singleLocale, page, `Alpine ${singleLocale} ${page} copy.`);
+
+    buildInFixture(singleFixture);
+    const { defaultLocale: singleDefaultLocale, pathFor: singlePathFor } = await loadSite(
+      singleFixture,
+      env,
+    );
+    assert.equal(singleDefaultLocale, singleLocale);
+    assert.equal(singlePathFor(singleDefaultLocale, 'contact'), '/request-quote');
+    const singleContactHtml = readFileSync(
+      contactHtmlPath(singleFixture, singleDefaultLocale, singlePathFor),
+      'utf8',
+    );
+    assert.ok(singleContactHtml.includes('Custom restored draft notice.'));
+    assert.ok(singleContactHtml.includes('Clear saved draft'));
+    const singleInquiryMatch = singleContactHtml.match(
+      /<section class="inquiry"[\s\S]*?<\/section>/,
+    );
+    assert.ok(singleInquiryMatch, 'single-locale custom-path contact page renders inquiry section');
+    assert.match(
+      singleInquiryMatch[0],
+      /<noscript>\s*<div class="fallback">[\s\S]*?mailto:inquiries@alpine-pumps\.test[\s\S]*?<\/div>\s*<\/noscript>/,
+    );
+    assert.equal(
+      singleInquiryMatch[0].match(/<\/form>[\s\S]*?mailto:/),
+      null,
+      'single-locale custom-path contact page must not render a static mailto fallback after </form>',
+    );
+
+    // 4. Legacy single-locale site without inquiry.form.draft (and with legacy submitHelper.submitting)
+    //    builds cleanly and omits draft notice/discard controls instead of rendering blank or English fallback copy.
+    const legacySingleMessages = structuredClone(singleMessages);
+    delete legacySingleMessages.inquiry.form.draft;
+    legacySingleMessages.inquiry.form.submitHelper.submitting = 'Envoi en cours…';
+    writeFileSync(
+      join(singleFixture, `src/content/${singleLocale}/messages.json`),
+      JSON.stringify(legacySingleMessages, null, 2),
+    );
+    buildInFixture(singleFixture);
+    const legacyContactHtml = readFileSync(
+      contactHtmlPath(singleFixture, singleDefaultLocale, singlePathFor),
+      'utf8',
+    );
+    const legacyInquiryMatch = legacyContactHtml.match(
+      /<section class="inquiry"[\s\S]*?<\/section>/,
+    );
+    assert.ok(legacyInquiryMatch, 'legacy single-locale contact page renders inquiry section');
+    assert.equal(
+      legacyInquiryMatch[0].includes('data-draft-notice'),
+      false,
+      'must not render draft notice when inquiry.form.draft is absent',
+    );
+    assert.equal(
+      legacyInquiryMatch[0].includes('data-draft-discard'),
+      false,
+      'must not render draft discard control when inquiry.form.draft is absent',
+    );
+    assert.equal(
+      legacyInquiryMatch[0].includes('Draft restored'),
+      false,
+      'must not render fallback English draft copy when inquiry.form.draft is absent',
+    );
+  } finally {
+    rmSync(singleFixture, { recursive: true, force: true });
+    rmSync(fixture, { recursive: true, force: true });
   }
 });

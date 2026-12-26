@@ -17,17 +17,28 @@ export function saveDraft(form: HTMLFormElement): boolean {
     return false;
   }
 }
-export function restoreDraft(form: HTMLFormElement): void {
+export type DraftFieldName = keyof typeof inquiryLimits;
+export function restoreDraft(form: HTMLFormElement): Partial<Record<DraftFieldName, string>> {
+  const restored: Partial<Record<DraftFieldName, string>> = {};
   try {
     const draft: unknown = JSON.parse(sessionStorage.getItem(key) || 'null');
-    if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return;
-    for (const [name, limit] of Object.entries(inquiryLimits)) {
+    if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return restored;
+    for (const [name, limit] of Object.entries(inquiryLimits) as [DraftFieldName, number][]) {
       const value = (draft as Record<string, unknown>)[name];
-      if (typeof value === 'string')
-        (form.elements.namedItem(name) as HTMLInputElement).value = value.slice(0, limit);
+      if (typeof value === 'string') {
+        const clamped = value.slice(0, limit);
+        if (!clamped.trim()) continue;
+        const control = form.elements.namedItem(name) as
+          HTMLInputElement | HTMLTextAreaElement | null;
+        if (!control || control.value !== '') continue;
+        control.value = clamped;
+        restored[name] = clamped;
+      }
     }
+    return restored;
   } catch {
     /* Storage denial cannot disable the form. */
+    return restored;
   }
 }
 export function clearDraft(): void {
