@@ -37,7 +37,7 @@ export interface ContentPage {
     /** One visible sentence under the page title. */
     description?: string;
     updatedAt: string;
-    seo: { title: string; description: string };
+    seo: { title?: string; description: string };
     /** Shown as plain questions and answers after the body, and as FAQPage structured data. */
     faq?: FaqItem[];
   };
@@ -86,6 +86,18 @@ const missing = locales.flatMap((locale) => [
 ]);
 if (missing.length)
   throw new Error(`Registered languages and pages need their content:\n${missing.join('\n')}`);
+// Every enabled non-home page needs a visible title; an empty one would build an empty <h1>.
+const titleProblems = locales.flatMap((locale) =>
+  pages
+    .filter((page) => page.key !== 'home')
+    .flatMap((page) => {
+      const title: unknown = pageFiles[`./content/${locale}/${page.key}.ts`]?.metadata?.title;
+      return typeof title === 'string' && title.trim() !== ''
+        ? []
+        : [`src/content/${locale}/${page.key}.ts: metadata.title must be non-empty text`];
+    }),
+);
+if (titleProblems.length) throw new Error(`Invalid page title:\n${titleProblems.join('\n')}`);
 // Page modules written as plain JSON skip the type check, so the FAQ shape is checked here:
 // an empty question or answer would publish an empty structured-data entry.
 const faqProblems = Object.entries(pageFiles).flatMap(([file, page]) => {
@@ -117,6 +129,12 @@ export function menuLabels(locale: Locale, menu: NavMenu) {
 }
 export function pageContent(locale: Locale, page: Exclude<PageKey, 'home'>): ContentPage {
   return pageFiles[`./content/${locale}/${page}.ts`]!;
+}
+export function pageSeoTitle(locale: Locale, page: PageKey): string {
+  if (page === 'home') return messages(locale).home.metadata.title || site.seo.defaultTitle;
+  const { metadata } = pageContent(locale, page);
+  const seoTitle = typeof metadata.seo?.title === 'string' ? metadata.seo.title.trim() : '';
+  return seoTitle || metadata.title.trim();
 }
 export function shouldIndex(page: PageKey) {
   return (
