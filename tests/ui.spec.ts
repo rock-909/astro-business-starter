@@ -1634,7 +1634,7 @@ test('on standard phone and desktop viewports, header and cookie card stay stick
   }
 });
 
-test('Customize sits on the left but is reached last, and Tab moves straight into the options it reveals', async ({
+test('Customize sits on the left and matches forward Tab order through decisions and expanded options', async ({
   page,
   site,
 }) => {
@@ -1653,6 +1653,7 @@ test('Customize sits on the left but is reached last, and Tab moves straight int
     expect(customizeBox.x + customizeBox.width).toBeLessThan(rejectBox.x);
     expect(rejectBox.x + rejectBox.width).toBeLessThan(allowBox.x);
     expect(Math.abs(rejectBox.width - allowBox.width)).toBeLessThanOrEqual(1);
+    expect(await button.evaluate((element) => getComputedStyle(element).order)).toBe('0');
     const collapsed = await button.evaluate((element) => getComputedStyle(element).backgroundColor);
     await button.focus();
     await page.keyboard.press('Enter');
@@ -1661,7 +1662,13 @@ test('Customize sits on the left but is reached last, and Tab moves straight int
     expect(await button.evaluate((element) => getComputedStyle(element).backgroundColor)).not.toBe(
       collapsed,
     );
-    for (const label of [cookie.analytics, cookie.advertising, cookie.saveChoices]) {
+    for (const label of [
+      cookie.rejectAll,
+      cookie.acceptAll,
+      cookie.analytics,
+      cookie.advertising,
+      cookie.saveChoices,
+    ]) {
       await page.keyboard.press('Tab');
       expect(
         await page.evaluate(
@@ -1945,16 +1952,16 @@ test('choosing after reopening cookie settings hands focus back to the footer co
     await page.goto(site.pathFor(locale, 'privacy'));
     await dismissConsent(page, site);
     const trigger = page.getByRole('button', { name: cookie.settings, exact: true });
-    // Once with a quick choice, once through the expanded options.
+    // Once with a quick choice, once through the expanded options, using forward Tab only.
     for (const finalChoice of [cookie.rejectAll, cookie.saveChoices]) {
       await trigger.focus();
       await page.keyboard.press('Enter');
       await expect(page.getByRole('button', { name: cookie.customize, exact: true })).toBeFocused();
       if (finalChoice === cookie.saveChoices) {
         await page.keyboard.press('Enter');
-        for (let step = 0; step < 3; step++) await page.keyboard.press('Tab');
+        for (let step = 0; step < 5; step++) await page.keyboard.press('Tab');
       } else {
-        for (let step = 0; step < 2; step++) await page.keyboard.press('Shift+Tab');
+        await page.keyboard.press('Tab');
       }
       await expect(page.getByRole('button', { name: finalChoice, exact: true })).toBeFocused();
       await page.keyboard.press('Enter');
@@ -1977,11 +1984,192 @@ test('a pointer click that leaves focus on the page still hands focus back after
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await trigger.dispatchEvent('click');
   await expect(page.getByRole('button', { name: cookie.customize, exact: true })).toBeFocused();
-  for (let step = 0; step < 2; step++) await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: cookie.rejectAll, exact: true })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.locator('[data-cookie-banner]')).toBeHidden();
   await expect(trigger).toBeFocused();
+});
+
+test('dismissing the cookie card on a first visit moves focus to main content without stealing external focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const { cookie } = site.messages(locale);
+  const main = page.locator('#main-content');
+  const banner = page.locator('[data-cookie-banner]');
+
+  // All three first-visit dismissal paths keep keyboard focus on #main-content instead of body.
+  await page.setViewportSize({ width: 1280, height: 480 });
+  for (const action of [cookie.rejectAll, cookie.acceptAll, cookie.saveChoices]) {
+    await page.goto(site.pathFor(locale, 'privacy'));
+    await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    await page.reload();
+    await expect(banner).toBeVisible();
+    if (action === cookie.saveChoices) {
+      await banner.getByRole('button', { name: cookie.customize, exact: true }).click();
+    }
+    const control = banner.getByRole('button', { name: action, exact: true });
+    await control.focus();
+    await page.evaluate(() => window.scrollTo(0, 120));
+    const scrollBefore = await page.evaluate(() => window.scrollY);
+    expect(scrollBefore).toBeGreaterThan(0);
+    await page.keyboard.press('Enter');
+    await expect(banner).toBeHidden();
+    await expect(main).toBeFocused();
+    expect(await page.evaluate(() => window.scrollY)).toBe(scrollBefore);
+  }
+
+  // When focus is outside the banner (e.g. external/mouse focus), dismissal must not steal it.
+  await page.goto(site.pathFor(locale, 'home'));
+  await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+  await page.reload();
+  await expect(banner).toBeVisible();
+  const externalControl = page.locator('[data-site-header] a[href]').first();
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await banner.getByRole('button', { name: cookie.rejectAll, exact: true }).dispatchEvent('click');
+  await expect(banner).toBeHidden();
+  await expect(externalControl).toBeFocused();
+
+  // Cross-tab storage sync preserves external focus, but rescues focus if it was inside the card.
+  await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+  await page.reload();
+  await expect(banner).toBeVisible();
+  await externalControl.focus();
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'cookie-consent',
+      JSON.stringify({
+        consent: { necessary: true, analytics: false, advertising: false },
+        updatedAt: new Date().toISOString(),
+        version: 3,
+      }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'cookie-consent' }));
+  });
+  await expect(banner).toBeHidden();
+  await expect(externalControl).toBeFocused();
+
+  await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+  await page.reload();
+  await expect(banner).toBeVisible();
+  await banner.getByRole('button', { name: cookie.rejectAll, exact: true }).focus();
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'cookie-consent',
+      JSON.stringify({
+        consent: { necessary: true, analytics: false, advertising: false },
+        updatedAt: new Date().toISOString(),
+        version: 3,
+      }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'cookie-consent' }));
+  });
+  await expect(banner).toBeHidden();
+  await expect(main).toBeFocused();
+});
+
+test('cross-tab cookie dismissal clears a stale footer opener while preserving external focus', async ({
+  page,
+  context,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const { cookie } = site.messages(locale);
+  const banner = page.locator('[data-cookie-banner]');
+  const main = page.locator('#main-content');
+  const footerTrigger = page.getByRole('button', { name: cookie.settings, exact: true });
+
+  await page.goto(site.pathFor(locale, 'privacy'));
+  await dismissConsent(page, site);
+  await expect(banner).toBeHidden();
+
+  const sibling = await context.newPage();
+  await mockWidget(sibling);
+  await sibling.goto(site.pathFor(locale, 'home'));
+  const siblingBanner = sibling.locator('[data-cookie-banner]');
+  await expect(siblingBanner).toBeHidden();
+
+  // Tab A reopens the cookie card from the footer (recording opener), then moves focus outside.
+  await footerTrigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeVisible();
+  await expect(siblingBanner).toBeVisible();
+  const externalControl = page.locator('[data-site-header] a[href]').first();
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+
+  // Tab B consents, hiding Tab A's card via storage sync without stealing external focus.
+  await siblingBanner.getByRole('button', { name: cookie.rejectAll, exact: true }).click();
+  await expect(siblingBanner).toBeHidden();
+  await expect(banner).toBeHidden();
+  await expect(externalControl).toBeFocused();
+
+  // Tab B reopens and withdraws consent, making Tab A's card reappear unprompted.
+  await sibling.getByRole('button', { name: cookie.settings, exact: true }).click();
+  await expect(siblingBanner).toBeVisible();
+  await expect(banner).toBeVisible();
+
+  // Choosing in Tab A must move focus to #main-content rather than the stale footer trigger.
+  await banner.getByRole('button', { name: cookie.rejectAll, exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeHidden();
+  await expect(main).toBeFocused();
+  await sibling.close();
+});
+
+test('dismissing the language suggestion bar moves focus to the header without stealing external focus', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const [first, second] = [homeLocale(site), secondLocale(site)];
+  test.skip(!second, 'single-language site: nothing to suggest');
+  const suggested = site.messages(first).languageSuggestion;
+
+  for (const viewport of [
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ]) {
+    const context = await browser.newContext({ baseURL, locale: first, viewport });
+    const page = await context.newPage();
+    await page.goto(site.pathFor(second!, 'home'));
+    const bar = page.getByRole('region', { name: suggested.label });
+    await expect(bar).toBeVisible();
+    const dismiss = bar.getByRole('button', { name: suggested.dismiss, exact: true });
+    await dismiss.focus();
+    await page.keyboard.press('Enter');
+    await expect(bar).toBeHidden();
+    const active = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      return {
+        tag: el?.tagName ?? '',
+        id: el?.id ?? '',
+        inHeader: !!el?.closest('[data-site-header]'),
+        visible: !!el && el.getClientRects().length > 0,
+      };
+    });
+    expect(active.tag).not.toBe('BODY');
+    expect(active.inHeader || active.id === 'main-content').toBe(true);
+    expect(active.visible).toBe(true);
+    await context.close();
+  }
+
+  // External focus outside the language bar is not stolen when the bar is dismissed.
+  const context = await browser.newContext({ baseURL, locale: first });
+  const page = await context.newPage();
+  await page.goto(site.pathFor(second!, 'home'));
+  const bar = page.getByRole('region', { name: suggested.label });
+  await expect(bar).toBeVisible();
+  const externalControl = page.locator('[data-cookie-banner] a[href]').first();
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await bar.getByRole('button', { name: suggested.dismiss, exact: true }).dispatchEvent('click');
+  await expect(bar).toBeHidden();
+  await expect(externalControl).toBeFocused();
+  await context.close();
 });
 
 test('the language menu opens on hover or click, checks the current language and closes on Escape; one language shows none', async ({

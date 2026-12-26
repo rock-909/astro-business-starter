@@ -615,3 +615,51 @@ test('inquiry form status banner shows focus-visible outline in default and forc
   expect(forcedColorsOutline.outlineStyle).toBe('solid');
   expect(forcedColorsOutline.outlineWidth).toBe('3px');
 });
+
+test('cookie banner DOM order matches visual order and forward Tab sequence on first visit and reopen', async ({
+  page,
+  site,
+}) => {
+  const locale = site.locales[0];
+  const { cookie } = site.messages(locale);
+  await page.goto(site.pathFor(locale, 'home'));
+  const banner = page.getByRole('region', { name: cookie.title });
+  await expect(banner).toBeVisible();
+  const customize = banner.getByRole('button', { name: cookie.customize, exact: true });
+  const reject = banner.getByRole('button', { name: cookie.rejectAll, exact: true });
+  const accept = banner.getByRole('button', { name: cookie.acceptAll, exact: true });
+
+  expect(await customize.evaluate((el) => getComputedStyle(el).order)).toBe('0');
+  const [cBox, rBox, aBox] = await Promise.all([
+    customize.boundingBox(),
+    reject.boundingBox(),
+    accept.boundingBox(),
+  ]);
+  expect(cBox!.x + cBox!.width).toBeLessThan(rBox!.x);
+  expect(rBox!.x + rBox!.width).toBeLessThan(aBox!.x);
+
+  // First visit: forward Tab moves Customize -> Reject all -> Allow all, and dismissal focuses #main-content.
+  await customize.focus();
+  await page.keyboard.press('Tab');
+  await expect(reject).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(accept).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeHidden();
+  await expect(page.locator('#main-content')).toBeFocused();
+
+  // Reopen from footer: Customize is focused first, forward Tab reaches Reject all and Allow all,
+  // and closing returns focus to the footer trigger.
+  const trigger = page.getByRole('button', { name: cookie.settings, exact: true });
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeVisible();
+  await expect(customize).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(reject).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(accept).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
