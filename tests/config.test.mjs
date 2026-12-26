@@ -411,7 +411,7 @@ test('readiness rejects template copy wherever it renders and accepts owner-rewr
       messages.home.description = starter;
       messages.home.metadata.description = starter;
       messages['structured-data'].website.description = starter;
-      messages.navigation.siteDescription = starter;
+      messages.navigation.contactSales = starter;
       // Only rendered in states readiness already blocks, or not template copy at all.
       messages.experiment.label = starter;
       messages.inquiry.form.referenceLabel = 'Reference';
@@ -430,7 +430,7 @@ test('readiness rejects template copy wherever it renders and accepts owner-rewr
           `${locale}/messages home.description still contains template copy`,
           `${locale}/messages home.metadata.description still contains template copy`,
           `${locale}/messages structured-data.website.description still contains template copy`,
-          `${locale}/messages navigation.siteDescription still contains template copy`,
+          `${locale}/messages navigation.contactSales still contains template copy`,
           `${locale}/contact metadata.seo.title still contains template copy`,
           `${locale}/contact metadata.seo.description still contains template copy`,
           `${locale}/contact content still contains template copy`,

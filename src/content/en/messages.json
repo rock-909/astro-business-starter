@@ -52,8 +52,7 @@
   "navigation": {
     "home": "Home",
     "contactSales": "Start an inquiry",
-    "language": "Languages",
-    "siteDescription": "A neutral Inquiry site reference."
+    "language": "Languages"
   },
   "footer": {
     "columns": {
