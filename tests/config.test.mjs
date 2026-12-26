@@ -27,7 +27,12 @@ import {
   templateOnlyKeys,
 } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
-import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
+import {
+  appendSiteRoutePages,
+  derivedRoot,
+  minimalPng,
+  writeDerivedSite,
+} from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
 
 const identity = JSON.parse(
@@ -2205,11 +2210,14 @@ test('custom footer navigation and support labels are preserved, fall back when 
 
     const routesPath = join(fixture, 'src/site-routes.ts');
     const routesSource = readFileSync(routesPath, 'utf8');
-    const updatedRoutes = routesSource.replace(
-      /(\{ key: 'terms',[^\n]+\},)/,
-      `$1\n  { key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true },\n  { key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false },`,
+    const updatedRoutes = appendSiteRoutePages(
+      routesSource,
+      [
+        "{ key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true }",
+        "{ key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false }",
+      ],
+      routesPath,
     );
-    assert.notEqual(updatedRoutes, routesSource, 'registered custom pages in fixture site-routes');
     writeFileSync(routesPath, updatedRoutes);
 
     const fixtureLocales = contentLocales(fixture);
