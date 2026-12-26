@@ -443,6 +443,7 @@ test('absent production credentials/test secret cannot enable a verification byp
   for (const bindings of [
     { TURNSTILE_SECRET_KEY: '' },
     { TURNSTILE_SECRET_KEY: '1x0000000000000000000000000000000AA' },
+    { TURNSTILE_SECRET_KEY: ' 1x0000000000000000000000000000000AA ' },
     { TURNSTILE_ALLOWED_HOSTS: '', PUBLIC_SITE_URL: '' },
     { TURNSTILE_ALLOWED_HOSTS: '*.example.invalid' },
   ]) {
@@ -805,18 +806,17 @@ test('readiness rejects Turnstile test secret keys the way the Worker does', () 
   const testKeyIssue = 'Turnstile test keys are not production credentials';
   for (const secret of [
     '1x0000000000000000000000000000000AA',
+    ' 1x0000000000000000000000000000000AA ',
     '2x0000000000000000000000000000000AA',
     '3x0000000000000000000000000000000AA',
   ]) {
-    assert.equal(isTurnstileTestSecret(secret), true, secret);
-    assert.ok(readinessIssues({ TURNSTILE_SECRET_KEY: secret }).includes(testKeyIssue), secret);
+    assert.equal(isTurnstileTestSecret(secret), true, JSON.stringify(secret));
+    assert.ok(
+      readinessIssues({ TURNSTILE_SECRET_KEY: secret }).includes(testKeyIssue),
+      JSON.stringify(secret),
+    );
   }
-  for (const secret of [
-    '',
-    ' 1x0000000000000000000000000000000AA ',
-    '1x0000000000000000000AA',
-    '0x4AAAAAArealProductionSecretKey123',
-  ]) {
+  for (const secret of ['', '1x0000000000000000000AA', '0x4AAAAAArealProductionSecretKey123']) {
     assert.equal(isTurnstileTestSecret(secret), false, JSON.stringify(secret));
     assert.ok(
       !readinessIssues({ TURNSTILE_SECRET_KEY: secret }).includes(testKeyIssue),
