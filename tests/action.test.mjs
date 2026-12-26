@@ -22,6 +22,13 @@ import {
   ipv4MappedEmbeddedAddress,
 } from '../src/lib/ip-range.ts';
 import { securityHeaders } from '../src/security-headers.ts';
+import { locales as siteLocales, localizedPath } from '../src/site-routes.ts';
+
+function invalidLocale(activeLocales) {
+  let candidate = 'zz-invalid';
+  while (activeLocales.includes(candidate)) candidate += '-x';
+  return candidate;
+}
 
 async function data(response) {
   const text = await response.text();
@@ -107,7 +114,7 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
           { email: 'x'.repeat(250) + '@example.com' },
           { message: 'x'.repeat(2001) },
           { message: 123 },
-          { locale: 'fr' },
+          { locale: invalidLocale(siteLocales) },
           { gclid: 'has spaces' },
           { utmSource: 'x'.repeat(257) },
         ]) {
@@ -212,8 +219,7 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
       'native ?_action= form calls on on-demand routes are refused before any processing',
       async () => {
         for (const path of [
-          '/missing?_action=inquiry',
-          '/es/missing?_action=inquiry',
+          ...siteLocales.map((locale) => `${localizedPath(locale, '/missing')}?_action=inquiry`),
           '/api/health?_action=inquiry',
         ]) {
           reset();
@@ -725,8 +731,8 @@ for (const root of ['.', derivedRoot]) {
         assert.ok(!client.includes(key), `${key} binding name must not enter browser code`);
       }
       assert.equal(h.state.calls.length, 0);
-      // The Action accepts exactly the registered languages; a removed one is invalid input.
-      for (const locale of new Set([...locales, 'es', 'fr'])) {
+      // The Action accepts exactly the registered languages; a removed or unknown one is invalid input.
+      for (const locale of new Set([...locales, ...siteLocales, invalidLocale(locales)])) {
         const response = await action(h, { ...validInput, locale });
         assert.equal(response.status, locales.includes(locale) ? 200 : 400, locale);
       }
@@ -742,7 +748,10 @@ test('unconfirmed identity, unreviewed legal copy and missing credentials fail r
     {},
     {
       ...identity,
-      readiness: { ownerConfirmedIdentity: false, legalReviewed: { en: false, es: false } },
+      readiness: {
+        ownerConfirmedIdentity: false,
+        legalReviewed: Object.fromEntries(siteLocales.map((locale) => [locale, false])),
+      },
     },
   );
   assert.ok(issues.some((issue) => issue.includes('owner')));
@@ -766,7 +775,7 @@ test('readiness rejects present but malformed delivery/rate/public configuration
       contact: { email: 'not-an-email' },
       readiness: {
         ownerConfirmedIdentity: true,
-        legalReviewed: { en: true, es: true },
+        legalReviewed: Object.fromEntries(siteLocales.map((locale) => [locale, true])),
       },
     },
   );
