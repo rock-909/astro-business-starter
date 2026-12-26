@@ -456,8 +456,9 @@ html {
   gap: 8px;
   min-width: 0;
 }
-/* Top-level items: grey, the current page and the hovered or open item in foreground,
-   never underlined. Hovering or opening another item turns the current one grey. */
+/* Top-level items: grey, the current page and the hovered or open item in foreground.
+   The current page keeps a 2px bottom underline and semibold weight even when another
+   item is hovered or expanded (WCAG 1.4.1 / 1.4.11). */
 .header-nav-item {
   display: inline-flex;
   align-items: center;
@@ -471,6 +472,14 @@ html {
   font-size: 14px;
   font-weight: 500;
   white-space: nowrap;
+}
+.header-nav-item[aria-current='page'] {
+  font-weight: 600;
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: currentColor;
+  text-underline-offset: 6px;
+  text-decoration-skip-ink: none;
 }
 .header-nav-item:is([aria-current='page'], [aria-expanded='true']),
 [data-header-nav] > li:hover > .header-nav-item {
@@ -570,6 +579,15 @@ summary::-webkit-details-marker {
 }
 .nav-sub-link:hover > span:first-child {
   text-decoration-color: var(--nav-link-underline);
+}
+.nav-sub-link[aria-current='page'] {
+  font-weight: 600;
+}
+.nav-sub-link[aria-current='page'] > span:first-child {
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: currentColor;
+  text-decoration-skip-ink: none;
 }
 /* Language menu: a globe button with a rounded list; the current language has a check. */
 .language-menu {
@@ -691,6 +709,13 @@ summary::-webkit-details-marker {
 details[open] > .mobile-nav-item {
   color: var(--foreground);
 }
+.mobile-nav-item[aria-current='page'] {
+  padding-left: 9px;
+  border-left: 3px solid currentColor;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  font-weight: 600;
+}
 .mobile-group-body {
   display: flex;
   flex-direction: column;
@@ -717,6 +742,24 @@ details[open] > .mobile-nav-item {
   border-radius: var(--control-radius);
   color: var(--foreground);
   font-size: 16px;
+}
+.mobile-sub-link[aria-current='page'] {
+  padding-left: 9px;
+  border-left: 3px solid currentColor;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  font-weight: 600;
+}
+/* Placed after all navigation current-page rules so CanvasText is not overridden in the cascade. */
+@media (forced-colors: active) {
+  .header-nav-item[aria-current='page'],
+  .nav-sub-link[aria-current='page'] > span:first-child {
+    text-decoration-color: CanvasText;
+  }
+  .mobile-nav-item[aria-current='page'],
+  .mobile-sub-link[aria-current='page'] {
+    border-left-color: CanvasText;
+  }
 }
 .mobile-cta {
   padding-top: 12px;

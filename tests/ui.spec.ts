@@ -679,7 +679,8 @@ test('the sticky header marks the current page, offers contact as a button, and 
   await dismissConsent(page, site);
   await page.mouse.move(0, 0);
   await settled(page);
-  const current = { color: await tokenColor(page, '--foreground'), underline: 'none' };
+  const current = { color: await tokenColor(page, '--foreground'), underline: 'underline' };
+  const hovered = { color: await tokenColor(page, '--foreground'), underline: 'none' };
   const other = { color: await tokenColor(page, '--muted-foreground'), underline: 'none' };
   expect(current.color).not.toBe(other.color);
   // Sticky like the reference site: 64px, a translucent background, and it stays on top.
@@ -691,7 +692,7 @@ test('the sticky header marks the current page, offers contact as a button, and 
   await expect(banner).toHaveCSS('position', 'sticky');
   await expect(banner).toHaveCSS('top', '0px');
   await expect(banner).toHaveCSS('backdrop-filter', 'blur(12px)');
-  // The current item is in the foreground colour, the others grey; nothing is underlined.
+  // The current item uses foreground colour and an underline; inactive items are grey without one.
   const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
   const currentItem = nav.locator(':scope > ul > li > a[aria-current="page"]');
   await expect(currentItem).toHaveAttribute('href', site.pathFor(locale, 'home'));
@@ -702,12 +703,15 @@ test('the sticky header marks the current page, offers contact as a button, and 
   for (const item of otherItems) {
     const name = (await item.textContent())!.trim();
     expect(await look(item), name).toEqual(other);
-    // Hover darkens the text without an underline, and the current item turns grey so only
-    // one item is highlighted at a time.
+    // Hover darkens the sibling text without an underline, while the current item keeps its
+    // underline so the active page cue is never hidden by hover.
     await item.hover();
     await settled(page);
-    expect(await look(item), `${name} hovered`).toEqual(current);
-    expect(await look(currentItem), `current while ${name} is hovered`).toEqual(other);
+    expect(await look(item), `${name} hovered`).toEqual(hovered);
+    expect(await look(currentItem), `current while ${name} is hovered`).toEqual({
+      color: other.color,
+      underline: 'underline',
+    });
     await page.mouse.move(0, 300);
     await page.keyboard.press('Escape');
     await settled(page);
@@ -727,7 +731,7 @@ test('the sticky header marks the current page, offers contact as a button, and 
     expect(await look(trigger)).toEqual(other);
     await trigger.hover();
     await settled(page);
-    expect(await look(trigger)).toEqual(current);
+    expect(await look(trigger)).toEqual(hovered);
     await page.mouse.move(0, 300);
   }
   // A configured logo gives hover feedback without an underline.
@@ -771,6 +775,306 @@ test('the sticky header marks the current page, offers contact as a button, and 
       expect(hovered.ratio, `${theme} ${name}`).toBeGreaterThanOrEqual(4.5);
     }
   }
+});
+
+test('current-page navigation indicators use non-color cues across themes, hover, focus, mobile and forced colors', async ({
+  page,
+  browser,
+  site,
+  baseURL,
+}) => {
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const contrastRatio = (fg: number[], bg: number[]) => {
+    const luminance = (channels: number[]) => {
+      const [r, g, b] = channels.slice(0, 3).map((value) => {
+        const channel = value / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      });
+      return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
+    };
+    const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
+    return (light! + 0.05) / (dark! + 0.05);
+  };
+  const desktopStyle = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        fontWeight: Number(style.fontWeight),
+        decorationLine: style.textDecorationLine,
+        decorationThickness: style.textDecorationThickness,
+        decorationColor: window.rgba(style.textDecorationColor),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+      };
+    });
+  const mobileStyle = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        fontWeight: Number(style.fontWeight),
+        borderLeftStyle: style.borderLeftStyle,
+        borderLeftWidth: style.borderLeftWidth,
+        borderLeftColor: window.rgba(style.borderLeftColor),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+      };
+    });
+  const tabTo = async (scope: ReturnType<Page['locator']>, target: ReturnType<Page['locator']>) => {
+    const maxSteps = await scope.evaluate((root) => {
+      const selector =
+        'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return [...root.querySelectorAll<HTMLElement>(selector)].filter(
+        (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden',
+      ).length;
+    });
+    for (let step = 0; step < Math.max(maxSteps, 1); step++) {
+      await page.keyboard.press('Tab');
+      if (await target.evaluate((el) => el === document.activeElement)) break;
+    }
+    await expect(target).toBeFocused();
+  };
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+
+  for (const theme of ['light', 'dark'] as const) {
+    await themeButton(page, site, locale, theme).click();
+    await page.mouse.move(0, 0);
+    await settled(page);
+
+    const banner = page.getByRole('banner');
+    expect((await banner.boundingBox())!.height, `${theme} header height`).toBe(65);
+    const pageBg = await page.evaluate(() =>
+      window.rgba(getComputedStyle(document.documentElement).backgroundColor),
+    );
+    const nav = banner.getByRole('navigation', { name: t.accessibility.mainNavigation });
+    const currentItem = nav.locator(':scope > ul > li > a[aria-current="page"]');
+    const resting = await desktopStyle(currentItem);
+    expect(resting.decorationLine, `${theme} desktop active underline`).toBe('underline');
+    expect(resting.decorationThickness, `${theme} desktop active thickness`).toBe('2px');
+    expect(resting.fontWeight, `${theme} desktop active weight`).toBe(600);
+    expect(
+      contrastRatio(resting.decorationColor, pageBg),
+      `${theme} desktop active underline contrast`,
+    ).toBeGreaterThanOrEqual(3);
+
+    // Hovering the active item itself keeps its underline and weight.
+    await currentItem.hover();
+    await settled(page);
+    const selfHovered = await desktopStyle(currentItem);
+    expect(selfHovered.decorationLine, `${theme} self-hover underline`).toBe('underline');
+    expect(selfHovered.decorationThickness, `${theme} self-hover thickness`).toBe('2px');
+    expect(selfHovered.fontWeight, `${theme} self-hover weight`).toBe(600);
+
+    // Hovering sibling items must not remove or hide the active underline, while siblings stay un-underlined.
+    const siblings = await nav
+      .locator(':scope > ul > li > :is(a, button):not([aria-current])')
+      .all();
+    for (const sibling of siblings) {
+      await sibling.hover();
+      await settled(page);
+      const siblingLook = await desktopStyle(sibling);
+      expect(siblingLook.decorationLine, `${theme} hovered sibling underline`).toBe('none');
+      expect(siblingLook.fontWeight, `${theme} hovered sibling weight`).toBe(500);
+      const activeDuringSiblingHover = await desktopStyle(currentItem);
+      expect(
+        activeDuringSiblingHover.decorationLine,
+        `${theme} active underline during sibling hover`,
+      ).toBe('underline');
+      expect(activeDuringSiblingHover.decorationThickness).toBe('2px');
+      expect(
+        contrastRatio(activeDuringSiblingHover.decorationColor, pageBg),
+        `${theme} active underline contrast during sibling hover`,
+      ).toBeGreaterThanOrEqual(3);
+      await page.mouse.move(0, 300);
+      await page.keyboard.press('Escape');
+      await settled(page);
+    }
+
+    // Keyboard focus outline stays distinct from the active underline.
+    await page.locator('.skip-link').focus();
+    await tabTo(banner, currentItem);
+    const focused = await desktopStyle(currentItem);
+    expect(focused.decorationLine, `${theme} focused active underline`).toBe('underline');
+    expect(focused.outlineStyle, `${theme} focused active outline style`).toBe('solid');
+    expect(focused.outlineWidth, `${theme} focused active outline width`).toBe('2px');
+    await currentItem.evaluate((el) => (el as HTMLElement).blur());
+  }
+
+  // Submenu active link indicators (derived site configures navMenus).
+  const firstMenu = site.navMenus.find((menu) =>
+    menu.groups.some((group) => group.links.some((link) => 'page' in link)),
+  );
+  const firstMenuPage = firstMenu?.groups
+    .flatMap((group) => group.links)
+    .find((link): link is { page: Site['pages'][number]['key'] } => 'page' in link);
+  if (firstMenu && firstMenuPage) {
+    const labels = site.menuLabels(locale, firstMenu);
+    const expectedHref = site.pathFor(locale, firstMenuPage.page);
+    await page.goto(expectedHref);
+    await dismissConsent(page, site);
+    const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+    const trigger = nav.getByRole('button', { name: labels.label, exact: true });
+    const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+    await trigger.click();
+    await expect(panel).toBeVisible();
+    const activeSubLinks = await panel
+      .locator(`.nav-sub-link[aria-current="page"][href="${expectedHref}"]`)
+      .all();
+    expect(activeSubLinks.length, 'desktop submenu active link count').toBeGreaterThan(0);
+    for (const activeSubLink of activeSubLinks) {
+      const activeSubText = activeSubLink.locator('> span:first-child');
+      await expect(activeSubLink).toBeVisible();
+      const subResting = await desktopStyle(activeSubText);
+      expect(subResting.decorationLine, 'desktop submenu active underline').toBe('underline');
+      expect(subResting.decorationThickness, 'desktop submenu active thickness').toBe('2px');
+      expect(await activeSubLink.evaluate((el) => Number(getComputedStyle(el).fontWeight))).toBe(
+        600,
+      );
+      await activeSubLink.hover();
+      await settled(page);
+      const subHovered = await desktopStyle(activeSubText);
+      expect(subHovered.decorationLine, 'desktop submenu active underline on hover').toBe(
+        'underline',
+      );
+      expect(subHovered.decorationThickness).toBe('2px');
+    }
+  }
+
+  // Mobile drawer (light & dark themes) and touch target height.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+  for (const theme of ['light', 'dark'] as const) {
+    await themeButton(page, site, locale, theme).click();
+    await settled(page);
+    await page
+      .getByRole('banner')
+      .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+      .click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    const drawerBg = await drawer.evaluate((el) =>
+      window.rgba(getComputedStyle(el).backgroundColor),
+    );
+    const activeMobile = drawer.locator('.mobile-nav-item[aria-current="page"]');
+    const mStyle = await mobileStyle(activeMobile);
+    expect(mStyle.borderLeftStyle, `${theme} mobile active border style`).toBe('solid');
+    expect(mStyle.borderLeftWidth, `${theme} mobile active border width`).toBe('3px');
+    expect(mStyle.fontWeight, `${theme} mobile active weight`).toBe(600);
+    expect(
+      (await activeMobile.boundingBox())!.height,
+      `${theme} mobile touch target`,
+    ).toBeGreaterThanOrEqual(44);
+    expect(
+      contrastRatio(mStyle.borderLeftColor, drawerBg),
+      `${theme} mobile active border contrast`,
+    ).toBeGreaterThanOrEqual(3);
+
+    // Keyboard focus on mobile active link remains distinct from the left border.
+    await tabTo(drawer, activeMobile);
+    const mFocused = await mobileStyle(activeMobile);
+    expect(mFocused.borderLeftWidth).toBe('3px');
+    expect(mFocused.outlineStyle).toBe('solid');
+    expect(mFocused.outlineWidth).toBe('2px');
+
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+  }
+
+  // Mobile submenu active link indicator.
+  if (firstMenu && firstMenuPage) {
+    const labels = site.menuLabels(locale, firstMenu);
+    const expectedHref = site.pathFor(locale, firstMenuPage.page);
+    await page.goto(expectedHref);
+    await dismissConsent(page, site);
+    await page
+      .getByRole('banner')
+      .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+      .click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    const section = drawer.locator('details.mobile-group', {
+      has: page.getByText(labels.label, { exact: true }),
+    });
+    await section.locator(':scope > summary').click();
+    const activeMobileSubs = await section
+      .locator(`.mobile-sub-link[aria-current="page"][href="${expectedHref}"]`)
+      .all();
+    expect(activeMobileSubs.length, 'mobile submenu active link count').toBeGreaterThan(0);
+    for (const activeMobileSub of activeMobileSubs) {
+      await expect(activeMobileSub).toBeVisible();
+      const subMobileStyle = await mobileStyle(activeMobileSub);
+      expect(subMobileStyle.borderLeftStyle, 'mobile submenu active border style').toBe('solid');
+      expect(subMobileStyle.borderLeftWidth, 'mobile submenu active border width').toBe('3px');
+      expect(subMobileStyle.fontWeight, 'mobile submenu active weight').toBe(600);
+      expect((await activeMobileSub.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+    await page.keyboard.press('Escape');
+  }
+
+  // No-script mobile fallback panel keeps the same 3px left accent bar.
+  const noJsContext = await browser.newContext({
+    baseURL,
+    javaScriptEnabled: false,
+    viewport: { width: 390, height: 844 },
+  });
+  try {
+    const noJsPage = await noJsContext.newPage();
+    await noJsPage.goto(site.pathFor(locale, 'home'));
+    await noJsPage.locator('[data-mobile-fallback] > summary').click();
+    const fallbackActive = noJsPage.locator(
+      '[data-mobile-fallback-panel] .mobile-nav-item[aria-current="page"]',
+    );
+    await expect(fallbackActive).toBeVisible();
+    const fallbackStyle = await fallbackActive.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        fontWeight: Number(style.fontWeight),
+        borderLeftStyle: style.borderLeftStyle,
+        borderLeftWidth: style.borderLeftWidth,
+      };
+    });
+    expect(fallbackStyle.borderLeftStyle, 'no-JS fallback active border style').toBe('solid');
+    expect(fallbackStyle.borderLeftWidth, 'no-JS fallback active border width').toBe('3px');
+    expect(fallbackStyle.fontWeight, 'no-JS fallback active weight').toBe(600);
+    expect((await fallbackActive.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  } finally {
+    await noJsContext.close();
+  }
+
+  // Forced Colors Mode preserves desktop underline, mobile left border, and 3px focus outline.
+  await page.emulateMedia({ forcedColors: 'active' });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+  const fcBanner = page.getByRole('banner');
+  const fcDesktop = fcBanner
+    .getByRole('navigation', { name: t.accessibility.mainNavigation })
+    .locator(':scope > ul > li > a[aria-current="page"]');
+  const fcDesktopStyle = await desktopStyle(fcDesktop);
+  expect(fcDesktopStyle.decorationLine, 'forced-colors desktop underline').toBe('underline');
+  expect(fcDesktopStyle.decorationThickness, 'forced-colors desktop thickness').toBe('2px');
+  await page.locator('.skip-link').focus();
+  await tabTo(fcBanner, fcDesktop);
+  const fcFocused = await desktopStyle(fcDesktop);
+  expect(fcFocused.outlineStyle, 'forced-colors focus outline style').toBe('solid');
+  expect(fcFocused.outlineWidth, 'forced-colors focus outline width').toBe('3px');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole('banner')
+    .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+    .click();
+  const fcDrawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+  await expect(fcDrawer).toBeVisible();
+  const fcMobileStyle = await mobileStyle(
+    fcDrawer.locator('.mobile-nav-item[aria-current="page"]'),
+  );
+  expect(fcMobileStyle.borderLeftStyle, 'forced-colors mobile border style').toBe('solid');
+  expect(fcMobileStyle.borderLeftWidth, 'forced-colors mobile border width').toBe('3px');
 });
 
 test('a first visit follows the system theme; light and dark choices persist', async ({
