@@ -1102,8 +1102,8 @@ html[data-consent-pending] .cookie-banner[hidden] {
   color: var(--popover-foreground);
   border-top: 1px solid var(--border);
   box-shadow: var(--shadow);
-  /* Short viewports (400% zoom, landscape phones) scroll inside the card instead of cutting it off. */
-  max-height: 100dvh;
+  /* Cap the sticky card below half the viewport so focused controls stay clear of both bars. */
+  max-height: 45dvh;
   overflow-y: auto;
   animation: overlay-enter 200ms var(--ease-out-strong);
 }
@@ -1587,7 +1587,6 @@ textarea[aria-invalid='true'] {
     bottom: 20px;
     margin: 4px 20px 20px;
     width: 480px;
-    max-height: calc(100dvh - 40px);
     gap: 12px;
     padding: 16px;
     border: 1px solid var(--border);
@@ -1607,6 +1606,23 @@ textarea[aria-invalid='true'] {
 @media (min-width: 1024px) {
   .cookie-banner {
     align-self: flex-start;
+  }
+}
+/* Short viewports (400% zoom, landscape phones): keep header and cookie card in normal flow so
+   focused controls are never obscured by stacked sticky bars (WCAG 2.4.11 / F110). */
+@media (max-height: 480px) {
+  html,
+  html:has([data-cookie-banner]:not([hidden])) {
+    scroll-padding-top: 0;
+    scroll-padding-bottom: 0;
+  }
+  .site-header,
+  .cookie-banner {
+    position: static;
+  }
+  .cookie-banner {
+    max-height: none;
+    overflow-y: visible;
   }
 }
 /* Language suggestion: a quiet full-width bar above the header, in the page flow like the
