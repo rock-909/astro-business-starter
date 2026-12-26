@@ -1,11 +1,16 @@
 import { actions, isInputError } from 'astro:actions';
 import { getAttributionSnapshot } from './attribution';
 import { saveDraft, restoreDraft, clearDraft } from './inquiry-draft';
-import { inquiryLimits } from '../lib/inquiry-limits';
+import { inquiryLimits, isValidBuyerEmail } from '../lib/inquiry-limits';
 import type { Locale } from '../site-routes';
 import type { Messages } from '../site';
 
 type Copy = Messages['inquiry']['form'];
+type FieldName = 'fullName' | 'email' | 'message';
+const fieldNames: readonly FieldName[] = ['fullName', 'email', 'message'];
+function isFieldName(name: string): name is FieldName {
+  return fieldNames.includes(name as FieldName);
+}
 interface Turnstile {
   render(element: HTMLElement, options: Record<string, unknown>): string;
   reset(id: string): void;
@@ -22,24 +27,32 @@ let token = '';
 let widget: string | undefined;
 let pending = false;
 let cooldownUntil = 0;
+let showingFieldSummary = false;
 function syncButton() {
   submit.disabled = pending || !token || Date.now() < cooldownUntil;
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
   form.setAttribute('aria-busy', String(pending));
-  for (const name of ['fullName', 'email', 'message'])
-    (form.elements.namedItem(name) as HTMLInputElement).disabled = pending;
+  for (const name of fieldNames)
+    (form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement).disabled = pending;
 }
 function report(text: string, state: 'error' | 'success') {
   const prefix = document.createElement('strong');
   prefix.textContent = copy.statusPrefix[state];
   status.replaceChildren(prefix, ` ${text}`);
   status.dataset.state = state;
+  showingFieldSummary = state === 'error' && text === copy.errors.fieldSummary;
 }
 // The status box takes the reference site's four tones; the text prefix carries the
 // outcome for success and error without relying on colour.
 function inform(text: string) {
   status.textContent = text;
   status.dataset.state = 'info';
+  showingFieldSummary = false;
+}
+function clearStatus() {
+  status.replaceChildren();
+  delete status.dataset.state;
+  showingFieldSummary = false;
 }
 // Failures read in the error colour, an expired check as a warning, progress stays grey.
 function verificationNote(text: string, tone?: 'error' | 'warning') {
@@ -58,21 +71,65 @@ function resetVerification() {
   }
   syncButton();
 }
-function fieldError(name: 'fullName' | 'email' | 'message', text: string) {
-  const field = form.elements.namedItem(name) as HTMLInputElement;
+function fieldError(name: FieldName, text: string) {
+  const field = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
   const error = document.getElementById(`${name}-error`)!;
   field.setAttribute('aria-invalid', 'true');
   error.textContent = text;
   error.hidden = false;
 }
-function clearErrors() {
-  for (const name of ['fullName', 'email', 'message']) {
-    (form.elements.namedItem(name) as HTMLInputElement).removeAttribute('aria-invalid');
-    document.getElementById(`${name}-error`)!.hidden = true;
+function clearFieldError(name: FieldName) {
+  const field = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
+  const error = document.getElementById(`${name}-error`)!;
+  field.removeAttribute('aria-invalid');
+  error.textContent = '';
+  error.hidden = true;
+}
+function validateField(name: FieldName): boolean {
+  const field = form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
+  const value = field.value.trim();
+  let message: string | undefined;
+  if (name === 'fullName') {
+    if (!value) message = copy.errors.fullName.required;
+    else if (value.length > inquiryLimits.fullName) message = copy.errors.fullName.tooLong;
+  } else if (name === 'email') {
+    if (!value) message = copy.errors.email.required;
+    else if (value.length > inquiryLimits.email) message = copy.errors.email.tooLong;
+    else if (!field.validity.valid || !isValidBuyerEmail(value))
+      message = copy.errors.email.invalid;
+  } else if (value.length > inquiryLimits.message) {
+    message = copy.errors.message.tooLong;
   }
+  if (message) {
+    fieldError(name, message);
+    return false;
+  }
+  clearFieldError(name);
+  return true;
+}
+function clearErrors() {
+  for (const name of fieldNames) clearFieldError(name);
 }
 restoreDraft(form);
-form.addEventListener('input', () => saveDraft(form));
+form.addEventListener('input', (event) => {
+  saveDraft(form);
+  const target = event.target;
+  if (
+    !(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) ||
+    !isFieldName(target.name) ||
+    form.elements.namedItem(target.name) !== target ||
+    target.getAttribute('aria-invalid') !== 'true'
+  ) {
+    return;
+  }
+  if (
+    validateField(target.name) &&
+    showingFieldSummary &&
+    !form.querySelector('[aria-invalid="true"]')
+  ) {
+    clearStatus();
+  }
+});
 for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-link]')) {
   link.addEventListener('click', (event) => {
     if (link.dataset.localeLink === form.dataset.locale) return;
@@ -153,26 +210,8 @@ form.addEventListener('submit', async (event) => {
   const email = String(data.get('email') || '').trim();
   const message = String(data.get('message') || '').trim();
   let invalid = false;
-  if (!fullName) {
-    fieldError('fullName', copy.errors.fullName.required);
-    invalid = true;
-  } else if (fullName.length > inquiryLimits.fullName) {
-    fieldError('fullName', copy.errors.fullName.tooLong);
-    invalid = true;
-  }
-  if (!email) {
-    fieldError('email', copy.errors.email.required);
-    invalid = true;
-  } else if (email.length > inquiryLimits.email) {
-    fieldError('email', copy.errors.email.tooLong);
-    invalid = true;
-  } else if (!(form.elements.namedItem('email') as HTMLInputElement).validity.valid) {
-    fieldError('email', copy.errors.email.invalid);
-    invalid = true;
-  }
-  if (message.length > inquiryLimits.message) {
-    fieldError('message', copy.errors.message.tooLong);
-    invalid = true;
+  for (const name of fieldNames) {
+    if (!validateField(name)) invalid = true;
   }
   if (invalid) {
     report(copy.errors.fieldSummary, 'error');
