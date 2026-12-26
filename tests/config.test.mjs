@@ -2301,12 +2301,77 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
         const uniquePaths = new Set(loaded.pages.map((page) => page.path));
         assert.equal(uniquePaths.size, loaded.pages.length);
         assert.equal(loaded.pageContent('en', 'company').metadata.title, 'Company Profile');
+        assert.equal(loaded.pageContent('en', 'company').metadata.faq, undefined);
+        const fixtureGuide = loaded.pages.find((page) => page.key === 'fixture-guide');
+        assert.ok(fixtureGuide, 'dedicated fixture page is added when /about already exists');
+        assert.equal(fixtureGuide.path, '/fixture-guide');
+        assert.equal(fixtureGuide.kind, 'content');
+        assert.equal('nav' in fixtureGuide ? fixtureGuide.nav : undefined, undefined);
+        const fixtureGuideContent = loaded.pageContent('en', 'fixture-guide');
+        assert.ok(
+          [...fixtureGuideContent.content.matchAll(/^## (.+)$/gm)].length > 0,
+          'dedicated fixture page has h2 sections for TOC',
+        );
+        assert.ok(
+          (fixtureGuideContent.metadata.faq?.length ?? 0) > 0,
+          'dedicated fixture page has FAQ items for FAQPage verification',
+        );
         const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
         assert.ok(fixtureMenu, 'fixture resources menu is added');
         const pageLinks = fixtureMenu.groups.flatMap((group) =>
           group.links.filter((link) => 'page' in link).map((link) => link.page),
         );
         assert.deepEqual(pageLinks, ['company', 'terms']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'avoids fixture-guide key and path collisions when /about and fixture-guide already exist',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        extraPagesCode: [
+          "{ key: 'company', path: '/about', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-guide', path: '/fixture-guide', kind: 'content', sitemap: true },",
+          "{ key: 'other', path: '/fixture-guide-2', kind: 'content', sitemap: true },",
+        ].join('\n  '),
+        extraPagesByLocale: {
+          en: {
+            company: 'Company Profile',
+            'fixture-guide': 'Owner Guide',
+            other: 'Owner Other',
+          },
+          es: {
+            company: 'Perfil de Empresa',
+            'fixture-guide': 'Guía Propia',
+            other: 'Otra Página',
+          },
+        },
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        const loaded = await loadSite(derived);
+        const uniqueKeys = new Set(loaded.pages.map((page) => page.key));
+        const uniquePaths = new Set(loaded.pages.map((page) => page.path));
+        assert.equal(uniqueKeys.size, loaded.pages.length);
+        assert.equal(uniquePaths.size, loaded.pages.length);
+        assert.equal(loaded.pageContent('en', 'company').metadata.title, 'Company Profile');
+        assert.equal(loaded.pageContent('en', 'fixture-guide').metadata.title, 'Owner Guide');
+        assert.equal(loaded.pageContent('en', 'other').metadata.title, 'Owner Other');
+        const dedicated = loaded.pages.find((page) => page.key === 'fixture-guide-3');
+        assert.ok(dedicated, 'picks first non-colliding key and path');
+        assert.equal(dedicated.path, '/fixture-guide-3');
+        assert.equal(dedicated.kind, 'content');
+        const content = loaded.pageContent('en', 'fixture-guide-3');
+        assert.ok([...content.content.matchAll(/^## (.+)$/gm)].length > 0);
+        assert.ok((content.metadata.faq?.length ?? 0) > 0);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

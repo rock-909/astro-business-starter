@@ -212,6 +212,22 @@ const pickMenuKey = (existingKeys, preferred) => {
   while (existingKeys.has(`${base}-${suffix}`)) suffix += 1;
   return `${base}-${suffix}`;
 };
+const pickFixturePage = (existingPages, keptLocales, repo, preferred = 'fixture-guide') => {
+  const existingKeys = new Set(existingPages.map((page) => page.key).filter(Boolean));
+  const existingPaths = new Set(
+    existingPages
+      .map((page) => (page.path !== null ? normalizePagePath(page.path) : null))
+      .filter(Boolean),
+  );
+  const isFree = (slug) =>
+    !existingKeys.has(slug) &&
+    !existingPaths.has(`/${slug}`) &&
+    !keptLocales.some((locale) => existsSync(resolve(repo, `src/content/${locale}/${slug}.ts`)));
+  if (isFree(preferred)) return { key: preferred, path: `/${preferred}` };
+  let suffix = 2;
+  while (!isFree(`${preferred}-${suffix}`)) suffix += 1;
+  return { key: `${preferred}-${suffix}`, path: `/${preferred}-${suffix}` };
+};
 // One header submenu with two groups: registered pages and an external catalogue link.
 export const derivedMenu = {
   key: 'resources',
@@ -301,6 +317,11 @@ export function writeDerivedSite(repo = '.') {
     existingPages.find((page) => page.key === 'about') ??
     existingPages.find((page) => page.path !== null && normalizePagePath(page.path) === '/about');
   const aboutPageKey = existingAboutPage?.key ?? 'about';
+  // When the site already defines `/about` (for example `company -> /about`) without FAQ or h2
+  // headings, keep the owner's page untouched and add a non-colliding fixture page with both.
+  const dedicatedFixturePage = existingAboutPage
+    ? pickFixturePage(existingPages, keptLocales, repo)
+    : null;
   const existingMenuKeys = new Set(
     navMenusNode.elements
       .filter(ts.isObjectLiteralExpression)
@@ -328,6 +349,14 @@ export function writeDerivedSite(repo = '.') {
         "{ key: 'about', path: '/about', kind: 'content', nav: 'main', sitemap: true }",
       ),
     );
+  else if (dedicatedFixturePage)
+    edits.push(
+      appendArrayElement(
+        sourceFile,
+        pagesNode,
+        `{ key: '${dedicatedFixturePage.key}', path: '${dedicatedFixturePage.path}', kind: 'content', sitemap: true }`,
+      ),
+    );
   edits.push(appendArrayElement(sourceFile, navMenusNode, JSON.stringify(fixtureMenu)));
 
   const root = resolve(repo, derivedRoot);
@@ -351,9 +380,14 @@ export function writeDerivedSite(repo = '.') {
   writeFileSync(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
   if (removedLocale)
     rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
-  if (!existingAboutPage) {
+  const generatedPageKey = dedicatedFixturePage
+    ? dedicatedFixturePage.key
+    : !existingAboutPage
+      ? aboutPageKey
+      : null;
+  if (generatedPageKey) {
     for (const locale of keptLocales) {
-      const file = join(root, `src/content/${locale}/${aboutPageKey}.ts`);
+      const file = join(root, `src/content/${locale}/${generatedPageKey}.ts`);
       if (!existsSync(file))
         writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
     }

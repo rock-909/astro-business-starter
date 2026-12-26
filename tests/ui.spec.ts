@@ -2920,11 +2920,13 @@ test('every registered page is linked from its navigation, and content pages get
   // Owner pages that are not legal text: a contents card when they have sections, no
   // last-updated line.
   const contentPages = site.pages.filter(({ kind }) => (kind as string) === 'content');
+  let contentPagesWithToc = 0;
   for (const locale of site.locales)
     for (const { key } of contentPages) {
       const t = site.messages(locale);
       const content = site.pageContent(locale, key as Exclude<typeof key, 'home'>);
       const sections = [...content.content.matchAll(/^## (.+)$/gm)].length;
+      if (sections > 0) contentPagesWithToc++;
       await page.goto(site.pathFor(locale, key));
       await expect(page.getByRole('heading', { level: 1 })).toHaveText(content.metadata.title);
       await expect(
@@ -2932,12 +2934,13 @@ test('every registered page is linked from its navigation, and content pages get
       ).toHaveCount(sections);
       await expect(page.getByRole('main').locator('time')).toHaveCount(0);
     }
-  // The template ships legal pages only; the derived fixture adds a content page.
+  // The template ships legal pages only; the derived fixture adds a content page with sections.
   test.info().annotations.push({ type: 'content pages', description: String(contentPages.length) });
   if (test.info().project.name === 'derived') {
-    expect(contentPages.length, 'derived project must exercise content page TOC').toBeGreaterThan(
-      0,
-    );
+    expect(
+      contentPagesWithToc,
+      'derived project must exercise content page TOC with section links',
+    ).toBeGreaterThan(0);
   }
 });
 
