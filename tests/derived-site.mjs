@@ -173,6 +173,36 @@ const applyEdits = (text, edits) =>
       (result, edit) => result.slice(0, edit.start) + edit.text + result.slice(edit.end),
       text,
     );
+// When the derived copy drops the locale that `src/site.ts` imports for `Messages` (for example,
+// an `es, en` bilingual site keeping the default `en` type import), point the copy at a kept locale.
+const rewriteRemovedLocaleImports = (filePath, removedLocale, fallbackLocale) => {
+  if (!existsSync(filePath)) return;
+  const text = readFileSync(filePath, 'utf8');
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const removedSpecifier = `./content/${removedLocale}/messages.json`;
+  const replacementSpecifier = `./content/${fallbackLocale}/messages.json`;
+  const edits = [];
+  for (const statement of sourceFile.statements) {
+    if (
+      (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) &&
+      statement.moduleSpecifier &&
+      ts.isStringLiteral(statement.moduleSpecifier) &&
+      statement.moduleSpecifier.text === removedSpecifier
+    ) {
+      const start = statement.moduleSpecifier.getStart(sourceFile);
+      const end = statement.moduleSpecifier.getEnd();
+      const quote = text[start] === '"' ? '"' : "'";
+      edits.push({ start, end, text: `${quote}${replacementSpecifier}${quote}` });
+    }
+  }
+  if (edits.length > 0) writeFileSync(filePath, applyEdits(text, edits));
+};
 const pickMenuKey = (existingKeys, preferred) => {
   if (!existingKeys.has(preferred)) return preferred;
   const base = `fixture-${preferred}`;
@@ -305,6 +335,8 @@ export function writeDerivedSite(repo = '.') {
           !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
     });
   writeFileSync(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
+  if (removedLocale)
+    rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
   for (const locale of keptLocales) {
     const file = join(root, `src/content/${locale}/about.ts`);
     if (!existsSync(file))

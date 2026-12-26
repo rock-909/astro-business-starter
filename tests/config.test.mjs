@@ -1109,15 +1109,15 @@ export function unlocalizedPath(pathname: string): string {
     navMenusCode = '[]',
     exportNavMenus = true,
     menusByLocale = {},
+    typeSourceLocale = siteLocales[0] ?? 'en',
   }) => {
     const dir = mkdtempSync(join(tmpdir(), 'astro-derived-unit-'));
     mkdirSync(join(dir, 'src'), { recursive: true });
     mkdirSync(join(dir, 'public'), { recursive: true });
     mkdirSync(join(dir, 'scripts'), { recursive: true });
-    const firstLocale = siteLocales[0] ?? 'en';
     const siteTs = readFileSync(resolve('src/site.ts'), 'utf8').replace(
       /^import type defaultMessages from '\.\/content\/[^']+\/messages\.json';$/m,
-      `import type defaultMessages from './content/${firstLocale}/messages.json';`,
+      `import type defaultMessages from './content/${typeSourceLocale}/messages.json';`,
     );
     writeFileSync(join(dir, 'src/site.ts'), siteTs);
     cpSync(resolve('src/site-schema.ts'), join(dir, 'src/site-schema.ts'));
@@ -1250,6 +1250,34 @@ export function unlocalizedPath(pathname: string): string {
         assert.deepEqual(loaded.locales, ['en', 'fr']);
         assert.equal(loaded.menuLabels('en', loaded.navMenus[0]).label, 'Resources');
         assert.equal(loaded.menuLabels('fr', loaded.navMenus[0]).label, 'Resources');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'rewrites removed-locale Messages type import in derived copy for es,en bilingual sites',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['es', 'en'],
+        localeTableCode: `{
+  es: { name: 'Español', ogLocale: 'es_ES' },
+  en: { name: 'English', ogLocale: 'en_US' },
+}`,
+        typeSourceLocale: 'en',
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        assert.equal(existsSync(join(derived, 'src/content/en')), false);
+        assert.equal(existsSync(join(derived, 'src/content/es/about.ts')), true);
+        const derivedSiteTs = readFileSync(join(derived, 'src/site.ts'), 'utf8');
+        assert.doesNotMatch(derivedSiteTs, /\.\/content\/en\/messages\.json/);
+        assert.match(derivedSiteTs, /\.\/content\/es\/messages\.json/);
+        assert.equal(existsSync(join(derived, 'src/content/es/messages.json')), true);
+        const loaded = await loadSite(derived);
+        assert.deepEqual(loaded.locales, ['es']);
+        assert.equal(loaded.menuLabels('es', loaded.navMenus[0]).label, 'Resources');
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
