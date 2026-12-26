@@ -5,6 +5,8 @@ type Consent = { necessary: true; analytics: boolean; advertising: boolean };
 const denied: Consent = { necessary: true, analytics: false, advertising: false };
 let choice = { ...denied };
 const banner = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
+const mainContent = document.querySelector<HTMLElement>('#main-content');
+const siteHeader = document.querySelector<HTMLElement>('[data-site-header]');
 const choices = document.querySelector<HTMLElement>('#cookie-category-choices')!;
 const customize = document.querySelector<HTMLButtonElement>('[data-consent-customize]')!;
 const analytics = document.querySelector<HTMLInputElement>('[data-consent-analytics]')!;
@@ -82,14 +84,43 @@ function loadConsent(): Consent | null {
   }
   return null;
 }
+function focusWithoutScroll(element: HTMLElement | null) {
+  if (!element?.isConnected) return false;
+  element.focus({ preventScroll: true });
+  return document.activeElement === element;
+}
+function firstVisibleHeaderControl(): HTMLElement | null {
+  if (!siteHeader) return null;
+  for (const control of siteHeader.querySelectorAll<HTMLElement>(
+    'a[href], button:not([disabled]), summary, [tabindex]',
+  )) {
+    if (control.tabIndex < 0) continue;
+    if (control.closest('[hidden], [inert], dialog:not([open])')) continue;
+    if (control.getClientRects().length === 0) continue;
+    if (getComputedStyle(control).visibility === 'hidden') continue;
+    return control;
+  }
+  return null;
+}
+function focusContinuation(preferred?: HTMLElement | null) {
+  if (focusWithoutScroll(preferred ?? null)) return;
+  focusWithoutScroll(mainContent);
+}
 function syncConsent() {
   const stored = loadConsent();
   applyConsent(stored || { ...denied });
-  banner.hidden = !!stored;
+  const willHide = !!stored;
+  const hadFocus = willHide && banner.contains(document.activeElement);
+  banner.hidden = willHide;
   // pre-paint.js settled the card by the same rule; from here the hidden attribute decides.
   delete document.documentElement.dataset.consentPending;
   analytics.checked = stored?.analytics || false;
   advertising.checked = stored?.advertising || false;
+  if (hadFocus) {
+    if (opener?.isConnected) opener.focus();
+    else focusContinuation();
+    opener = null;
+  }
 }
 function choose(consent: Consent) {
   try {
@@ -103,7 +134,10 @@ function choose(consent: Consent) {
   applyConsent(consent);
   const hadFocus = banner.contains(document.activeElement);
   banner.hidden = true;
-  if (hadFocus && opener?.isConnected) opener.focus();
+  if (hadFocus) {
+    if (opener?.isConnected) opener.focus();
+    else focusContinuation();
+  }
   opener = null;
 }
 function reopen(trigger?: HTMLElement) {
@@ -238,10 +272,15 @@ function preferredLocale() {
 }
 function syncLanguageSuggestion() {
   const preferred = preferredLocale();
-  for (const suggestion of suggestions)
-    suggestion.hidden =
+  let hadFocus = false;
+  for (const suggestion of suggestions) {
+    const shouldHide =
       preferred === pageLocale || suggestion.dataset.languageSuggestion !== preferred;
+    if (shouldHide && suggestion.contains(document.activeElement)) hadFocus = true;
+    suggestion.hidden = shouldHide;
+  }
   delete document.documentElement.dataset.languageSuggest;
+  if (hadFocus) focusContinuation(firstVisibleHeaderControl());
 }
 for (const button of document.querySelectorAll('[data-language-dismiss]'))
   button.addEventListener('click', () => {

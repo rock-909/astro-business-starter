@@ -1117,10 +1117,6 @@ html[data-consent-pending] .cookie-banner[hidden] {
   align-items: center;
   gap: 8px 16px;
 }
-/* Customize is last in the DOM (next to its options) but shown first. */
-.cookie-customize {
-  order: -1;
-}
 /* Reject and allow are equally easy: two equal columns at least as wide as the longer label. */
 .cookie-decisions {
   display: grid;
