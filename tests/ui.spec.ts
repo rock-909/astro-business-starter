@@ -2208,6 +2208,20 @@ test('the language menu opens on hover or click, checks the current language and
   await expect(list.getByRole('link')).toHaveCount(site.locales.length - 1);
   await page.mouse.move(0, 500);
   await expect(list).toBeHidden();
+  // Hover-open while focus is elsewhere: Escape closes it without stealing focus, and hover still works after.
+  const externalField = page.getByLabel(form(site, locale).fullName, { exact: true });
+  await externalField.focus();
+  await expect(externalField).toBeFocused();
+  await trigger.hover();
+  await expect(list).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(list).toBeHidden();
+  await expect(externalField).toBeFocused();
+  await page.mouse.move(0, 500);
+  await trigger.hover();
+  await expect(list).toBeVisible();
+  await page.mouse.move(0, 500);
+  await expect(list).toBeHidden();
   // A click right after the hover keeps it open, also once the pointer leaves.
   await trigger.click();
   await expect(list).toBeVisible();
@@ -2533,9 +2547,37 @@ test('configured submenus open as a full-width panel with keyboard support and c
     (element) => window.rgba(getComputedStyle(element, '::after').backgroundColor)[3]!,
   );
   expect(Math.abs(dim - 128)).toBeLessThanOrEqual(1);
-  // Leaving closes it; a click toggles it; a press outside closes it.
+  // Leaving closes it; hover-open with external focus closes on Escape without stealing focus.
   await page.mouse.move(5, 600);
   await expect(panel).toBeHidden();
+  const externalControl = page
+    .getByRole('banner')
+    .getByRole('link', { name: t.navigation.contactSales, exact: true });
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(externalControl).toBeFocused();
+  // Hover-open with focus on a sibling nav link also preserves that focus on Escape, and hover still works after.
+  const siblingLink = nav.locator(':scope > ul > li > a').first();
+  await page.mouse.move(5, 600);
+  await siblingLink.focus();
+  await expect(siblingLink).toBeFocused();
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(siblingLink).toBeFocused();
+  await page.mouse.move(5, 600);
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.mouse.move(5, 600);
+  await expect(panel).toBeHidden();
+  // A click toggles it; a press outside closes it.
   await trigger.click();
   await expect(panel).toBeVisible();
   await page.mouse.click(5, 700);
@@ -2602,6 +2644,110 @@ test('configured submenus open as a full-width panel with keyboard support and c
   await section.locator('summary').click();
   for (const name of linkNames)
     await expect(section.getByRole('link', { name, exact: true })).toBeVisible();
+});
+
+test('when a submenu and a language menu are both open, Escape closes the focused menu first without stealing external focus', async ({
+  page,
+  site,
+}) => {
+  test.skip(site.locales.length < 2, 'single-language site has no language menu');
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const path = site.pathFor(locale, 'home');
+  // The template ships with multiple languages and no configured submenu; inject one matching
+  // SiteHeader's markup when absent so both desktop menus are bound by the same header script.
+  const configuredMenu = site.navMenus[0];
+  const submenuLabel = configuredMenu ? site.menuLabels(locale, configuredMenu).label : 'Resources';
+  if (!configuredMenu) {
+    const termsPath = site.pathFor(locale, 'terms');
+    const termsTitle = escapeHtml(site.pageContent(locale, 'terms').metadata.title);
+    const submenuItem = `<li class="nav-menu" data-nav-menu="resources"><button type="button" class="header-nav-item" aria-expanded="false" aria-controls="header-nav-panel-resources" data-nav-trigger="resources">${escapeHtml(submenuLabel)}</button><div class="nav-panel" id="header-nav-panel-resources" data-nav-panel><div class="nav-panel-inner"><div class="nav-group"><ul aria-label="${escapeHtml(submenuLabel)}"><li><a class="nav-sub-link" href="${termsPath}"><span>${termsTitle}</span></a></li></ul></div></div></div></li>`;
+    await page.route(
+      (url) => url.pathname === path,
+      async (route) => {
+        if (route.request().resourceType() !== 'document') return route.continue();
+        const response = await route.fetch();
+        const html = (await response.text()).replace(
+          /(<ul\b[^>]*\bdata-header-nav\b[^>]*>[\s\S]*?)(<\/ul>)/,
+          `$1${submenuItem}$2`,
+        );
+        await route.fulfill({ response, body: html });
+      },
+    );
+  }
+  await page.goto(path);
+  await dismissConsent(page, site);
+  const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+  const navTrigger = nav.getByRole('button', { name: submenuLabel, exact: true });
+  const navPanel = page.locator(`#${await navTrigger.getAttribute('aria-controls')}`);
+  const langTrigger = languageTrigger(page, site, locale);
+  const langList = page
+    .locator('[data-language-menu]')
+    .getByRole('list', { name: t.navigation.language });
+
+  // 1. Keyboard-open language menu (focus on language link), then hover-open nav submenu.
+  await langTrigger.focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(langList).toBeVisible();
+  await expect(langList.getByRole('link').first()).toBeFocused();
+  await navTrigger.hover();
+  await expect(navPanel).toBeVisible();
+  // Wait past the language menu close timer (80ms) to confirm both menus remain stably open.
+  await page.waitForTimeout(150);
+  await expect(langList).toBeVisible();
+  await expect(navPanel).toBeVisible();
+  // First Escape closes the focused language menu and returns focus to the language trigger.
+  await page.keyboard.press('Escape');
+  await expect(langList).toBeHidden();
+  await expect(langTrigger).toBeFocused();
+  await expect(navPanel).toBeVisible();
+  // Second Escape closes the unfocused hover nav submenu without stealing focus from langTrigger.
+  await page.keyboard.press('Escape');
+  await expect(navPanel).toBeHidden();
+  await expect(navTrigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(langTrigger).toBeFocused();
+
+  // 2. Keyboard-open nav submenu (focus on panel link), then hover-open language menu.
+  await page.mouse.move(5, 600);
+  await navTrigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(navPanel).toBeVisible();
+  await expect(navPanel.getByRole('link').first()).toBeFocused();
+  await langTrigger.hover();
+  await expect(langList).toBeVisible();
+  // Wait past the nav submenu close timer (150ms) to confirm both menus remain stably open.
+  await page.waitForTimeout(200);
+  await expect(navPanel).toBeVisible();
+  await expect(langList).toBeVisible();
+  // First Escape closes the focused nav submenu and returns focus to the nav trigger.
+  await page.keyboard.press('Escape');
+  await expect(navPanel).toBeHidden();
+  await expect(navTrigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(navTrigger).toBeFocused();
+  await expect(langList).toBeVisible();
+  // Second Escape closes the unfocused hover language menu without stealing focus from navTrigger.
+  await page.keyboard.press('Escape');
+  await expect(langList).toBeHidden();
+  await expect(navTrigger).toBeFocused();
+
+  // 3. External focus: hover-opening either menu and pressing Escape preserves external focus.
+  const externalControl = page
+    .getByRole('banner')
+    .getByRole('link', { name: t.navigation.contactSales, exact: true });
+  await page.mouse.move(5, 600);
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await navTrigger.hover();
+  await expect(navPanel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(navPanel).toBeHidden();
+  await expect(externalControl).toBeFocused();
+  await page.mouse.move(5, 600);
+  await langTrigger.hover();
+  await expect(langList).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(langList).toBeHidden();
+  await expect(externalControl).toBeFocused();
 });
 
 test('every registered page is linked from its navigation, and content pages get the page shell', async ({
