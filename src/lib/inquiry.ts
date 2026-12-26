@@ -46,19 +46,35 @@ function turnstileUnavailable(reason: 'configuration' | 'provider'): never {
   fail('SERVICE_UNAVAILABLE', 'TURNSTILE_UNAVAILABLE');
 }
 
+type FetchFailureReason = 'http_status' | 'invalid_response' | 'timeout' | 'network';
+export type DeliveryUnconfirmedReason = 'configuration' | FetchFailureReason;
+
+type FetchJsonResult = { ok: true; body: unknown } | { ok: false; reason: FetchFailureReason };
+
 /** Keeps timeouts active through response-body parsing, not only until headers. */
 async function fetchJson(
   url: string,
   init: RequestInit,
   timeoutMs = 5000,
-): Promise<{ ok: boolean; body: unknown }> {
+): Promise<FetchJsonResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     // Workers supports manual/follow, not redirect:'error'. Never forward tokens
     // on redirects; 3xx is non-acceptance and is classified by the caller.
     const response = await fetch(url, { ...init, signal: controller.signal, redirect: 'manual' });
-    return { ok: response.ok, body: await response.json() };
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { ok: false, reason: 'http_status' };
+    }
+    try {
+      return { ok: true, body: await response.json() };
+    } catch (error) {
+      if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
+      return { ok: false, reason: error instanceof SyntaxError ? 'invalid_response' : 'network' };
+    }
+  } catch {
+    return { ok: false, reason: controller.signal.aborted ? 'timeout' : 'network' };
   } finally {
     clearTimeout(timeout);
   }
@@ -134,7 +150,11 @@ async function rateLimit(ip: string): Promise<number | undefined> {
       },
       2000,
     );
-    const results = object(result.body) ? result.body.result : result.body;
+    const results = result.ok
+      ? object(result.body)
+        ? result.body.result
+        : result.body
+      : undefined;
     if (!result.ok || !Array.isArray(results) || results.length < 3) throw new Error('storage');
     const unwrap = (value: unknown) => (object(value) ? value.result : value);
     const count = unwrap(results[0]);
@@ -175,20 +195,15 @@ async function verifyTurnstile(token: unknown, ip: string): Promise<void> {
   // Official always-pass keys must never turn a configured production site into a bypass.
   if (!secret || isTurnstileTestSecret(secret) || hosts.length === 0)
     turnstileUnavailable('configuration');
-  let result: { ok: boolean; body: unknown };
-  try {
-    result = await fetchJson('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        secret,
-        response: normalized,
-        ...(ip !== '0.0.0.0' ? { remoteip: ip } : {}),
-      }),
-    });
-  } catch {
-    turnstileUnavailable('provider');
-  }
+  const result = await fetchJson('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      secret,
+      response: normalized,
+      ...(ip !== '0.0.0.0' ? { remoteip: ip } : {}),
+    }),
+  });
   if (!result.ok || !object(result.body) || typeof result.body.success !== 'boolean')
     turnstileUnavailable('provider');
   const body = result.body;
@@ -227,6 +242,7 @@ const spreadsheetText = (value: string): string =>
   /^[=+\-@]/.test(value.trim()) ? `'${value.trim()}` : value.trim();
 
 async function sendEmail(lead: ValidatedInquiry): Promise<boolean> {
+  let reason: DeliveryUnconfirmedReason = 'configuration';
   try {
     const key = string(settings.RESEND_API_KEY);
     const from = string(settings.RESEND_FROM_EMAIL);
@@ -244,6 +260,7 @@ async function sendEmail(lead: ValidatedInquiry): Promise<boolean> {
         fields.push([name.replace(/[A-Z]/g, (char) => `_${char.toLowerCase()}`), lead[name]!]);
     const text = fields.map(([label, value]) => `${label}: ${value}`).join('\n');
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Website inquiry</title></head><body><h1>Website inquiry</h1>${fields.map(([label, value]) => `<h2>${escapeHtml(label)}</h2><p>${escapeHtml(value).replace(/\n/g, '<br>')}</p>`).join('')}</body></html>`;
+    reason = 'network';
     const result = await fetchJson('https://api.resend.com/emails', {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -257,11 +274,16 @@ async function sendEmail(lead: ValidatedInquiry): Promise<boolean> {
         tags: [{ name: 'type', value: 'inquiry' }],
       }),
     });
-    if (result.ok && object(result.body) && string(result.body.id)) return true;
+    if (result.ok) {
+      if (object(result.body) && string(result.body.id)) return true;
+      reason = 'invalid_response';
+    } else {
+      reason = result.reason;
+    }
   } catch {
     /* no retry: a timeout/lost response may have already accepted the lead */
   }
-  console.error('inquiry.email_acceptance_unconfirmed', { referenceId: lead.referenceId });
+  console.error('inquiry.email_acceptance_unconfirmed', { referenceId: lead.referenceId, reason });
   return false;
 }
 
@@ -275,6 +297,7 @@ const airtableAttribution = {
   capturedAt: 'Captured At',
 } as const;
 async function saveAirtable(lead: ValidatedInquiry): Promise<boolean> {
+  let reason: DeliveryUnconfirmedReason = 'configuration';
   try {
     const key = string(settings.AIRTABLE_API_KEY);
     const base = string(settings.AIRTABLE_BASE_ID);
@@ -295,6 +318,7 @@ async function saveAirtable(lead: ValidatedInquiry): Promise<boolean> {
     for (const name of ATTRIBUTION_FIELD_NAMES)
       if (!isClickIdField(name) && lead[name])
         fields[airtableAttribution[name]] = spreadsheetText(lead[name]!);
+    reason = 'network';
     const result = await fetchJson(
       `https://api.airtable.com/v0/${encodeURIComponent(base)}/${encodeURIComponent(table)}`,
       {
@@ -303,13 +327,20 @@ async function saveAirtable(lead: ValidatedInquiry): Promise<boolean> {
         body: JSON.stringify({ records: [{ fields }] }),
       },
     );
-    const records = object(result.body) ? result.body.records : undefined;
-    if (result.ok && Array.isArray(records) && object(records[0]) && string(records[0].id))
-      return true;
+    if (result.ok) {
+      const records = object(result.body) ? result.body.records : undefined;
+      if (Array.isArray(records) && object(records[0]) && string(records[0].id)) return true;
+      reason = 'invalid_response';
+    } else {
+      reason = result.reason;
+    }
   } catch {
     /* Independent from email; never log submitted fields or raw provider errors. */
   }
-  console.error('inquiry.airtable_acceptance_unconfirmed', { referenceId: lead.referenceId });
+  console.error('inquiry.airtable_acceptance_unconfirmed', {
+    referenceId: lead.referenceId,
+    reason,
+  });
   return false;
 }
 

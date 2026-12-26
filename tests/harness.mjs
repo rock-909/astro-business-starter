@@ -90,13 +90,27 @@ export async function startHarness({
             // Makes a platform API throw a plain Error so the unchanged handler
             // meets an unexpected (non-ActionError) exception.
             const fault = request.headers.get('x-test-platform-fault');
-            if (!fault) return app.fetch(request, env, context);
+            const fetchFault = request.headers.get('x-test-fetch-fault');
+            if (!fault && !fetchFault) return app.fetch(request, env, context);
             const getRandomValues = crypto.getRandomValues;
-            crypto.getRandomValues = () => { throw new Error(fault); };
+            const origFetch = globalThis.fetch;
+            if (fault) {
+              crypto.getRandomValues = () => { throw new Error(fault); };
+            }
+            if (fetchFault) {
+              globalThis.fetch = (input, init) => {
+                const target = typeof input === 'string' ? input : input?.url || '';
+                if (/api\\.(resend|airtable)\\.com/.test(target)) {
+                  return Promise.reject(new TypeError(fetchFault));
+                }
+                return origFetch(input, init);
+              };
+            }
             try {
               return await app.fetch(request, env, context);
             } finally {
               crypto.getRandomValues = getRandomValues;
+              globalThis.fetch = origFetch;
             }
           }};
         `,
@@ -201,7 +215,22 @@ export async function startHarness({
               if (state.delay) await new Promise((resolve) => setTimeout(resolve, state.delay));
               if (state[provider] === 'throw')
                 throw new Error('fixture response lost after acceptance');
+              if (state[provider] === 'redirect')
+                return new MFResponse('', {
+                  status: 302,
+                  headers: { location: 'https://redirect.invalid/steal-token' },
+                });
               if (state[provider] === 'reject') return json({ error: 'rejected' }, 503);
+              if (state[provider] === 'reject-sensitive')
+                return new MFResponse(
+                  `Unauthorized token=${provider === 'email' ? fixtureEnv.RESEND_API_KEY : fixtureEnv.AIRTABLE_API_KEY} email=secret.buyer@example.com`,
+                  { status: 401, headers: { 'content-type': 'text/plain' } },
+                );
+              if (state[provider] === 'malformed-json')
+                return new MFResponse(
+                  `<html>provider raw html ${provider === 'email' ? fixtureEnv.RESEND_API_KEY : fixtureEnv.AIRTABLE_API_KEY}</html>`,
+                  { status: 200, headers: { 'content-type': 'text/html' } },
+                );
               if (state[provider] === 'missing-id')
                 return json(provider === 'email' ? {} : { records: [{}] });
               if (state[provider] === 'blank-id')

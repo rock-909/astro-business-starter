@@ -513,6 +513,190 @@ test('rate-limit misconfiguration is logged apart from storage outages and still
   }
 });
 
+test('acceptance_unconfirmed logs emit only referenceId and fixed reason enum across all failure modes without leaking sensitive data', async () => {
+  const validReferenceIdPattern = 'INQ-[0-9a-z]+-[0-9a-f]{8}';
+  const exactUnconfirmedPattern = (channel, expectedReason) =>
+    new RegExp(
+      `^inquiry\\.${channel}_acceptance_unconfirmed \\{ referenceId: '(${validReferenceIdPattern})', reason: '${expectedReason}' \\}$`,
+    );
+  const validUnconfirmedLogLine = new RegExp(
+    `^(inquiry\\.(?:email|airtable)_acceptance_unconfirmed \\{ referenceId: ')(${validReferenceIdPattern})(', reason: '(?:configuration|http_status|invalid_response|network|timeout)' \\})$`,
+  );
+
+  // 1. Missing configuration for each channel independently (partial success) and both (503).
+  for (const [bindings, expectedStatus, expectedEmailReason, expectedAirtableReason] of [
+    [{ RESEND_API_KEY: '' }, 200, 'configuration', null],
+    [{ RESEND_FROM_EMAIL: '' }, 200, 'configuration', null],
+    [{ INQUIRY_TO_EMAIL: '' }, 200, 'configuration', null],
+    [{ AIRTABLE_API_KEY: '' }, 200, null, 'configuration'],
+    [{ AIRTABLE_BASE_ID: '' }, 200, null, 'configuration'],
+    [{ AIRTABLE_TABLE_NAME: '' }, 200, null, 'configuration'],
+    [{ RESEND_API_KEY: '', AIRTABLE_API_KEY: '' }, 503, 'configuration', 'configuration'],
+  ]) {
+    const h = await startHarness({ bindings });
+    try {
+      const response = await action(h);
+      assert.equal(response.status, expectedStatus);
+      const body = await data(response);
+      if (expectedStatus === 503) assert.equal(body.message, 'DELIVERY_UNCONFIRMED');
+      if (expectedEmailReason) {
+        const emailLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+        assert.equal(emailLogs.length, 1);
+        const match = emailLogs[0].match(exactUnconfirmedPattern('email', expectedEmailReason));
+        assert.ok(match, emailLogs[0]);
+        if (expectedStatus === 200) assert.equal(match[1], body.referenceId);
+      }
+      if (expectedAirtableReason) {
+        const airtableLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+        assert.equal(airtableLogs.length, 1);
+        const match = airtableLogs[0].match(
+          exactUnconfirmedPattern('airtable', expectedAirtableReason),
+        );
+        assert.ok(match, airtableLogs[0]);
+        if (expectedStatus === 200) assert.equal(match[1], body.referenceId);
+      }
+    } finally {
+      await h.close();
+    }
+  }
+
+  // 2. HTTP status (3xx/4xx/5xx), invalid response (malformed JSON / missing ID / blank ID),
+  //    network errors, and sensitive data non-leakage on both channels.
+  const h = await startHarness();
+  try {
+    const sensitiveInput = {
+      ...validInput,
+      fullName: 'Canary Buyer',
+      email: 'secret.buyer@example.com',
+      message: 'Private quote 998877',
+    };
+    const forbiddenSensitiveSubstrings = [
+      fixtureEnv.RESEND_API_KEY,
+      fixtureEnv.AIRTABLE_API_KEY,
+      'secret.buyer@example.com',
+      'Canary Buyer',
+      'Private quote 998877',
+      'Unauthorized',
+      'Upstream failure',
+      'provider raw html',
+      'steal-token',
+    ];
+    const forbiddenStatusSubstrings = ['401', '503', '302'];
+    const assertNoLogLeakage = (logs, label) => {
+      for (const { message } of logs) {
+        for (const forbidden of forbiddenSensitiveSubstrings)
+          assert.ok(
+            !message.includes(forbidden),
+            `${label}: log must not contain "${forbidden}": ${message}`,
+          );
+        // Exclude bare status digits only when they appear inside a strictly validated
+        // random referenceId on an exact two-field acceptance_unconfirmed log line.
+        const statusCheckTarget = message.replace(validUnconfirmedLogLine, '$1INQ-REDACTED$3');
+        for (const statusCode of forbiddenStatusSubstrings)
+          assert.ok(
+            !statusCheckTarget.includes(statusCode),
+            `${label}: log must not contain status "${statusCode}": ${message}`,
+          );
+      }
+    };
+
+    // Synthetic valid referenceIds containing 401/503/302 must pass, while extra status
+    // fields, malformed referenceIds, or raw provider error text must still fail.
+    assert.doesNotThrow(() =>
+      assertNoLogLeakage(
+        [
+          {
+            message:
+              "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-m5401503-302a401b', reason: 'http_status' }",
+          },
+          {
+            message:
+              "inquiry.airtable_acceptance_unconfirmed { referenceId: 'INQ-m5302401-503f302c', reason: 'http_status' }",
+          },
+        ],
+        'synthetic-valid-ref',
+      ),
+    );
+    for (const leakyMessage of [
+      "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-m5401503-302a401b', reason: 'http_status', status: 503 }",
+      "inquiry.airtable_acceptance_unconfirmed { referenceId: 'INQ-m5abcdef-12345678', reason: 'http_status', status: 401 }",
+      "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-m5abcdef-12345678', reason: 'http_status' } 302",
+      'provider returned 503 Unauthorized',
+      `provider error: ${fixtureEnv.RESEND_API_KEY}`,
+      "inquiry.email_acceptance_unconfirmed { referenceId: 'INQ-BAD-503', reason: 'http_status' }",
+    ]) {
+      assert.throws(
+        () => assertNoLogLeakage([{ message: leakyMessage }], 'synthetic-leaky'),
+        /log must not contain/,
+        `expected leakage check to fail for: ${leakyMessage}`,
+      );
+    }
+
+    for (const [mode, expectedReason] of [
+      ['reject', 'http_status'],
+      ['reject-sensitive', 'http_status'],
+      ['redirect', 'http_status'],
+      ['malformed-json', 'invalid_response'],
+      ['missing-id', 'invalid_response'],
+      ['blank-id', 'invalid_response'],
+    ]) {
+      Object.assign(h.state, defaultState(), { email: mode, airtable: mode });
+      const response = await action(h, sensitiveInput);
+      assert.equal(response.status, 503, mode);
+      assert.equal((await data(response)).message, 'DELIVERY_UNCONFIRMED', mode);
+      // No automatic retries: exactly 1 outbound attempt per channel.
+      assert.equal(deliveries(h.state).length, 2, mode);
+
+      const emailLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+      const airtableLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+      assert.equal(emailLogs.length, 1, mode);
+      assert.equal(airtableLogs.length, 1, mode);
+      const emailMatch = emailLogs[0].match(exactUnconfirmedPattern('email', expectedReason));
+      const airtableMatch = airtableLogs[0].match(
+        exactUnconfirmedPattern('airtable', expectedReason),
+      );
+      assert.ok(emailMatch, `${mode} email: ${emailLogs[0]}`);
+      assert.ok(airtableMatch, `${mode} airtable: ${airtableLogs[0]}`);
+      assert.equal(emailMatch[1], airtableMatch[1], `${mode} shared referenceId`);
+
+      assertNoLogLeakage(h.state.logs, mode);
+    }
+
+    // 3. Real fetch() network rejection inside workerd (without leaking exception text).
+    Object.assign(h.state, defaultState());
+    const networkResponse = await action(h, sensitiveInput, {
+      headers: {
+        'x-test-fetch-fault': `Upstream failure Bearer ${fixtureEnv.RESEND_API_KEY} ${fixtureEnv.AIRTABLE_API_KEY} secret.buyer@example.com`,
+      },
+    });
+    assert.equal(networkResponse.status, 503);
+    assert.equal((await data(networkResponse)).message, 'DELIVERY_UNCONFIRMED');
+    const emailNetworkLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+    const airtableNetworkLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+    assert.equal(emailNetworkLogs.length, 1);
+    assert.equal(airtableNetworkLogs.length, 1);
+    assert.match(emailNetworkLogs[0], exactUnconfirmedPattern('email', 'network'));
+    assert.match(airtableNetworkLogs[0], exactUnconfirmedPattern('airtable', 'network'));
+    assertNoLogLeakage(h.state.logs, 'network');
+
+    // 4. Timeout classification on both channels (runs in parallel, ~5s total).
+    Object.assign(h.state, defaultState(), { delay: 5200 });
+    const timeoutResponse = await action(h, sensitiveInput);
+    assert.equal(timeoutResponse.status, 503);
+    assert.equal((await data(timeoutResponse)).message, 'DELIVERY_UNCONFIRMED');
+    assert.equal(deliveries(h.state).length, 2);
+    const emailTimeoutLogs = await logsMatching(h.state, /email_acceptance_unconfirmed/);
+    const airtableTimeoutLogs = await logsMatching(h.state, /airtable_acceptance_unconfirmed/);
+    assert.equal(emailTimeoutLogs.length, 1);
+    assert.equal(airtableTimeoutLogs.length, 1);
+    assert.match(emailTimeoutLogs[0], exactUnconfirmedPattern('email', 'timeout'));
+    assert.match(airtableTimeoutLogs[0], exactUnconfirmedPattern('airtable', 'timeout'));
+    assertNoLogLeakage(h.state.logs, 'timeout');
+  } finally {
+    await h.close();
+  }
+});
+
 test('an unexpected handler exception returns INTERNAL_ERROR without leaking its message', async () => {
   const h = await startHarness();
   const marker = 'Invalid API key re_FIXTURE_CANARY';
