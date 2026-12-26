@@ -72,10 +72,11 @@ ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式�
 - **去掉一种语言**（如西语）：删掉 `src/site-routes.ts` 里 `localeTable` 的 `es` 那一行，移走 `src/content/es/`、`src/content/pages/es/` 和 `src/content/articles/es/`，再从 `src/site-data.json` 的 `readiness.legalReviewed` 删掉 `es`（留着会被配置校验拒绝）。只剩一种语言时不显示语言切换，hreflang、og:locale 和 sitemap 只列剩下的语言，旧的 `/es/...` 网址返回 404。
 - **增加一种语言**：在 `localeTable` 加一行（`name` 是语言自己的名字，语言菜单里显示它；`ogLocale`），把 `src/content/en/messages.json`、`src/content/pages/en/`（以及若使用文章功能则含 `src/content/articles/en/`）复制到对应的 `<代码>` 目录并全部翻译，在 `legalReviewed` 加上这个语言。它的网址在 `/<代码>` 下。第一个语言是默认语言，不加前缀；文案类型以英文 `messages.json` 为准，如果去掉英语，要把 `src/site.ts` 里 `Messages` 的类型来源改成新的默认语言。
 - **已有派生站迁移（从旧 `.ts` 页面到 Content Collections，不覆盖派生正文）**：
-  1. 保留现有 `src/content/<语言>/messages.json` 与 `src/site-data.json`，不要用模板的 `src/content/pages/` 覆盖自己已经改写好的正文。
-  2. 对 `src/site-routes.ts` 里每个非首页页面和每种登记语言，把原来的 `src/content/<语言>/<key>.ts` 迁到 `src/content/pages/<语言>/<key>.md`：将 `metadata`（`title`、可选 `description`、`updatedAt`、`seo`、可选 `faq`）写入 YAML frontmatter，把 `content` 字符串原样作为 Markdown 正文。
-  3. 删除已迁完的旧 `src/content/<语言>/<key>.ts` 文件；模板文章 `src/content/articles/<语言>/welcome.md` 保持 `draft: true` 或按需移除。
-  4. 运行 `npm run verify` 和 `npm run readiness`，确认每种语言的 HTML、sitemap 与上线门禁全部通过。
+  1. 保留现有 `src/content/<语言>/messages.json` 与 `src/site-data.json`，不要用模板的 `src/content/pages/` 或 `messages.json` 覆盖自己已经改写好的文案与正文。
+  2. 在每种已登记语言的 `src/content/<语言>/messages.json` 中**增量合并**新增的顶层 `articles` 字段（`title`、`description`、`readMore`、`backToArticles`、`publishedOn`、`updatedOn`、`byAuthor`、`rssFeed`、`empty`，结构见模板 `src/content/en/messages.json` 与 `src/content/es/messages.json`），并把非英文语言翻译为对应语言；即使站点发布零篇文章，`/articles` 与 `/<语言>/articles` 列表页仍会读取这些字段，缺少会导致 `npm run check` / `npm run build` 或语言键一致性测试失败。
+  3. 对 `src/site-routes.ts` 里每个非首页页面和每种登记语言，把原来的 `src/content/<语言>/<key>.ts` 迁到 `src/content/pages/<语言>/<key>.md`：将 `metadata`（`title`、可选 `description`、`updatedAt`、`seo`、可选 `faq`）写入 YAML frontmatter，把 `content` 字符串原样作为 Markdown 正文。
+  4. 删除已迁完的旧 `src/content/<语言>/<key>.ts` 文件；模板文章 `src/content/articles/<语言>/welcome.md` 保持 `draft: true` 或按需移除。
+  5. 运行 `npm run verify` 和 `npm run readiness`，确认类型检查、构建、每种语言的 HTML、sitemap 与上线门禁全部通过。
 - **改主题色**：`src/styles/global.css` 的浅色、`[data-theme='dark']` 和系统深色三块一起改。`npm run test:browser` 会检查两个深色块一致，以及主要文字与背景在两种主题下对比度至少 4.5:1。
 - **定视觉方向**：设计规则、方向环节和审查清单见 [DESIGN.md](DESIGN.md) 指向的 `docs/design/`。
 

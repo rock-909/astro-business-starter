@@ -29,7 +29,7 @@ import {
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng } from './derived-site.mjs';
 import { loadSite, publishedArticles } from './site-config.mjs';
-import { isSafeImageSrc, rehypeContent } from '../src/lib/rehype-content.ts';
+import { isSafeImageSrc, rehypeContent, resolveMarkdownHref } from '../src/lib/rehype-content.ts';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -994,23 +994,142 @@ test('browser tests refuse a server already on their port instead of testing it'
   }
 });
 
-test('Content Collections render rich Markdown/MDX, transform links, exclude drafts, and validate frontmatter', async () => {
-  const checkout = resolve('.');
-  const fixture = mkdtempSync(join(tmpdir(), 'astro-collections-'));
-  try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
-      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-    }
-    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+const replaceBlock = (text, pattern, replacement, label) => {
+  if (!pattern.test(text)) throw new Error(`Frozen fixture cannot find ${label} in site-routes.ts`);
+  return text.replace(pattern, replacement);
+};
 
+// Self-contained bilingual (en + es) Astro fixture independent of the checkout's
+// languages, custom pages, articles directory, messages, or brand files.
+function createFrozenBilingualFixture(prefix) {
+  const checkout = resolve('.');
+  const fixture = mkdtempSync(join(tmpdir(), prefix));
+  for (const name of [
+    'src',
+    'public',
+    'scripts',
+    'astro.config.mjs',
+    'wrangler.jsonc',
+    'tsconfig.json',
+    'package.json',
+  ]) {
+    cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+  }
+  symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+
+  // Freeze src/site-routes.ts to deterministic en + es, base pages, and no submenus.
+  const routesFile = join(fixture, 'src/site-routes.ts');
+  let routes = readFileSync(routesFile, 'utf8');
+  routes = replaceBlock(
+    routes,
+    /export const localeTable = \{[\s\S]*?\} as const satisfies Record<string, \{ name: string; ogLocale: string \}>;/,
+    `export const localeTable = {\n  en: { name: 'English', ogLocale: 'en_US' },\n  es: { name: 'Español', ogLocale: 'es_ES' },\n} as const satisfies Record<string, { name: string; ogLocale: string }>;`,
+    'localeTable',
+  );
+  routes = replaceBlock(
+    routes,
+    /export const pages = \[[\s\S]*?\] as const satisfies readonly \{[\s\S]*?\}\[\];/,
+    `export const pages = [\n  { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },\n  { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },\n  { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },\n  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },\n] as const satisfies readonly {\n  key: string;\n  path: string;\n  kind: PageKind;\n  nav?: 'main' | 'support';\n  sitemap: boolean;\n}[];`,
+    'pages',
+  );
+  routes = replaceBlock(
+    routes,
+    /export const navMenus: readonly NavMenu\[\] = \[[\s\S]*?\];/,
+    'export const navMenus: readonly NavMenu[] = [];',
+    'navMenus',
+  );
+  writeFileSync(routesFile, routes);
+
+  // Freeze messages.json for en and es from whichever default locale messages exist in checkout.
+  const sourceLocale = existsSync(join(checkout, 'src/content/en/messages.json'))
+    ? 'en'
+    : contentLocales(checkout)[0];
+  const baseMessages = JSON.parse(
+    readFileSync(join(checkout, `src/content/${sourceLocale}/messages.json`), 'utf8'),
+  );
+  if (baseMessages.navigation && 'menus' in baseMessages.navigation) {
+    delete baseMessages.navigation.menus;
+  }
+  rewriteTemplateLeaves(baseMessages);
+
+  // Reset src/content to frozen en/es messages, base pages, and empty articles dirs.
+  rmSync(join(fixture, 'src/content'), { recursive: true, force: true });
+  for (const locale of ['en', 'es']) {
+    mkdirSync(join(fixture, `src/content/${locale}`), { recursive: true });
+    writeFileSync(
+      join(fixture, `src/content/${locale}/messages.json`),
+      JSON.stringify(baseMessages, null, 2),
+    );
+    writePage(fixture, locale, 'contact', launchCopy, '<!-- Replaced reference site copy -->\n');
+    for (const page of ['privacy', 'terms']) {
+      writePage(fixture, locale, page, 'Owner approved legal copy');
+    }
+    mkdirSync(join(fixture, `src/content/articles/${locale}`), { recursive: true });
+  }
+
+  // Freeze brand assets, icon.svg, site-data.json, and wrangler.jsonc.
+  for (const path of Object.values(launchBrandAssets)) {
+    const file = join(fixture, 'public', path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, minimalPng);
+  }
+  writeFileSync(
+    join(fixture, 'public/icon.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123"/></svg>\n',
+  );
+  const wrangler = join(fixture, 'wrangler.jsonc');
+  writeFileSync(
+    wrangler,
+    readFileSync(wrangler, 'utf8').replace(/"name": "[^"]*"/, '"name": "configured-business"'),
+  );
+  writeFileSync(
+    join(fixture, 'src/site-data.json'),
+    JSON.stringify(
+      {
+        ...launchIdentity,
+        readiness: {
+          ownerConfirmedIdentity: true,
+          legalReviewed: { en: true, es: true },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+
+  return {
+    fixture,
+    runAstro: (args, env = {}) =>
+      spawnSync(process.execPath, [join(checkout, 'node_modules/astro/bin/astro.mjs'), ...args], {
+        cwd: fixture,
+        env: {
+          ...process.env,
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+          ...env,
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      }),
+    runReadiness: (env = {}) =>
+      spawnSync(process.execPath, [join(fixture, 'scripts/readiness.mjs')], {
+        cwd: fixture,
+        env: {
+          ...process.env,
+          ...productionPrerequisites,
+          PUBLIC_APP_ENV: 'production',
+          PUBLIC_SITE_URL: 'https://supplier.co.uk',
+          ...env,
+        },
+        encoding: 'utf8',
+      }),
+  };
+}
+
+test('Content Collections render rich Markdown/MDX, transform links, exclude drafts, and validate frontmatter', async () => {
+  const { fixture, runAstro } = createFrozenBilingualFixture('astro-collections-');
+  try {
     // Add a rich MDX article in Spanish to test MDX + headings h2-h6 + italics + blockquote +
     // nested list + code block + table + image + locale link prefixing + external link rel + unsafe href.
     writeFileSync(
@@ -1055,7 +1174,7 @@ const ok = true;
     );
 
     // Add a draft article in both locales; it must stay out of routes, sitemap, llms.txt, and rss.xml.
-    for (const locale of locales) {
+    for (const locale of ['en', 'es']) {
       writeFileSync(
         join(fixture, `src/content/articles/${locale}/secret-draft.md`),
         `---
@@ -1074,17 +1193,9 @@ Unpublished draft body.
     }
 
     const runBuild = () =>
-      spawnSync(process.execPath, [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'], {
-        cwd: fixture,
-        env: {
-          ...process.env,
-          PUBLIC_APP_ENV: 'experiment',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-        },
-        encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+      runAstro(['build'], {
+        PUBLIC_APP_ENV: 'experiment',
+        PUBLIC_SITE_URL: 'https://example.invalid',
       });
 
     const ok = runBuild();
@@ -1155,7 +1266,7 @@ Body.
 });
 
 test('image URLs in hero frontmatter and Markdown body enforce http(s):// or root-relative paths', async () => {
-  // Unit check for both allowed forms and all disallowed forms.
+  // Unit check for both allowed forms and all disallowed forms (including schemeless authority).
   for (const allowed of [
     '/icon.svg',
     '/brand/hero.png',
@@ -1170,6 +1281,8 @@ test('image URLs in hero frontmatter and Markdown body enforce http(s):// or roo
     './hero.png',
     '../hero.png',
     '//cdn.example.com/hero.png',
+    'https:example.com',
+    'http:example.com',
     'javascript:alert(1)',
     'data:image/svg+xml,<svg/>',
     '/bad path.png',
@@ -1177,6 +1290,9 @@ test('image URLs in hero frontmatter and Markdown body enforce http(s):// or roo
   ]) {
     assert.equal(isSafeImageSrc(disallowed), false, `rejects ${disallowed}`);
   }
+  assert.equal(resolveMarkdownHref('https:example.com', 'en'), undefined);
+  assert.equal(resolveMarkdownHref('http:example.com', 'en'), undefined);
+  assert.equal(resolveMarkdownHref('https://example.com/docs', 'en'), 'https://example.com/docs');
 
   // Direct rehype plugin check on HAST <img> elements (including relative paths).
   const tree = {
@@ -1196,6 +1312,11 @@ test('image URLs in hero frontmatter and Markdown body enforce http(s):// or roo
         tagName: 'img',
         properties: { src: '//cdn.example.com/bad.png', alt: 'proto' },
       },
+      {
+        type: 'element',
+        tagName: 'img',
+        properties: { src: 'https:example.com', alt: 'no-slash' },
+      },
       { type: 'element', tagName: 'img', properties: { src: 'javascript:alert(1)', alt: 'js' } },
       {
         type: 'element',
@@ -1211,34 +1332,12 @@ test('image URLs in hero frontmatter and Markdown body enforce http(s):// or roo
     assert.equal(tree.children[i].properties.src, undefined, `strips disallowed img #${i}`);
   }
 
-  const checkout = resolve('.');
-  const fixture = mkdtempSync(join(tmpdir(), 'astro-images-'));
+  const { fixture, runAstro } = createFrozenBilingualFixture('astro-images-');
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
-      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-    }
-    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
-
     const runBuild = () =>
-      spawnSync(process.execPath, [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'], {
-        cwd: fixture,
-        env: {
-          ...process.env,
-          PUBLIC_APP_ENV: 'experiment',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-        },
-        encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+      runAstro(['build'], {
+        PUBLIC_APP_ENV: 'experiment',
+        PUBLIC_SITE_URL: 'https://example.invalid',
       });
 
     // Allowed hero image forms: root-relative string and https:// object; body mixes allowed and disallowed img src.
@@ -1301,6 +1400,7 @@ Body text.
     for (const [label, imageYaml] of [
       ['relative string', 'image: ./hero.png'],
       ['bare relative object', 'image:\n  src: images/hero.png\n  alt: Bad'],
+      ['schemeless authority', 'image: https:example.com'],
       ['javascript scheme', 'image: javascript:alert(1)'],
       ['protocol-relative', 'image: //cdn.example.com/hero.png'],
     ]) {
@@ -1329,44 +1429,19 @@ Body.
 });
 
 test('derived sites handle zero articles, renamed slugs, new real articles, and README page additions', async () => {
-  const checkout = resolve('.');
-  const fixture = mkdtempSync(join(tmpdir(), 'astro-derived-articles-'));
+  const { fixture, runAstro, runReadiness } =
+    createFrozenBilingualFixture('astro-derived-articles-');
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
-      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-    }
-    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
-    writeLaunchCopy(fixture);
-    writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(launchIdentity, null, 2));
     const runBuild = () =>
-      spawnSync(process.execPath, [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'], {
-        cwd: fixture,
-        env: {
-          ...process.env,
-          ...productionPrerequisites,
-          PUBLIC_APP_ENV: 'production',
-          PUBLIC_SITE_URL: 'https://supplier.co.uk',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-        },
-        encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+      runAstro(['build'], {
+        ...productionPrerequisites,
+        PUBLIC_APP_ENV: 'production',
+        PUBLIC_SITE_URL: 'https://supplier.co.uk',
       });
 
-    // 1. Zero-article derived site: remove all articles; build succeeds, manifests exclude /articles,
+    // 1. Zero-article derived site: remove articles completely; build succeeds, manifests exclude /articles,
     //    /rss.xml has 0 items, and /articles & /es/articles hreflang/switcher stay on articles (not home).
     rmSync(join(fixture, 'src/content/articles'), { recursive: true, force: true });
-    mkdirSync(join(fixture, 'src/content/articles/en'), { recursive: true });
-    mkdirSync(join(fixture, 'src/content/articles/es'), { recursive: true });
     let res = runBuild();
     assert.equal(res.status, 0, res.stdout + res.stderr);
     const zeroSitemap = readFileSync(join(fixture, 'dist/client/sitemap.xml'), 'utf8');
@@ -1384,6 +1459,8 @@ test('derived sites handle zero articles, renamed slugs, new real articles, and 
     assert.match(esIndex, /data-locale-link="en" href="\/articles"/);
 
     // 2. Rename/publish a custom slug and add a new single-locale real article.
+    mkdirSync(join(fixture, 'src/content/articles/en'), { recursive: true });
+    mkdirSync(join(fixture, 'src/content/articles/es'), { recursive: true });
     writeFileSync(
       join(fixture, 'src/content/articles/en/launch-notes.md'),
       `---
@@ -1456,17 +1533,6 @@ seo:
 Custom machining and pressure testing.
 `,
     );
-    const runReadiness = () =>
-      spawnSync(process.execPath, [join(fixture, 'scripts/readiness.mjs')], {
-        cwd: fixture,
-        env: {
-          ...process.env,
-          ...productionPrerequisites,
-          PUBLIC_APP_ENV: 'production',
-          PUBLIC_SITE_URL: 'https://supplier.co.uk',
-        },
-        encoding: 'utf8',
-      });
 
     // Missing Spanish file must be caught by readiness before adding it.
     const missingReadiness = runReadiness();
@@ -1514,6 +1580,73 @@ Mecanizado a medida y pruebas de presión.
       readFileSync(join(fixture, 'dist/client/es/services/index.html'), 'utf8'),
       /Mecanizado a medida y pruebas de presión/,
     );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('migrating legacy derived messages.json without articles fails until articles keys are merged without overwriting custom copy', async () => {
+  const { fixture, runAstro, runReadiness } = createFrozenBilingualFixture('astro-legacy-msg-');
+  try {
+    const customHeadline = 'Northwind Custom Headline Preserved';
+    const savedArticles = {};
+    for (const locale of ['en', 'es']) {
+      const file = join(fixture, `src/content/${locale}/messages.json`);
+      const msg = JSON.parse(readFileSync(file, 'utf8'));
+      savedArticles[locale] = msg.articles;
+      delete msg.articles;
+      msg.home.title = `${customHeadline} (${locale})`;
+      writeFileSync(file, JSON.stringify(msg, null, 2));
+    }
+
+    // Legacy messages.json without `articles` must fail astro check and build even with zero articles.
+    const failedCheck = runAstro(['check']);
+    assert.notEqual(
+      failedCheck.status,
+      0,
+      'astro check must fail when legacy messages.json lacks articles keys',
+    );
+    const failedBuild = runAstro(['build'], {
+      ...productionPrerequisites,
+      PUBLIC_APP_ENV: 'production',
+      PUBLIC_SITE_URL: 'https://supplier.co.uk',
+    });
+    assert.notEqual(
+      failedBuild.status,
+      0,
+      'astro build must fail when legacy messages.json lacks articles keys',
+    );
+
+    // Follow README migration step 2: merge only `articles` into each locale without overwriting custom copy.
+    for (const locale of ['en', 'es']) {
+      const file = join(fixture, `src/content/${locale}/messages.json`);
+      const msg = JSON.parse(readFileSync(file, 'utf8'));
+      msg.articles = savedArticles[locale];
+      writeFileSync(file, JSON.stringify(msg, null, 2));
+    }
+
+    const okCheck = runAstro(['check']);
+    assert.equal(okCheck.status, 0, okCheck.stdout + okCheck.stderr);
+    const okReadiness = runReadiness();
+    assert.equal(okReadiness.status, 0, okReadiness.stdout + okReadiness.stderr);
+    const okBuild = runAstro(['build'], {
+      ...productionPrerequisites,
+      PUBLIC_APP_ENV: 'production',
+      PUBLIC_SITE_URL: 'https://supplier.co.uk',
+    });
+    assert.equal(okBuild.status, 0, okBuild.stdout + okBuild.stderr);
+
+    // Verify owner's custom copy survived migration alongside the new /articles routes.
+    assert.match(
+      readFileSync(join(fixture, 'dist/client/index.html'), 'utf8'),
+      new RegExp(customHeadline),
+    );
+    assert.match(
+      readFileSync(join(fixture, 'dist/client/es/index.html'), 'utf8'),
+      new RegExp(customHeadline),
+    );
+    assert.ok(existsSync(join(fixture, 'dist/client/articles/index.html')));
+    assert.ok(existsSync(join(fixture, 'dist/client/es/articles/index.html')));
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }

@@ -43,6 +43,7 @@ function localeFromFile(file?: VFileLike): Locale {
 }
 
 function isHttpUrl(value: string): boolean {
+  if (!/^https?:\/\//i.test(value)) return false;
   try {
     const parsed = new URL(value);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
@@ -158,7 +159,7 @@ function transformChildren(parent: { children?: HastNode[] }, locale: Locale): v
       } else {
         element.properties.href = resolved;
         addClass(element.properties, 'text-link');
-        if (/^https?:\/\//i.test(resolved)) {
+        if (isHttpUrl(resolved)) {
           element.properties.target = '_blank';
           element.properties.rel = 'noopener noreferrer';
         }
