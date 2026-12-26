@@ -1493,7 +1493,7 @@ test('the language menu opens on hover or click, checks the current language and
   const currentOption = list.locator('[aria-current="true"]');
   await expect(currentOption).toHaveText(name(locale));
   await expect(currentOption.locator('svg')).toHaveCount(1);
-  for (const language of site.locales.filter((language) => language !== locale))
+  for (const language of site.locales.filter((language): boolean => language !== locale))
     await expect(languageLink(page, site, language)).toHaveAttribute('hreflang', language);
   await expect(list.getByRole('link')).toHaveCount(site.locales.length - 1);
   await page.mouse.move(0, 500);
@@ -2615,7 +2615,8 @@ test('storage denial keeps unsent details on the current language page', async (
   });
   for (const locale of site.locales) {
     const f = form(site, locale);
-    const next = site.locales.find((language) => language !== locale)!;
+    const next = site.locales.find((language): boolean => language !== locale);
+    if (!next) throw new Error(`Expected an alternate locale for ${locale}`);
     await page.goto(contactPath(site, locale));
     await dismissConsent(page, site);
     await page.getByLabel(f.fullName, { exact: true }).fill('Unsaved Buyer');

@@ -113,14 +113,14 @@ for (const [device, viewport] of Object.entries(viewports))
               await expect(trigger).toHaveAttribute('aria-expanded', 'false');
             }
           }
-          if (site.locales.length < 2) continue;
+          const other = site.locales.find((code): boolean => code !== locale);
+          if (!other) continue;
           const trigger = banner
             .getByLabel(t.language.replace('{language}', site.localeTable[locale].name), {
               exact: true,
             })
             .filter({ visible: true });
           await trigger.click();
-          const other = site.locales.find((code) => code !== locale)!;
           await expect(
             page.getByRole('link', { name: site.localeTable[other].name, exact: true }),
           ).toBeVisible();
