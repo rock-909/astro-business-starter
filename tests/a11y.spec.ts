@@ -414,3 +414,64 @@ test('forced-colors: active preserves theme switcher and expanded cookie-customi
   expect(styles.customizeBorderStyle).toBe('solid');
   await expect(pressed).toBeVisible();
 });
+
+for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+  test(`cookie-customize chevron expands and collapses cleanly (${reducedMotion})`, async ({
+    page,
+    site,
+  }) => {
+    const locale = site.locales[0];
+    const { cookie } = site.messages(locale);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.emulateMedia({ reducedMotion });
+    await page.goto(site.pathFor(locale, 'home'));
+
+    const customize = page.getByRole('button', { name: cookie.customize, exact: true });
+    const chevron = customize.locator('> .chevron');
+    await expect(chevron).toBeVisible();
+
+    const readState = () =>
+      customize.evaluate((el) => {
+        const svg = el.querySelector('.chevron')!;
+        const style = getComputedStyle(svg);
+        const btnRect = el.getBoundingClientRect();
+        return {
+          expanded: el.getAttribute('aria-expanded'),
+          rotate: style.rotate,
+          transitionDuration: style.transitionDuration,
+          width: Math.round(btnRect.width),
+          height: Math.round(btnRect.height),
+        };
+      });
+
+    const initial = await readState();
+    expect(initial.expanded).toBe('false');
+    expect(['none', '0deg']).toContain(initial.rotate);
+    const durationSec = Number.parseFloat(initial.transitionDuration);
+    if (reducedMotion === 'reduce') {
+      expect(durationSec).toBeLessThanOrEqual(0.0001);
+    } else {
+      expect(durationSec).toBeCloseTo(0.15, 3);
+    }
+
+    // Expand: pre-trigger -> settled 180deg without button size shift.
+    await customize.click();
+    await expect(customize).toHaveAttribute('aria-expanded', 'true');
+    await expect(async () => {
+      const state = await readState();
+      expect(state.rotate).toBe('180deg');
+      expect(state.width).toBe(initial.width);
+      expect(state.height).toBe(initial.height);
+    }).toPass();
+
+    // Collapse: expanded -> settled 0deg/none without button size shift.
+    await customize.click();
+    await expect(customize).toHaveAttribute('aria-expanded', 'false');
+    await expect(async () => {
+      const state = await readState();
+      expect(['none', '0deg']).toContain(state.rotate);
+      expect(state.width).toBe(initial.width);
+      expect(state.height).toBe(initial.height);
+    }).toPass();
+  });
+}
