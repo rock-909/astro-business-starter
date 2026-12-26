@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { resolve, sep } from 'node:path';
 import { readFileSync, readdirSync } from 'node:fs';
+import { defaultLocale } from '../src/site-routes.ts';
 const require = createRequire(import.meta.url);
 // Use the EXACT Miniflare/workerd shipped by the pinned Wrangler/adapter, not a
 // second, older simulator.
@@ -224,7 +225,7 @@ export const validInput = {
   fullName: 'Alex Buyer',
   email: 'alex+quote@example.com',
   message: 'First line\nSecond line',
-  locale: 'en',
+  locale: defaultLocale,
   turnstileToken: 'fixture-token',
 };
 export async function action(harness, payload = validInput, options = {}) {

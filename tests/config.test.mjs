@@ -278,11 +278,11 @@ test('optional company facts are validated and consumed without requiring an org
     appType: 'custom',
   });
   try {
-    const { site, jsonLd } = await server.ssrLoadModule('/src/site.ts');
+    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
     for (const company of [undefined, {}, { established: 2000 }, { name: '' }]) {
       assertValidSiteConfig({ ...identity, company });
       site.company = company;
-      const graph = JSON.parse(jsonLd('en', 'home', 'Title', 'Description'))['@graph'];
+      const graph = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))['@graph'];
       assert.ok(!graph.some((item) => item['@type'] === 'Organization'));
     }
     const company = {
@@ -299,9 +299,9 @@ test('optional company facts are validated and consumed without requiring an org
     assert.deepEqual(parsed.readiness, identity.readiness);
     assert.equal(parsed.unknown, undefined);
     site.company = parsed.company;
-    const organization = JSON.parse(jsonLd('en', 'home', 'Title', 'Description'))['@graph'].find(
-      (item) => item['@type'] === 'Organization',
-    );
+    const organization = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))[
+      '@graph'
+    ].find((item) => item['@type'] === 'Organization');
     assert.equal(organization.name, company.name);
     assert.equal(organization.address.addressLocality, 'Madrid');
     assert.equal(organization.foundingDate, '2000');
@@ -317,11 +317,11 @@ test('jsonLd stays inert inside a script element and round-trips hostile names',
     appType: 'custom',
   });
   try {
-    const { site, jsonLd } = await server.ssrLoadModule('/src/site.ts');
+    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
     const hostile = `A&B "Co" 'Ltd' <b>x</b> </script><script>alert(1)</script>\u2028`;
     site.name = hostile;
     site.company = { name: hostile };
-    const output = jsonLd('en', 'contact', hostile, hostile);
+    const output = jsonLd(defaultLocale, 'contact', hostile, hostile);
     for (const raw of ['<', '>', '&', '\u2028']) {
       assert.ok(!output.includes(raw), `raw ${JSON.stringify(raw)} in JSON-LD`);
     }
@@ -795,7 +795,9 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
             // On-demand routes import the site config in workerd, where module-scope time is 1970.
             const h = await startHarness({ root: fixture });
             try {
-              for (const path of ['/missing', '/es/missing'])
+              for (const path of locales.map(
+                (locale) => `${pathFor(locale, 'home').replace(/\/$/, '')}/missing`,
+              ))
                 assert.equal(
                   (await h.mf.dispatchFetch(`http://localhost${path}`)).status,
                   404,
