@@ -1239,6 +1239,7 @@ test('a derived site with its own logo and social links renders them without tem
       brand,
       new RegExp(`<img src="${escape(logo.horizontal)}"[^>]*alt="${escape(site.name)}"`),
     );
+    assert.doesNotMatch(brand, /data-invert-in-dark/, file);
     assert.doesNotMatch(html, /brand-mark/, file);
     // Social links read as brand names; the arrow is decorative and the new tab is announced.
     const spoken = (href) => {
@@ -1811,5 +1812,94 @@ test('inquiry form selects unknownNoEmail only when contact email is unset, and 
     } finally {
       rmSync(fixture, { recursive: true, force: true });
     }
+test('brandAssets.logo.invertInDark is optional boolean and controls header data-invert-in-dark attribute', () => {
+  const baseLogo = { status: 'ready', horizontal: '/brand/logo.svg', width: 160, height: 40 };
+  const withLogo = (logo) => ({
+    ...identity,
+    brandAssets: { ...identity.brandAssets, logo },
+  });
+  assert.equal(assertValidSiteConfig(withLogo(baseLogo)).brandAssets.logo.invertInDark, undefined);
+  assert.equal(
+    assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: true })).brandAssets.logo
+      .invertInDark,
+    true,
+  );
+  assert.equal(
+    assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: false })).brandAssets.logo
+      .invertInDark,
+    false,
+  );
+  for (const invalid of ['false', 0, null])
+    assert.throws(
+      () => assertValidSiteConfig(withLogo({ ...baseLogo, invertInDark: invalid })),
+      /invertInDark/,
+    );
+
+  // Actual checkout build matches its own brandAssets.logo configuration.
+  const checkoutHtml = readFileSync(resolve('dist/client/index.html'), 'utf8');
+  if (identity.brandAssets.logo?.status === 'ready') {
+    const brand = checkoutHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(brand, /<img\b[^>]*\bsrc="[^"]+"/);
+    if (identity.brandAssets.logo.invertInDark === false)
+      assert.match(brand, /data-invert-in-dark="false"/);
+    else assert.doesNotMatch(brand, /data-invert-in-dark/);
+  } else {
+    assert.doesNotMatch(checkoutHtml, /<a class="brand"/);
+  }
+
+  // Independent frozen fixture builds verify all three fixed cases (no-logo, default, false)
+  // regardless of how the top-level checkout configures brandAssets.logo.
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-invert-'));
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+    writeFileSync(
+      join(fixture, 'public/brand/logo.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>\n',
+    );
+    const buildFixture = (siteData) => {
+      writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(siteData, null, 2));
+      const build = spawnSync(
+        process.execPath,
+        [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+        {
+          cwd: fixture,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PUBLIC_APP_ENV: 'experiment',
+            PUBLIC_SITE_URL: 'https://example.invalid',
+            ASTRO_TELEMETRY_DISABLED: '1',
+            WRANGLER_SEND_METRICS: 'false',
+          },
+        },
+      );
+      assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
+      return readFileSync(join(fixture, 'dist/client/index.html'), 'utf8');
+    };
+
+    // 1. Fixed no-logo fixture renders no brand link.
+    const { logo: _omitted, ...brandAssetsWithoutLogo } = identity.brandAssets;
+    const noLogoHtml = buildFixture({ ...identity, brandAssets: brandAssetsWithoutLogo });
+    assert.doesNotMatch(noLogoHtml, /<a class="brand"/);
+
+    // 2. Fixed default (invertInDark omitted) ready logo omits data-invert-in-dark.
+    const defaultLogoHtml = buildFixture(withLogo(baseLogo));
+    const defaultBrand = defaultLogoHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(defaultBrand, /<img[^>]*src="\/brand\/logo\.svg"/);
+    assert.doesNotMatch(defaultBrand, /data-invert-in-dark/);
+
+    // 3. Fixed invertInDark: false ready logo emits data-invert-in-dark="false".
+    const noInvertHtml = buildFixture(withLogo({ ...baseLogo, invertInDark: false }));
+    const noInvertBrand = noInvertHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
+    assert.match(
+      noInvertBrand,
+      /<img[^>]*src="\/brand\/logo\.svg"[^>]*data-invert-in-dark="false"/,
+    );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
   }
 });
