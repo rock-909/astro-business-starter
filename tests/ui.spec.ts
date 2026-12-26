@@ -5186,6 +5186,10 @@ test('typography scales with browser default font size without overflow or overl
         `${viewport.name} ${defaultPx}px form input`,
       ).toBeCloseTo(14 * scale, 2);
       expect(
+        await readFontSize('.field-counter'),
+        `${viewport.name} ${defaultPx}px message counter`,
+      ).toBeCloseTo(12 * scale, 2);
+      expect(
         await readFontSize('[data-inquiry-form] button[type="submit"]'),
         `${viewport.name} ${defaultPx}px submit button`,
       ).toBeCloseTo(14 * scale, 2);

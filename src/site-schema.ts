@@ -182,11 +182,11 @@ const messagesSchema = object({
       navigation: object({
         home: string(),
         contact: string(),
-      }),
+      }).catchall(string()),
       support: object({
         privacy: string(),
         terms: string(),
-      }),
+      }).catchall(string()),
     }),
   }),
   home: object({

@@ -2085,3 +2085,189 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
     rmSync(fixture, { recursive: true, force: true });
   }
 });
+
+test('custom footer navigation and support labels are preserved, fall back when omitted, and reject wrong types', async () => {
+  const sampleLocale = locales[0];
+  const sample = JSON.parse(
+    readFileSync(new URL(`../src/content/${sampleLocale}/messages.json`, import.meta.url), 'utf8'),
+  );
+
+  // Direct schema checks: required keys stay mandatory, extra string keys are preserved,
+  // wrong types are rejected, and unrelated unknown keys stay stripped.
+  const withCustomLabels = structuredClone(sample);
+  withCustomLabels.footer.sections.navigation.about = 'About us';
+  withCustomLabels.footer.sections.support.shipping = 'Shipping';
+  withCustomLabels.footer.columns.unexpected = 'Should be stripped';
+  const parsed = assertValidMessages(sampleLocale, withCustomLabels);
+  assert.equal(parsed.footer.sections.navigation.about, 'About us');
+  assert.equal(parsed.footer.sections.support.shipping, 'Shipping');
+  assert.equal(parsed.footer.columns.unexpected, undefined);
+
+  for (const [section, key] of [
+    ['navigation', 'home'],
+    ['navigation', 'contact'],
+    ['support', 'privacy'],
+    ['support', 'terms'],
+  ]) {
+    const missingRequired = structuredClone(sample);
+    delete missingRequired.footer.sections[section][key];
+    assert.throws(
+      () => assertValidMessages(sampleLocale, missingRequired),
+      new RegExp(`Invalid messages[\\s\\S]*${key}`),
+      `missing required footer.sections.${section}.${key}`,
+    );
+  }
+
+  for (const [section, key, badValue] of [
+    ['navigation', 'about', 123],
+    ['support', 'shipping', { label: 'Shipping' }],
+  ]) {
+    const wrongType = structuredClone(sample);
+    wrongType.footer.sections[section][key] = badValue;
+    assert.throws(
+      () => assertValidMessages(sampleLocale, wrongType),
+      new RegExp(`Invalid messages[\\s\\S]*${key}`),
+      `wrong type for footer.sections.${section}.${key}`,
+    );
+  }
+
+  // Real Astro build in an isolated derived fixture with one custom main page (`fixture-main`)
+  // and one custom support page (`fixture-support`).
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-footer-labels-'));
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    const routesSource = readFileSync(routesPath, 'utf8');
+    const updatedRoutes = routesSource.replace(
+      /(\{ key: 'terms',[^\n]+\},)/,
+      `$1\n  { key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true },\n  { key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false },`,
+    );
+    assert.notEqual(updatedRoutes, routesSource, 'registered custom pages in fixture site-routes');
+    writeFileSync(routesPath, updatedRoutes);
+
+    const fixtureLocales = contentLocales(fixture);
+    const customPages = {
+      'fixture-main': { title: 'Our workshop', label: 'About us' },
+      'fixture-support': { title: 'Shipping & Delivery', label: 'Shipping' },
+    };
+    for (const locale of fixtureLocales) {
+      for (const [key, { title }] of Object.entries(customPages)) {
+        writeFileSync(
+          join(fixture, `src/content/${locale}/${key}.ts`),
+          `export default ${JSON.stringify({
+            metadata: {
+              title,
+              updatedAt: '2026-10-25',
+              seo: { title, description: `${title} description` },
+            },
+            content: `## ${title}\n\nDetails for ${title}.`,
+          })};`,
+        );
+      }
+    }
+
+    const env = {
+      ...process.env,
+      PUBLIC_APP_ENV: 'experiment',
+      PUBLIC_SITE_URL: 'https://example.invalid',
+      ASTRO_TELEMETRY_DISABLED: '1',
+      WRANGLER_SEND_METRICS: 'false',
+      WRANGLER_HIDE_BANNER: 'true',
+      npm_config_offline: 'true',
+      npm_config_update_notifier: 'false',
+    };
+    const buildFixture = () => {
+      const result = spawnSync(
+        process.execPath,
+        [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+        { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      );
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    };
+    const footerLinkLabel = (html, href) => {
+      const footer = html.match(/<footer class="site-footer"[\s\S]*?<\/footer>/)?.[0] ?? '';
+      const escapedHref = href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = footer.match(
+        new RegExp(`<a class="footer-link"[^>]*href="${escapedHref}"[^>]*>([\\s\\S]*?)<\\/a>`),
+      );
+      assert.ok(match, `footer renders link for ${href}`);
+      return decodeHtml(match[1].replace(/\s+/g, ' ').trim());
+    };
+
+    // 1. Dedicated custom labels configured in messages.json render in actual footer HTML.
+    for (const locale of fixtureLocales) {
+      const msgFile = join(fixture, `src/content/${locale}/messages.json`);
+      const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
+      msgs.footer.sections.navigation['fixture-main'] = customPages['fixture-main'].label;
+      msgs.footer.sections.support['fixture-support'] = customPages['fixture-support'].label;
+      writeFileSync(msgFile, JSON.stringify(msgs));
+    }
+    buildFixture();
+    const { pathFor } = await loadSite(fixture, env);
+    for (const locale of fixtureLocales) {
+      const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+        customPages['fixture-main'].label,
+        `${locale} main custom footer label`,
+      );
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+        customPages['fixture-support'].label,
+        `${locale} support custom footer label`,
+      );
+    }
+
+    // 2. Omitting custom labels falls back to each page's metadata.title in actual footer HTML.
+    for (const locale of fixtureLocales) {
+      const msgFile = join(fixture, `src/content/${locale}/messages.json`);
+      const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
+      delete msgs.footer.sections.navigation['fixture-main'];
+      delete msgs.footer.sections.support['fixture-support'];
+      writeFileSync(msgFile, JSON.stringify(msgs));
+    }
+    buildFixture();
+    for (const locale of fixtureLocales) {
+      const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
+      const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
+        customPages['fixture-main'].title,
+        `${locale} main fallback to metadata.title`,
+      );
+      assert.equal(
+        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
+        customPages['fixture-support'].title,
+        `${locale} support fallback to metadata.title`,
+      );
+    }
+
+    // 3. Non-string custom footer labels are rejected by src/site.ts loading.
+    for (const [section, key] of [
+      ['navigation', 'fixture-main'],
+      ['support', 'fixture-support'],
+    ]) {
+      for (const locale of fixtureLocales) {
+        const msgFile = join(fixture, `src/content/${locale}/messages.json`);
+        const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
+        delete msgs.footer.sections.navigation['fixture-main'];
+        delete msgs.footer.sections.support['fixture-support'];
+        msgs.footer.sections[section][key] = 42;
+        writeFileSync(msgFile, JSON.stringify(msgs));
+      }
+      await assert.rejects(
+        loadSite(fixture, env),
+        new RegExp(`Invalid messages[\\s\\S]*${key}`),
+        `loadSite rejects non-string footer.sections.${section}.${key}`,
+      );
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
