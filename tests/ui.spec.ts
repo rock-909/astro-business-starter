@@ -5696,3 +5696,426 @@ test('typography scales with browser default font size without overflow or overl
     }
   }
 });
+
+async function withBuiltLongSubmenuFixture(
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+    shortMenuKey: string;
+    longMenuKey: string;
+    lastLongLinkLabel: string;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-long-submenu-fixture-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          ...identity,
+          name: 'Harborline Systems',
+          description: 'Marine telemetry and harbour automation components.',
+        },
+        null,
+        2,
+      ),
+    );
+
+    const shortMenuKey = 'fixture-short-menu';
+    const longMenuKey = 'fixture-long-menu';
+    const longLinkCount = 18;
+    const longExternalLinks = Array.from({ length: longLinkCount }, (_, index) => ({
+      key: `entry-${index + 1}`,
+      href: `https://catalog.harborline.example.invalid/item-${index + 1}`,
+      external: true as const,
+    }));
+    const lastLongLinkLabel = `Catalog Entry ${longLinkCount}`;
+    const fixtureMenus = [
+      {
+        key: shortMenuKey,
+        groups: [{ key: 'brief', links: [{ page: 'privacy' }, { page: 'terms' }] }],
+      },
+      {
+        key: longMenuKey,
+        groups: [{ key: 'catalog', links: longExternalLinks }],
+      },
+    ];
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    const routesSource = readFileSync(routesPath, 'utf8');
+    const updatedRoutes = routesSource.replace(
+      /export const navMenus:\s*readonly NavMenu\[\]\s*=\s*\[[\s\S]*?\];/,
+      `export const navMenus: readonly NavMenu[] = ${JSON.stringify(fixtureMenus, null, 2)};`,
+    );
+    expect(updatedRoutes, 'fixture navMenus replacement').not.toBe(routesSource);
+    writeFileSync(routesPath, updatedRoutes);
+
+    const baseSite = await loadSite(resolve('.'));
+    const longLinksLabels = Object.fromEntries(
+      longExternalLinks.map((link, index) => [link.key, `Catalog Entry ${index + 1}`]),
+    );
+    for (const locale of baseSite.locales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      const existingMenus =
+        messages.navigation.menus && typeof messages.navigation.menus === 'object'
+          ? messages.navigation.menus
+          : {};
+      messages.navigation.menus = {
+        ...existingMenus,
+        [shortMenuKey]: {
+          label: 'Quick Links',
+          groups: { brief: 'Overview' },
+        },
+        [longMenuKey]: {
+          label: 'Catalog Directory',
+          groups: { catalog: 'All Product Lines' },
+          links: longLinksLabels,
+        },
+      };
+      // Long suggestion copy so the language notice wraps to multiple lines even on desktop.
+      if (messages.languageSuggestion?.message) {
+        messages.languageSuggestion.message =
+          'This Harbourline Systems regional catalogue is also available in another language with complete technical specifications, port integration guides, vessel telemetry datasheets, installation checklists, spare-parts reference tables, and regional compliance documentation prepared for engineering and procurement teams worldwide.';
+      }
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = `${harness.url}${fixtureSite.pathFor(locale, 'home')}`;
+    await run({
+      fixtureSite,
+      homeUrl,
+      locale,
+      shortMenuKey,
+      longMenuKey,
+      lastLongLinkLabel,
+    });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+test('long submenus scroll within the viewport on desktop and no-JS mobile without regressing short menus or drawer', async ({
+  page,
+  browser,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated long-submenu fixture runs once');
+  test.setTimeout(90_000);
+
+  const hitTest = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const top = document.elementFromPoint(cx, cy);
+      return {
+        inViewport:
+          rect.top >= 0 &&
+          rect.left >= 0 &&
+          rect.bottom <= window.innerHeight + 1 &&
+          rect.right <= window.innerWidth + 1,
+        hit: top !== null && (el === top || el.contains(top)),
+        rect: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
+        viewportHeight: window.innerHeight,
+      };
+    });
+
+  await withBuiltLongSubmenuFixture(
+    async ({ fixtureSite, homeUrl, locale, shortMenuKey, longMenuKey, lastLongLinkLabel }) => {
+      const t = fixtureSite.messages(locale);
+      const shortMenu = fixtureSite.navMenus.find((m) => m.key === shortMenuKey)!;
+      const longMenu = fixtureSite.navMenus.find((m) => m.key === longMenuKey)!;
+      const shortLabel = fixtureSite.menuLabels(locale, shortMenu).label;
+      const longLabel = fixtureSite.menuLabels(locale, longMenu).label;
+      const lastLinkName = `${lastLongLinkLabel} (${t.accessibility.opensInNewTab})`;
+
+      // 1. Desktop 1100x530 and 1100x320: long menu scrolls within viewport; short menu stays natural.
+      for (const viewport of [
+        { width: 1100, height: 530 },
+        { width: 1100, height: 320 },
+      ]) {
+        await page.setViewportSize(viewport);
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+        const longTrigger = nav.getByRole('button', { name: longLabel, exact: true });
+        const longPanel = page.locator(`#${await longTrigger.getAttribute('aria-controls')}`);
+        const shortTrigger = nav.getByRole('button', { name: shortLabel, exact: true });
+        const shortPanel = page.locator(`#${await shortTrigger.getAttribute('aria-controls')}`);
+        const shortInner = shortPanel.locator('.nav-panel-inner');
+
+        // Pointer hover opens the long submenu and preserves hover bridge (::before) and backdrop (::after).
+        await longTrigger.hover();
+        await expect(longPanel).toBeVisible();
+        const panelMetrics = await longPanel.evaluate((panelEl) => {
+          const inner = panelEl.querySelector<HTMLElement>('.nav-panel-inner')!;
+          const panelRect = panelEl.getBoundingClientRect();
+          const beforeHeight = parseFloat(getComputedStyle(panelEl, '::before').height);
+          const afterAlpha = window.rgba(getComputedStyle(panelEl, '::after').backgroundColor)[3]!;
+          return {
+            panelBottom: panelRect.bottom,
+            viewportHeight: window.innerHeight,
+            scrollHeight: inner.scrollHeight,
+            clientHeight: inner.clientHeight,
+            beforeHeight,
+            afterAlpha,
+          };
+        });
+        expect(
+          panelMetrics.panelBottom,
+          `desktop ${viewport.width}x${viewport.height} panel fits in viewport`,
+        ).toBeLessThanOrEqual(panelMetrics.viewportHeight + 1);
+        expect(
+          panelMetrics.scrollHeight,
+          `desktop ${viewport.width}x${viewport.height} long menu scrolls`,
+        ).toBeGreaterThan(panelMetrics.clientHeight);
+        expect(panelMetrics.beforeHeight).toBeGreaterThanOrEqual(16);
+        expect(Math.abs(panelMetrics.afterAlpha - 128)).toBeLessThanOrEqual(1);
+
+        // Close hover panel by moving pointer outside the nav menu, then test keyboard flow.
+        await page.mouse.move(5, 5);
+        await expect(longPanel).toBeHidden();
+        await longTrigger.focus();
+        await page.keyboard.press('ArrowDown');
+        await expect(longPanel).toBeVisible();
+        const links = longPanel.getByRole('link');
+        await expect(links.first()).toBeFocused();
+        await page.keyboard.press('End');
+        const lastLink = longPanel.getByRole('link', { name: lastLinkName, exact: true });
+        await expect(lastLink).toBeFocused();
+
+        const lastLinkState = await lastLink.evaluate((el) => {
+          const inner = el.closest<HTMLElement>('.nav-panel-inner')!;
+          const innerRect = inner.getBoundingClientRect();
+          const linkRect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          const outlineExtent =
+            (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0);
+          return {
+            scrollTop: inner.scrollTop,
+            outlineNotClipped:
+              linkRect.left - outlineExtent >= innerRect.left - 1 &&
+              linkRect.right + outlineExtent <= innerRect.right + 1 &&
+              linkRect.top - outlineExtent >= innerRect.top - 1 &&
+              linkRect.bottom + outlineExtent <= innerRect.bottom + 1,
+          };
+        });
+        expect(
+          lastLinkState.scrollTop,
+          `desktop ${viewport.width}x${viewport.height} scrolled to last link`,
+        ).toBeGreaterThan(0);
+        expect(
+          lastLinkState.outlineNotClipped,
+          `desktop ${viewport.width}x${viewport.height} focus outline not clipped`,
+        ).toBe(true);
+
+        const lastHit = await hitTest(lastLink);
+        expect(
+          lastHit.inViewport,
+          `desktop ${viewport.width}x${viewport.height} last link in viewport`,
+        ).toBe(true);
+        expect(lastHit.hit, `desktop ${viewport.width}x${viewport.height} last link hit test`).toBe(
+          true,
+        );
+
+        await page.keyboard.press('Escape');
+        await expect(longPanel).toBeHidden();
+        await expect(longTrigger).toBeFocused();
+
+        // Tab through panel: opening via Enter and pressing End then Tab leaves nav and closes panel.
+        await page.keyboard.press('Enter');
+        await expect(longPanel).toBeVisible();
+        await page.keyboard.press('End');
+        await expect(lastLink).toBeFocused();
+        await page.keyboard.press('Tab');
+        await expect(longPanel).toBeHidden();
+
+        // Short menu keeps natural height without forcing a scrollbar.
+        await shortTrigger.click();
+        await expect(shortPanel).toBeVisible();
+        const shortMetrics = await shortInner.evaluate((inner) => ({
+          scrollHeight: inner.scrollHeight,
+          clientHeight: inner.clientHeight,
+          panelBottom: inner.closest('.nav-panel')!.getBoundingClientRect().bottom,
+        }));
+        expect(
+          shortMetrics.scrollHeight,
+          `desktop ${viewport.width}x${viewport.height} short menu needs no scroll`,
+        ).toBeLessThanOrEqual(shortMetrics.clientHeight + 1);
+        expect(shortMetrics.panelBottom).toBeLessThan(viewport.height);
+        await page.keyboard.press('Escape');
+        await expect(shortPanel).toBeHidden();
+      }
+
+      // 2. Desktop 1100x530 with wrapped language suggestion bar visible at scrollY = 0.
+      const altLocale = secondLocale(fixtureSite);
+      if (altLocale) {
+        await page.setViewportSize({ width: 1100, height: 530 });
+        await page.goto(homeUrl);
+        await page.evaluate((lang) => {
+          localStorage.setItem('preferred-locale', lang);
+          localStorage.setItem(
+            'cookie-consent',
+            JSON.stringify({ v: 1, analytics: false, advertising: false }),
+          );
+        }, altLocale);
+        await page.reload();
+
+        const notice = page.locator(`[data-language-suggestion="${altLocale}"]`);
+        await expect(notice).toBeVisible();
+        const noticeBox = (await notice.boundingBox())!;
+        expect(noticeBox.height, 'wrapped language notice height').toBeGreaterThan(50);
+
+        const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+        const longTrigger = nav.getByRole('button', { name: longLabel, exact: true });
+        const longPanel = page.locator(`#${await longTrigger.getAttribute('aria-controls')}`);
+        await longTrigger.focus();
+        await page.keyboard.press('ArrowDown');
+        await expect(longPanel).toBeVisible();
+        await page.keyboard.press('End');
+
+        const lastLink = longPanel.getByRole('link', { name: lastLinkName, exact: true });
+        await expect(lastLink).toBeFocused();
+        const panelBottom = await longPanel.evaluate((el) => el.getBoundingClientRect().bottom);
+        expect(panelBottom, 'panel fits below wrapped language notice').toBeLessThanOrEqual(
+          530 + 1,
+        );
+        const lastHit = await hitTest(lastLink);
+        expect(lastHit.inViewport, 'last link in viewport below wrapped notice').toBe(true);
+        expect(lastHit.hit, 'last link hit test below wrapped notice').toBe(true);
+        await page.keyboard.press('Escape');
+        await expect(longPanel).toBeHidden();
+      }
+
+      // 3. Native no-JS mobile fallback: 320x568 at 20px user font size and 568x320 landscape.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const cdp = await noJsContext.newCDPSession(noJsPage);
+
+        for (const scenario of [
+          { name: '320x568 @20px', width: 320, height: 568, fontSize: 20 },
+          { name: '568x320 landscape', width: 568, height: 320, fontSize: 16 },
+        ]) {
+          await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const fallbackSummary = noJsPage
+            .getByRole('banner')
+            .locator('[data-mobile-fallback] > summary');
+          await fallbackSummary.click();
+          const fallbackPanel = noJsPage.locator('[data-mobile-fallback-panel]');
+          await expect(fallbackPanel).toBeVisible();
+
+          const longGroupSummary = fallbackPanel.locator('details.mobile-group > summary', {
+            hasText: longLabel,
+          });
+          await longGroupSummary.click();
+
+          const fallbackMetrics = await fallbackPanel.evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            return {
+              bottom: rect.bottom,
+              viewportHeight: window.innerHeight,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+              overflowX: document.documentElement.scrollWidth > window.innerWidth,
+            };
+          });
+          expect(
+            fallbackMetrics.bottom,
+            `no-JS ${scenario.name} fallback panel fits in viewport`,
+          ).toBeLessThanOrEqual(fallbackMetrics.viewportHeight + 1);
+          expect(
+            fallbackMetrics.scrollHeight,
+            `no-JS ${scenario.name} fallback panel scrolls`,
+          ).toBeGreaterThan(fallbackMetrics.clientHeight);
+          expect(fallbackMetrics.overflowX, `no-JS ${scenario.name} no horizontal overflow`).toBe(
+            false,
+          );
+
+          const lastNoJsLink = fallbackPanel.getByRole('link', {
+            name: lastLinkName,
+            exact: true,
+          });
+          await lastNoJsLink.scrollIntoViewIfNeeded();
+          const lastLinkHit = await hitTest(lastNoJsLink);
+          expect(lastLinkHit.inViewport, `no-JS ${scenario.name} last link in viewport`).toBe(true);
+          expect(lastLinkHit.hit, `no-JS ${scenario.name} last link hit test`).toBe(true);
+
+          const mobileCta = fallbackPanel.getByRole('link', {
+            name: t.navigation.contactSales,
+            exact: true,
+          });
+          await mobileCta.scrollIntoViewIfNeeded();
+          const ctaHit = await hitTest(mobileCta);
+          expect(ctaHit.inViewport, `no-JS ${scenario.name} CTA in viewport`).toBe(true);
+          expect(ctaHit.hit, `no-JS ${scenario.name} CTA hit test`).toBe(true);
+        }
+      } finally {
+        await noJsContext.close();
+      }
+
+      // 4. JS-on .drawer regression on 320x568.
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+      await page.getByRole('button', { name: t.accessibility.openMenu, exact: true }).click();
+      const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+      await expect(drawer).toBeVisible();
+      const drawerGroup = drawer.locator('details.mobile-group', {
+        has: page.locator('summary', { hasText: longLabel }),
+      });
+      await drawerGroup.locator('summary').click();
+      const drawerLastLink = drawer.getByRole('link', { name: lastLinkName, exact: true });
+      await drawerLastLink.scrollIntoViewIfNeeded();
+      const drawerLastHit = await hitTest(drawerLastLink);
+      expect(drawerLastHit.inViewport, 'JS drawer last link in viewport').toBe(true);
+      expect(drawerLastHit.hit, 'JS drawer last link hit test').toBe(true);
+      const drawerCta = drawer.getByRole('link', { name: t.navigation.contactSales, exact: true });
+      await drawerCta.scrollIntoViewIfNeeded();
+      const drawerCtaHit = await hitTest(drawerCta);
+      expect(drawerCtaHit.inViewport, 'JS drawer CTA in viewport').toBe(true);
+      expect(drawerCtaHit.hit, 'JS drawer CTA hit test').toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(drawer).toBeHidden();
+
+      // 5. Print media hides desktop and mobile nav chrome cleanly.
+      await page.emulateMedia({ media: 'print' });
+      await expect(page.locator('.header-nav')).toBeHidden();
+      await expect(page.locator('.mobile-menu')).toBeHidden();
+      await page.emulateMedia({ media: 'screen' });
+    },
+  );
+});

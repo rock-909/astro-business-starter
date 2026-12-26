@@ -552,8 +552,18 @@ summary::-webkit-details-marker {
   flex-wrap: wrap;
   gap: 24px 16px;
   max-width: 1080px;
+  max-height: max(
+    0px,
+    calc(
+      100dvh - var(--nav-panel-offset, calc(var(--header-height) + env(safe-area-inset-top, 0px))) -
+        env(safe-area-inset-bottom, 0px) - 1px
+    )
+  );
   margin-inline: auto;
-  padding: 4px 24px 24px;
+  padding: 4px 24px max(24px, calc(env(safe-area-inset-bottom, 0px) + 12px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
 }
 .nav-group {
   min-width: 250px;
@@ -682,12 +692,22 @@ summary::-webkit-details-marker {
   top: calc(100% + 8px);
   right: 0;
   width: min(20rem, calc(100vw - 2rem));
+  max-height: max(
+    0px,
+    calc(
+      100dvh - var(--header-height) - env(safe-area-inset-top, 0px) -
+        env(safe-area-inset-bottom, 0px) - 1rem
+    )
+  );
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--popover);
   color: var(--popover-foreground);
   box-shadow: var(--shadow);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
 }
 .mobile-nav {
   display: flex;
