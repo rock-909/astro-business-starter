@@ -1962,6 +1962,9 @@ textarea[aria-invalid='true'] {
     break-after: avoid;
     page-break-after: avoid;
   }
+  .site-footer,
+  .footer-inner,
+  .footer-bottom,
   table,
   tr,
   .content-table,
