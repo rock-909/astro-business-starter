@@ -1,18 +1,26 @@
-import { site, pages, locales, localeTable, canonical, messages, pageContent } from '../site';
+import {
+  site,
+  pages,
+  locales,
+  localeTable,
+  canonical,
+  messages,
+  pageContent,
+  pageSeoTitle,
+} from '../site';
 export const prerender = true;
 export function GET() {
   const lines = [`# ${site.name}`, '', `> ${site.description}`, ''];
   for (const locale of locales) {
     lines.push(`## ${localeTable[locale].name}`, '');
     for (const page of pages.filter((page) => page.sitemap)) {
-      const content =
+      const description =
         page.key === 'home'
-          ? {
-              title: messages(locale).home.metadata.title || site.seo.defaultTitle,
-              description: messages(locale).home.metadata.description,
-            }
-          : pageContent(locale, page.key).metadata.seo;
-      lines.push(`- [${content.title}](${canonical(locale, page.key)}): ${content.description}`);
+          ? messages(locale).home.metadata.description
+          : pageContent(locale, page.key).metadata.seo.description;
+      lines.push(
+        `- [${pageSeoTitle(locale, page.key)}](${canonical(locale, page.key)}): ${description}`,
+      );
     }
     lines.push('');
   }

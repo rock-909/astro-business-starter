@@ -18,7 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'vite';
 import { assertValidSiteConfig } from '../src/site-schema.ts';
-import { locales, navMenuIssues } from '../src/site-routes.ts';
+import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import {
   launchEnv,
   readinessIssues,
@@ -881,6 +881,339 @@ test('the build refuses a page FAQ with an empty answer or that is not a list', 
       page(faq);
       await assert.rejects(loadSite(fixture), problem);
     }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('build and readiness reject blank metadata.title on enabled non-home pages while leaving home and unenabled content unaffected', async () => {
+  const fixture = launchFixture();
+  try {
+    cpSync(resolve('src/site.ts'), join(fixture, 'src/site.ts'));
+    cpSync(resolve('src/site-routes.ts'), join(fixture, 'src/site-routes.ts'));
+    cpSync(resolve('src/site-schema.ts'), join(fixture, 'src/site-schema.ts'));
+    cpSync(resolve('src/site-data.json'), join(fixture, 'src/site-data.json'));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    // Unenabled page and unenabled locale with blank titles must not block build or readiness.
+    // Pick keys not occupied by the checkout's registry so derived sites with e.g. a `draft`
+    // page do not get overwritten.
+    const registeredPageKeys = new Set(registeredPages.map(({ key }) => key));
+    let unenabledPage = 'unregistered-draft';
+    for (
+      let i = 0;
+      registeredPageKeys.has(unenabledPage) ||
+      existsSync(join(fixture, `src/content/${locales[0]}/${unenabledPage}.ts`));
+      i += 1
+    ) {
+      unenabledPage = `unregistered-draft-${i}`;
+    }
+    const registeredLocaleKeys = new Set(locales);
+    let unenabledLocale = 'zz';
+    for (
+      let i = 0;
+      registeredLocaleKeys.has(unenabledLocale) ||
+      existsSync(join(fixture, `src/content/${unenabledLocale}`));
+      i += 1
+    ) {
+      unenabledLocale = `zz-${i}`;
+    }
+    writeFileSync(
+      join(fixture, `src/content/${locales[0]}/${unenabledPage}.ts`),
+      `export default ${JSON.stringify({
+        metadata: { title: '', updatedAt: '2026-10-25', seo: { description: 'Draft' } },
+        content: 'Draft',
+      })};`,
+    );
+    mkdirSync(join(fixture, `src/content/${unenabledLocale}`), { recursive: true });
+    writeFileSync(
+      join(fixture, `src/content/${unenabledLocale}/contact.ts`),
+      `export default ${JSON.stringify({
+        metadata: { title: '   ', updatedAt: '2026-10-25', seo: { description: 'Unused' } },
+        content: 'Unused',
+      })};`,
+    );
+
+    assert.deepEqual(
+      readinessIssues(productionPrerequisites, launchIdentity, pathToFileURL(`${fixture}/`)),
+      [],
+    );
+    await loadSite(fixture);
+
+    for (const locale of locales) {
+      for (const page of ['contact', 'privacy']) {
+        const file = join(fixture, `src/content/${locale}/${page}.ts`);
+        const original = readFileSync(file, 'utf8');
+        try {
+          for (const blank of ['', '   ']) {
+            writeFileSync(
+              file,
+              `export default ${JSON.stringify({
+                metadata: {
+                  title: blank,
+                  updatedAt: '2026-10-25',
+                  seo: { title: 'Valid SEO', description: launchCopy },
+                },
+                content: launchCopy,
+              })};`,
+            );
+            await assert.rejects(
+              loadSite(fixture),
+              new RegExp(
+                `src/content/${locale}/${page}\\.ts: metadata\\.title must be non-empty text`,
+              ),
+            );
+            // Readiness uses require() per path; check via a fresh copy for each blank value.
+            const readyCheck = launchFixture();
+            try {
+              writeFileSync(
+                join(readyCheck, `src/content/${locale}/${page}.ts`),
+                `export default ${JSON.stringify({
+                  metadata: {
+                    title: blank,
+                    updatedAt: '2026-10-25',
+                    seo: { title: 'Valid SEO', description: launchCopy },
+                  },
+                  content: launchCopy,
+                })};`,
+              );
+              assert.deepEqual(
+                readinessIssues(
+                  productionPrerequisites,
+                  launchIdentity,
+                  pathToFileURL(`${readyCheck}/`),
+                ),
+                [`${locale}/${page} metadata.title must contain nonblank text`],
+              );
+            } finally {
+              rmSync(readyCheck, { recursive: true, force: true });
+            }
+          }
+          // Restoring a valid non-empty title succeeds again.
+          writeFileSync(file, original);
+          const loaded = await loadSite(fixture);
+          assert.equal(loaded.pageContent(locale, page).metadata.title, page);
+        } finally {
+          writeFileSync(file, original);
+        }
+      }
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('optional metadata.seo.title falls back to localized metadata.title without home fallback or duplicated brand name', async () => {
+  const checkout = resolve('.');
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-seo-title-'));
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+      'package.json',
+    ]) {
+      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
+    }
+    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    // Freeze only the local fixture's brand/template and three regression pages so an owner
+    // checkout's custom titleTemplate, &-bearing copy, or extra pages (e.g. about/product) still verify.
+    const fixtureBrand = 'Fixture Brand';
+    const fixtureSite = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
+    fixtureSite.name = fixtureBrand;
+    fixtureSite.seo = {
+      ...fixtureSite.seo,
+      titleTemplate: `%s | ${fixtureBrand}`,
+      defaultTitle: `Home | ${fixtureBrand}`,
+    };
+    writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(fixtureSite, null, 2));
+
+    const titlesByLocale = {
+      en: {
+        contactTitle: 'Direct Contact & Support',
+        privacyTitle: 'Privacy Notice',
+        termsTitle: 'Terms',
+        termsSeoTitle: 'Commercial Terms & Conditions',
+      },
+      es: {
+        contactTitle: 'Contacto Directo y Soporte',
+        privacyTitle: 'Aviso de Privacidad',
+        termsTitle: 'Términos',
+        termsSeoTitle: 'Condiciones Comerciales',
+      },
+    };
+    const frozenTitles = (locale) => titlesByLocale[locale] ?? titlesByLocale.en;
+
+    for (const locale of locales) {
+      const titles = frozenTitles(locale);
+      // Omitted metadata.seo.title
+      writeFileSync(
+        join(fixture, `src/content/${locale}/contact.ts`),
+        `import type { ContentPage } from '../../site';\nexport default ${JSON.stringify({
+          metadata: {
+            title: titles.contactTitle,
+            updatedAt: '2026-10-25',
+            seo: { description: 'Contact description' },
+          },
+          content: 'Contact body',
+        })} satisfies ContentPage;\n`,
+      );
+      // Whitespace-only metadata.seo.title
+      writeFileSync(
+        join(fixture, `src/content/${locale}/privacy.ts`),
+        `import type { ContentPage } from '../../site';\nexport default ${JSON.stringify({
+          metadata: {
+            title: titles.privacyTitle,
+            updatedAt: '2026-10-25',
+            seo: { title: '   ', description: 'Privacy description' },
+          },
+          content: 'Privacy body',
+        })} satisfies ContentPage;\n`,
+      );
+      // Explicit valid metadata.seo.title
+      writeFileSync(
+        join(fixture, `src/content/${locale}/terms.ts`),
+        `import type { ContentPage } from '../../site';\nexport default ${JSON.stringify({
+          metadata: {
+            title: titles.termsTitle,
+            updatedAt: '2026-10-25',
+            seo: { title: titles.termsSeoTitle, description: 'Terms description' },
+          },
+          content: 'Terms body',
+        })} satisfies ContentPage;\n`,
+      );
+    }
+
+    const env = {
+      ...process.env,
+      PUBLIC_APP_ENV: 'experiment',
+      ASTRO_TELEMETRY_DISABLED: '1',
+      WRANGLER_SEND_METRICS: 'false',
+      WRANGLER_HIDE_BANNER: 'true',
+      npm_config_offline: 'true',
+      npm_config_update_notifier: 'false',
+    };
+    const build = spawnSync(
+      process.execPath,
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    assert.ifError(build.error);
+    assert.equal(build.status, 0, build.stdout + build.stderr);
+
+    const { site, pages, pathFor, canonical, messages, pageContent } = await loadSite(fixture, env);
+    const built = (file) => readFileSync(join(fixture, 'dist/client', file), 'utf8');
+    const llms = built('llms.txt');
+    const htmlText = (html, tag) => {
+      const match = html.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+      assert.ok(match, `missing <${tag}>`);
+      return decodeHtml(match[1].replace(/<[^>]+>/g, '')).trim();
+    };
+    const metaContent = (html, attr, value) => {
+      const match = html.match(
+        new RegExp(
+          `<meta\\b[^>]*\\b${attr}="${value}"[^>]*\\bcontent="([^"]*)"|<meta\\b[^>]*\\bcontent="([^"]*)"[^>]*\\b${attr}="${value}"`,
+          'i',
+        ),
+      );
+      assert.ok(match, `missing <meta ${attr}="${value}">`);
+      return decodeHtml(match[1] ?? match[2]);
+    };
+
+    for (const locale of locales) {
+      const titles = frozenTitles(locale);
+      const frozenExpected = {
+        contact: { h1: titles.contactTitle, seoBase: titles.contactTitle },
+        privacy: { h1: titles.privacyTitle, seoBase: titles.privacyTitle },
+        terms: { h1: titles.termsTitle, seoBase: titles.termsSeoTitle },
+      };
+      const homeTitle = (messages(locale).home.metadata.title || site.seo.defaultTitle).trim();
+
+      // Home page stays unaffected; decode HTML text so real copy with & matches cleanly.
+      const homeHtml = built(join(pathFor(locale, 'home'), 'index.html').slice(1));
+      assert.equal(htmlText(homeHtml, 'title'), homeTitle);
+      assert.equal(htmlText(homeHtml, 'h1'), messages(locale).home.title.trim());
+
+      for (const { key, sitemap } of pages.filter((p) => p.key !== 'home')) {
+        const html = built(join(pathFor(locale, key), 'index.html').slice(1));
+        const h1 = htmlText(html, 'h1');
+        const titleTag = htmlText(html, 'title');
+        const ogTitle = metaContent(html, 'property', 'og:title');
+        const twitterTitle = metaContent(html, 'name', 'twitter:title');
+        const ld = JSON.parse(
+          html.match(/<script\b[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/i)[1],
+        );
+        const webPage = ld['@graph'].find((item) => item['@type'] === 'WebPage');
+
+        const content = pageContent(locale, key);
+        const expectedH1 = content.metadata.title.trim();
+        const expectedBase =
+          (typeof content.metadata.seo?.title === 'string'
+            ? content.metadata.seo.title.trim()
+            : '') || expectedH1;
+
+        assert.ok(h1.length > 0, `${locale}/${key} must not render an empty <h1>`);
+        assert.equal(h1, expectedH1, `${locale}/${key} <h1> must match metadata.title`);
+
+        if (key in frozenExpected) {
+          assert.equal(expectedH1, frozenExpected[key].h1);
+          assert.equal(expectedBase, frozenExpected[key].seoBase);
+          assert.equal(
+            titleTag.split(fixtureBrand).length - 1,
+            1,
+            `${locale}/${key} <title> must not duplicate brand name: ${titleTag}`,
+          );
+        }
+
+        assert.equal(titleTag, site.seo.titleTemplate.replace('%s', expectedBase));
+        assert.equal(ogTitle, expectedBase);
+        assert.equal(twitterTitle, expectedBase);
+        assert.equal(webPage.name, expectedBase);
+
+        if (sitemap) {
+          const expectedUrl = canonical(locale, key);
+          assert.ok(
+            llms
+              .split('\n')
+              .some((line) => line.startsWith(`- [${expectedBase}](${expectedUrl}):`)),
+            `llms.txt should list ${locale}/${key} (${expectedUrl}) with its resolved SEO title`,
+          );
+        }
+      }
+    }
+
+    // Real Astro build must fail when an enabled non-home page has whitespace-only metadata.title.
+    rmSync(join(fixture, 'dist'), { recursive: true, force: true });
+    writeFileSync(
+      join(fixture, `src/content/${locales[0]}/contact.ts`),
+      `export default ${JSON.stringify({
+        metadata: {
+          title: '   ',
+          updatedAt: '2026-10-25',
+          seo: { title: 'Contact', description: 'Contact description' },
+        },
+        content: 'Contact body',
+      })};\n`,
+    );
+    const failedBuild = spawnSync(
+      process.execPath,
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    assert.notEqual(failedBuild.status, 0, 'build must fail on whitespace-only metadata.title');
+    assert.match(
+      failedBuild.stdout + failedBuild.stderr,
+      new RegExp(`src/content/${locales[0]}/contact\\.ts: metadata\\.title must be non-empty text`),
+    );
+    assert.ok(
+      !existsSync(
+        join(fixture, 'dist/client', pathFor(locales[0], 'contact').slice(1), 'index.html'),
+      ),
+    );
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }

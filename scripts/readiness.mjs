@@ -221,6 +221,9 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
         issues.push(`${file} is missing`);
         continue;
       }
+      const page = createRequire(import.meta.url)(fileURLToPath(new URL(file, root))).default;
+      if (typeof page?.metadata?.title !== 'string' || !page.metadata.title.trim())
+        issues.push(`${locale}/${key} metadata.title must contain nonblank text`);
       if (kind === 'legal') {
         if (
           /placeholder|to be completed|incomplete|por completar|incomplet[ao]|marcador de posición/i.test(
@@ -230,7 +233,6 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
           issues.push(`${locale}/${key} still contains template legal text`);
         continue;
       }
-      const page = createRequire(import.meta.url)(fileURLToPath(new URL(file, root))).default;
       for (const [path, value] of stringLeaves(page))
         if (templateCopy.test(value))
           issues.push(`${locale}/${key} ${path} still contains template copy`);
