@@ -781,6 +781,20 @@ test('current-page navigation indicators use non-color cues across themes, hover
         outlineWidth: style.outlineWidth,
       };
     });
+  const tabTo = async (scope: ReturnType<Page['locator']>, target: ReturnType<Page['locator']>) => {
+    const maxSteps = await scope.evaluate((root) => {
+      const selector =
+        'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return [...root.querySelectorAll<HTMLElement>(selector)].filter(
+        (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden',
+      ).length;
+    });
+    for (let step = 0; step < Math.max(maxSteps, 1); step++) {
+      await page.keyboard.press('Tab');
+      if (await target.evaluate((el) => el === document.activeElement)) break;
+    }
+    await expect(target).toBeFocused();
+  };
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(site.pathFor(locale, 'home'));
@@ -842,11 +856,7 @@ test('current-page navigation indicators use non-color cues across themes, hover
 
     // Keyboard focus outline stays distinct from the active underline.
     await page.locator('.skip-link').focus();
-    for (let step = 0; step < 6; step++) {
-      await page.keyboard.press('Tab');
-      if (await currentItem.evaluate((el) => el === document.activeElement)) break;
-    }
-    await expect(currentItem).toBeFocused();
+    await tabTo(banner, currentItem);
     const focused = await desktopStyle(currentItem);
     expect(focused.decorationLine, `${theme} focused active underline`).toBe('underline');
     expect(focused.outlineStyle, `${theme} focused active outline style`).toBe('solid');
@@ -925,8 +935,7 @@ test('current-page navigation indicators use non-color cues across themes, hover
     ).toBeGreaterThanOrEqual(3);
 
     // Keyboard focus on mobile active link remains distinct from the left border.
-    await page.keyboard.press('Tab');
-    await expect(activeMobile).toBeFocused();
+    await tabTo(drawer, activeMobile);
     const mFocused = await mobileStyle(activeMobile);
     expect(mFocused.borderLeftWidth).toBe('3px');
     expect(mFocused.outlineStyle).toBe('solid');
@@ -1002,18 +1011,15 @@ test('current-page navigation indicators use non-color cues across themes, hover
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(site.pathFor(locale, 'home'));
   await dismissConsent(page, site);
-  const fcDesktop = page
+  const fcBanner = page.getByRole('banner');
+  const fcDesktop = fcBanner
     .getByRole('navigation', { name: t.accessibility.mainNavigation })
     .locator(':scope > ul > li > a[aria-current="page"]');
   const fcDesktopStyle = await desktopStyle(fcDesktop);
   expect(fcDesktopStyle.decorationLine, 'forced-colors desktop underline').toBe('underline');
   expect(fcDesktopStyle.decorationThickness, 'forced-colors desktop thickness').toBe('2px');
   await page.locator('.skip-link').focus();
-  for (let step = 0; step < 6; step++) {
-    await page.keyboard.press('Tab');
-    if (await fcDesktop.evaluate((el) => el === document.activeElement)) break;
-  }
-  await expect(fcDesktop).toBeFocused();
+  await tabTo(fcBanner, fcDesktop);
   const fcFocused = await desktopStyle(fcDesktop);
   expect(fcFocused.outlineStyle, 'forced-colors focus outline style').toBe('solid');
   expect(fcFocused.outlineWidth, 'forced-colors focus outline width').toBe('3px');
