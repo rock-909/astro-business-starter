@@ -989,32 +989,46 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
   const baseMessages = JSON.parse(
     readFileSync(new URL(`../src/content/${locales[0]}/messages.json`, import.meta.url), 'utf8'),
   );
-  const frozenMessages = (menus = {}) => {
-    const copy = structuredClone(baseMessages);
-    delete copy.navigation.menus;
+  const frozenMessages = (menus = {}, source = baseMessages) => {
+    const copy = structuredClone(source);
+    delete copy.navigation?.menus;
     copy.cookie = { ...copy.cookie, rejectAll: 'Reject all' };
-    copy['structured-data'] = { website: { description: 'Frozen site' } };
+    copy['structured-data'] = {
+      ...copy['structured-data'],
+      website: {
+        ...copy['structured-data']?.website,
+        description: 'Frozen site',
+      },
+    };
     copy.navigation = {
       ...copy.navigation,
       home: 'Home',
       contactSales: 'Start an inquiry',
       language: 'Languages',
       siteDescription: 'Frozen site',
-      ...(Object.keys(menus).length > 0 ? { menus } : {}),
+      ...(Object.keys(menus).length > 0 ? { menus: structuredClone(menus) } : {}),
     };
     copy.home = {
       ...copy.home,
-      metadata: { title: 'Frozen home', description: 'Frozen home description' },
+      metadata: {
+        ...copy.home?.metadata,
+        title: 'Frozen home',
+        description: 'Frozen home description',
+      },
       title: 'Frozen home',
       description: 'Frozen home description',
     };
     copy.inquiry = {
       ...copy.inquiry,
       form: {
-        ...copy.inquiry.form,
+        ...copy.inquiry?.form,
         fullName: 'Full name',
         submit: 'Send inquiry',
-        statusPrefix: { success: 'Done:', error: 'Error:' },
+        statusPrefix: {
+          ...copy.inquiry?.form?.statusPrefix,
+          success: 'Done:',
+          error: 'Error:',
+        },
       },
     };
     return copy;
@@ -1349,6 +1363,52 @@ export function unlocalizedPath(pathname: string): string {
         rmSync(missingNavMenusDir, { recursive: true, force: true });
         rmSync(emptyLocalesDir, { recursive: true, force: true });
       }
+    },
+  );
+
+  await suite.test(
+    'frozenMessages preserves untested nested fields and isolates separate calls',
+    () => {
+      const syntheticSource = structuredClone(baseMessages);
+      syntheticSource.navigation.menus = {
+        stale: { label: 'Stale', groups: { g: 'G' } },
+      };
+      syntheticSource['structured-data'].extraSection = { note: 'keep-section' };
+      syntheticSource['structured-data'].website.extraWebsiteField = 'keep-website';
+      syntheticSource.home.metadata.extraMetadataField = 'keep-metadata';
+      syntheticSource.inquiry.form.statusPrefix.extraPrefix = 'keep-prefix';
+
+      const callerMenus = {
+        products: { label: 'Products', groups: { valves: 'Valves' } },
+      };
+      const first = frozenMessages(callerMenus, syntheticSource);
+      const second = frozenMessages({}, syntheticSource);
+
+      assert.equal(first.inquiry.form.statusPrefix.success, 'Done:');
+      assert.equal(first.inquiry.form.statusPrefix.error, 'Error:');
+      assert.equal(first.inquiry.form.statusPrefix.extraPrefix, 'keep-prefix');
+      assert.equal(first['structured-data'].website.description, 'Frozen site');
+      assert.equal(first['structured-data'].website.extraWebsiteField, 'keep-website');
+      assert.equal(first['structured-data'].extraSection.note, 'keep-section');
+      assert.equal(first.home.metadata.title, 'Frozen home');
+      assert.equal(first.home.metadata.description, 'Frozen home description');
+      assert.equal(first.home.metadata.extraMetadataField, 'keep-metadata');
+      assert.equal(first.navigation.menus.products.label, 'Products');
+      assert.equal(first.navigation.menus.stale, undefined);
+      assert.equal(second.navigation.menus, undefined);
+
+      first.inquiry.form.statusPrefix.extraPrefix = 'mutated';
+      first['structured-data'].website.extraWebsiteField = 'mutated';
+      first['structured-data'].extraSection.note = 'mutated';
+      first.home.metadata.extraMetadataField = 'mutated';
+      first.navigation.menus.products.label = 'Mutated';
+
+      assert.equal(second.inquiry.form.statusPrefix.extraPrefix, 'keep-prefix');
+      assert.equal(second['structured-data'].website.extraWebsiteField, 'keep-website');
+      assert.equal(second['structured-data'].extraSection.note, 'keep-section');
+      assert.equal(second.home.metadata.extraMetadataField, 'keep-metadata');
+      assert.equal(syntheticSource.inquiry.form.statusPrefix.extraPrefix, 'keep-prefix');
+      assert.equal(callerMenus.products.label, 'Products');
     },
   );
 });
