@@ -9,23 +9,41 @@ type Copy = Messages['inquiry']['form'];
 interface Turnstile {
   render(element: HTMLElement, options: Record<string, unknown>): string;
   reset(id: string): void;
+  remove?(id: string): void;
 }
+const TURNSTILE_SCRIPT_SRC =
+  'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+const TURNSTILE_LOAD_TIMEOUT_MS = 10_000;
+const TURNSTILE_READY_TIMEOUT_MS = 10_000;
 const globals = window as unknown as { turnstile?: Turnstile };
 const form = document.querySelector<HTMLFormElement>('[data-inquiry-form]')!;
 const copy: Copy = JSON.parse(form.dataset.copy!);
 const submit = form.querySelector<HTMLButtonElement>('[data-submit]')!;
 const submitLabel = submit.querySelector<HTMLElement>('[data-submit-label]')!;
 const status = form.querySelector<HTMLElement>('[data-form-status]')!;
+const turnstileSlot = form.querySelector<HTMLElement>('[data-turnstile]')!;
 const verification = form.querySelector<HTMLElement>('[data-verification-status]')!;
+const recovery = form.querySelector<HTMLElement>('[data-turnstile-recovery]');
+const retryButton = form.querySelector<HTMLButtonElement>('[data-turnstile-retry]');
+const fallbackNote = form.querySelector<HTMLElement>('[data-turnstile-fallback]');
 const siteKey = form.dataset.siteKey || '';
+const hasFallbackEmail = form.dataset.hasFallbackEmail === 'true';
+const unknownMessage = hasFallbackEmail
+  ? `${copy.unknown} ${copy.unknownEmailSuffix}`
+  : copy.unknown;
 let token = '';
 let widget: string | undefined;
+let attemptId = 0;
+let loadTimer: ReturnType<typeof setTimeout> | undefined;
+let readyTimer: ReturnType<typeof setTimeout> | undefined;
+let activeScript: HTMLScriptElement | undefined;
 let pending = false;
 let cooldownUntil = 0;
 function syncButton() {
   submit.disabled = pending || !token || Date.now() < cooldownUntil;
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
   form.setAttribute('aria-busy', String(pending));
+  if (retryButton) retryButton.disabled = pending;
   for (const name of ['fullName', 'email', 'message'])
     (form.elements.namedItem(name) as HTMLInputElement).disabled = pending;
 }
@@ -47,6 +65,32 @@ function verificationNote(text: string, tone?: 'error' | 'warning') {
   if (tone) verification.dataset.tone = tone;
   else delete verification.dataset.tone;
 }
+function clearTurnstileTimers() {
+  if (loadTimer !== undefined) {
+    clearTimeout(loadTimer);
+    loadTimer = undefined;
+  }
+  if (readyTimer !== undefined) {
+    clearTimeout(readyTimer);
+    readyTimer = undefined;
+  }
+}
+function setRecoveryVisible(showRetry: boolean, showFallback = showRetry) {
+  if (retryButton) retryButton.hidden = !showRetry;
+  if (fallbackNote) fallbackNote.hidden = !showFallback;
+  if (recovery) recovery.hidden = !(showRetry || (showFallback && Boolean(fallbackNote)));
+}
+function removeWidget() {
+  if (widget !== undefined) {
+    try {
+      globals.turnstile?.remove?.(widget);
+    } catch {
+      /* Best-effort cleanup before re-rendering. */
+    }
+    widget = undefined;
+  }
+  turnstileSlot.replaceChildren();
+}
 function resetVerification() {
   token = '';
   if (widget !== undefined) {
@@ -54,6 +98,7 @@ function resetVerification() {
       globals.turnstile?.reset(widget);
     } catch {
       verificationNote(copy.turnstile.unavailable, 'error');
+      setRecoveryVisible(true);
     }
   }
   syncButton();
@@ -91,59 +136,150 @@ for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-li
     }
   });
 }
-function renderWidget() {
+function renderWidget(currentAttempt: number) {
+  if (currentAttempt !== attemptId) return;
+  clearTurnstileTimers();
   if (!globals.turnstile) {
+    token = '';
     verificationNote(copy.turnstile.loadFailed, 'error');
+    setRecoveryVisible(true);
+    syncButton();
     return;
   }
+  let lifecycleReceived = false;
   try {
-    const slot = form.querySelector<HTMLElement>('[data-turnstile]')!;
-    widget = globals.turnstile.render(slot, {
+    removeWidget();
+    widget = globals.turnstile.render(turnstileSlot, {
       sitekey: siteKey,
       // The fixed 300px "normal" widget overflows narrow phones (WCAG 1.4.10).
-      ...(slot.clientWidth < 300 ? { size: 'compact' } : {}),
+      ...(turnstileSlot.clientWidth < 300 ? { size: 'compact' } : {}),
       action: 'product_inquiry',
       language: form.dataset.locale,
       callback: (value: string) => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = value;
+        setRecoveryVisible(false);
         verificationNote('');
         syncButton();
       },
+      'before-interactive-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
+        setRecoveryVisible(false);
+        if (
+          verification.dataset.tone === 'error' ||
+          verification.textContent === copy.turnstile.loading
+        )
+          verificationNote('');
+      },
       'expired-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = '';
+        setRecoveryVisible(false);
         verificationNote(copy.turnstile.expired, 'warning');
         syncButton();
       },
       'error-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = '';
         verificationNote(copy.turnstile.unavailable, 'error');
+        setRecoveryVisible(true);
         syncButton();
       },
       'timeout-callback': () => {
+        if (currentAttempt !== attemptId) return;
+        lifecycleReceived = true;
+        clearTurnstileTimers();
         token = '';
+        setRecoveryVisible(false);
         verificationNote(copy.turnstile.expired, 'warning');
         syncButton();
       },
     });
     // The widget is on screen and prompts for itself; only failures need words here.
     if (verification.textContent === copy.turnstile.loading) verificationNote('');
+    if (!lifecycleReceived) {
+      readyTimer = setTimeout(() => {
+        if (currentAttempt !== attemptId || lifecycleReceived) return;
+        readyTimer = undefined;
+        token = '';
+        verificationNote(copy.turnstile.unavailable, 'error');
+        setRecoveryVisible(true);
+        syncButton();
+      }, TURNSTILE_READY_TIMEOUT_MS);
+    }
   } catch {
+    clearTurnstileTimers();
+    token = '';
     verificationNote(copy.turnstile.unavailable, 'error');
+    setRecoveryVisible(true);
+    syncButton();
   }
 }
-if (!siteKey) verificationNote(copy.turnstile.unavailable, 'error');
-else {
+function startVerificationAttempt() {
+  attemptId += 1;
+  const currentAttempt = attemptId;
+  clearTurnstileTimers();
+  token = '';
+  removeWidget();
+  setRecoveryVisible(false);
   verificationNote(copy.turnstile.loading);
+  syncButton();
+  if (globals.turnstile) {
+    renderWidget(currentAttempt);
+    return;
+  }
+  activeScript?.remove();
+  activeScript = undefined;
   const script = document.createElement('script');
-  script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  script.src =
+    currentAttempt === 1
+      ? TURNSTILE_SCRIPT_SRC
+      : `${TURNSTILE_SCRIPT_SRC}&retry=${currentAttempt - 1}`;
   script.async = true;
   script.defer = true;
-  script.addEventListener('load', renderWidget);
-  script.addEventListener('error', () => {
+  activeScript = script;
+  loadTimer = setTimeout(() => {
+    if (currentAttempt !== attemptId) return;
+    loadTimer = undefined;
+    token = '';
     verificationNote(copy.turnstile.loadFailed, 'error');
+    setRecoveryVisible(true);
+    syncButton();
+  }, TURNSTILE_LOAD_TIMEOUT_MS);
+  script.addEventListener('load', () => {
+    if (currentAttempt !== attemptId) return;
+    clearTurnstileTimers();
+    setRecoveryVisible(false);
+    renderWidget(currentAttempt);
+  });
+  script.addEventListener('error', () => {
+    if (currentAttempt !== attemptId) return;
+    clearTurnstileTimers();
+    token = '';
+    verificationNote(copy.turnstile.loadFailed, 'error');
+    setRecoveryVisible(true);
+    syncButton();
   });
   document.head.append(script);
 }
+retryButton?.addEventListener('click', () => {
+  if (pending || !siteKey) return;
+  const returnFocus = document.activeElement === retryButton;
+  startVerificationAttempt();
+  if (returnFocus) verification.focus();
+});
+if (!siteKey) {
+  verificationNote(copy.turnstile.unavailable, 'error');
+  setRecoveryVisible(false, true);
+} else startVerificationAttempt();
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (pending || Date.now() < cooldownUntil) return;
@@ -229,7 +365,7 @@ form.addEventListener('submit', async (event) => {
         } catch {
           /* Never render unrecognized server messages. */
         }
-        if (!recognized) report(copy.unknown, 'error');
+        if (!recognized) report(unknownMessage, 'error');
       } else if (result.error.message === 'RATE_LIMIT_EXCEEDED') {
         cooldownUntil = Date.now() + 60_000;
         report(copy.errors.rateLimitSummary, 'error');
@@ -245,7 +381,7 @@ form.addEventListener('submit', async (event) => {
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')
         report(copy.errors.fieldSummary, 'error');
-      else report(copy.unknown, 'error');
+      else report(unknownMessage, 'error');
     } else if (
       result.data?.success === true &&
       typeof result.data.referenceId === 'string' &&
@@ -255,9 +391,9 @@ form.addEventListener('submit', async (event) => {
       form.reset();
       clearDraft();
       document.dispatchEvent(new Event('inquiry:accepted'));
-    } else report(copy.unknown, 'error');
+    } else report(unknownMessage, 'error');
   } catch {
-    report(copy.unknown, 'error');
+    report(unknownMessage, 'error');
   } finally {
     if (timer) clearTimeout(timer);
     pending = false;

@@ -2822,3 +2822,300 @@ test('click-only campaigns keep landing context only with analytics consent', as
     });
   }
 });
+
+test('hanging Turnstile script times out cleanly, preserves drafts without storage, and recovers via keyboard retry', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const context = await browser.newContext({ baseURL });
+    const page = await context.newPage();
+    await installColorProbe(page);
+    await page.addInitScript(() => {
+      const denied = () => {
+        throw new DOMException('Storage disabled', 'SecurityError');
+      };
+      Object.defineProperty(window, 'sessionStorage', {
+        configurable: true,
+        value: {
+          getItem: denied,
+          setItem: denied,
+          removeItem: denied,
+          clear: denied,
+          key: () => null,
+          length: 0,
+        },
+      });
+    });
+    await page.clock.install();
+    let scriptRequests = 0;
+    let shouldHang = true;
+    await page.route(`${turnstileUrl}*`, async (route) => {
+      scriptRequests += 1;
+      if (shouldHang) return;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+    let inquiryRequests = 0;
+    await page.route('**/_actions/inquiry', async (route) => {
+      inquiryRequests += 1;
+      await route.continue();
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await page.getByLabel(f.fullName, { exact: true }).fill('Alice Buyer');
+    await page.getByLabel(f.email, { exact: true }).fill('buyer@example.test');
+    await page.getByLabel(messageLabel(site, locale), { exact: true }).fill('Need 200 valves');
+
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+    await expect(status).toHaveText(f.turnstile.loading);
+    await expect(retry).toBeHidden();
+    await expect(submit).toBeDisabled();
+
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    expect(await status.evaluate((note) => window.rgba(getComputedStyle(note).color).join())).toBe(
+      await tokenColor(page, '--error-foreground'),
+    );
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    const email = site.site.contact.email;
+    if (email) {
+      const fallback = page.locator('[data-turnstile-fallback]');
+      await expect(fallback).toBeVisible();
+      await expect(fallback.getByRole('link', { name: email, exact: true })).toHaveAttribute(
+        'href',
+        `mailto:${email}`,
+      );
+    } else {
+      await expect(page.locator('[data-turnstile-fallback]')).toHaveCount(0);
+      await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
+      await expect(status).not.toContainText(/email us at the address on this page/i);
+      await expect(status).not.toContainText(/dirección de correo de esta página/i);
+    }
+
+    // Attempting submission without a token must never invoke the inquiry Action.
+    await page.locator('[data-inquiry-form]').dispatchEvent('submit');
+    expect(inquiryRequests).toBe(0);
+    expect(scriptRequests).toBe(1);
+
+    // Activate manual retry via keyboard after network recovers.
+    shouldHang = false;
+    await retry.focus();
+    await expect(retry).toBeFocused();
+    await page.keyboard.press('Enter');
+
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+    await expect(submit).toBeEnabled();
+    expect(scriptRequests).toBe(2);
+
+    // All typed draft fields survive in-page retry even with sessionStorage blocked.
+    await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Alice Buyer');
+    await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('buyer@example.test');
+    await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue(
+      'Need 200 valves',
+    );
+
+    await submit.click();
+    await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+    expect(inquiryRequests).toBe(1);
+    await context.close();
+  }
+});
+
+test('late Turnstile script load after timeout auto-recovers before manual retry', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  await page.clock.install();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, async (route) => {
+    await held;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: widgetScript,
+    });
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.loadFailed);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Original script arrives late before the user clicks retry: auto-recover cleanly.
+  release();
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(submit).toBeEnabled();
+});
+
+test('silent Turnstile mount times out without blank lock, cancels watchdog on interactive callback, and auto-recovers on late token', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: pendingWidgetScript,
+    }),
+  );
+
+  // Part A: normal interactive challenge fires before-interactive-callback -> watchdog cancels.
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+  await page.evaluate(() =>
+    (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+      'before-interactive-callback'
+    ]!(),
+  );
+  await page.clock.fastForward(15_000);
+  await expect(status).toHaveText('');
+  await expect(retry).toBeHidden();
+  await expect(submit).toBeDisabled();
+
+  // Part B: silent mount with no callbacks -> times out to error + retry, then recovers on late callback.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+  await expect(status).toHaveText('');
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  await page.evaluate(() =>
+    (window as unknown as { __turnstileOptions: Record<string, (token: string) => void> })
+      .__turnstileOptions.callback!('fixture-token'),
+  );
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(submit).toBeEnabled();
+});
+
+test('manual Turnstile retry isolates stale callbacks and prevents duplicate widgets or submissions', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  const multiAttemptWidgetScript = `window.__turnstileAttempts=[];window.turnstile={render(el,options){window.__turnstileAttempts.push(options);el.style.display='block';el.style.width='300px';const button=document.createElement('button');button.type='button';button.textContent='[Test] Widget '+window.__turnstileAttempts.length;el.append(button);return 'widget-'+window.__turnstileAttempts.length;},reset(){},remove(){}};`;
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: multiAttemptWidgetScript,
+    }),
+  );
+  let inquiryRequests = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    inquiryRequests += 1;
+    await route.continue();
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __turnstileAttempts?: unknown[] }).__turnstileAttempts?.length ??
+          0,
+      ),
+    )
+    .toBe(1);
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+
+  await retry.click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __turnstileAttempts?: unknown[] }).__turnstileAttempts?.length ??
+          0,
+      ),
+    )
+    .toBe(2);
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(retry).toBeHidden();
+
+  // Stale callbacks from attempt 1 must be ignored completely.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[0]!.callback!('stale-token');
+    attempts[0]!['error-callback']!();
+  });
+  await expect(submit).toBeDisabled();
+  await expect(retry).toBeHidden();
+
+  // Current attempt 2 callback unlocks submit cleanly.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[1]!.callback!('fixture-token');
+  });
+  await expect(submit).toBeEnabled();
+  await page.getByLabel(f.fullName, { exact: true }).fill('Alice Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('buyer@example.test');
+  await submit.click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  expect(inquiryRequests).toBe(1);
+});
+
+test('no-JS keeps Turnstile retry control hidden', async ({ browser, baseURL, site }) => {
+  const locale = homeLocale(site);
+  const context = await browser.newContext({ javaScriptEnabled: false, baseURL });
+  const page = await context.newPage();
+  await page.goto(contactPath(site, locale));
+  await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
+  await expect(page.locator('[data-turnstile-recovery]')).toBeHidden();
+  await context.close();
+});

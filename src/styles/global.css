@@ -1478,8 +1478,11 @@ textarea[aria-invalid='true'] {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-/* Nothing to show (no widget slot content, no note): no gap either. */
-[data-inquiry-form] > .verification:has([data-turnstile]:empty):has(p:empty) {
+/* Nothing to show (no widget slot content, no note, no recovery): no gap either. */
+[data-inquiry-form]
+  > .verification:has([data-turnstile]:empty):has([data-verification-status]:empty):not(
+    :has([data-turnstile-recovery]:not([hidden]))
+  ) {
   margin-top: 0;
 }
 .verification p {
@@ -1500,6 +1503,28 @@ textarea[aria-invalid='true'] {
 }
 .verification p[data-tone='warning'] {
   color: var(--warning-foreground);
+}
+.verification [data-verification-status]:focus-visible {
+  outline: none;
+}
+.verification-recovery {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 12px;
+}
+.verification-retry {
+  min-height: 44px;
+  height: auto;
+  max-width: 100%;
+  padding: 10px 16px;
+  white-space: normal;
+  text-align: center;
+}
+.verification .verification-fallback {
+  margin-top: 0;
+  overflow-wrap: anywhere;
 }
 /* Status callouts in four tones; the Done:/Error: prefix keeps the outcome readable without colour. */
 .form-status:not(:empty) {
