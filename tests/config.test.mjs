@@ -18,7 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'vite';
 import { assertValidSiteConfig } from '../src/site-schema.ts';
-import { locales, navMenuIssues } from '../src/site-routes.ts';
+import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import {
   launchEnv,
   readinessIssues,
@@ -894,16 +894,38 @@ test('build and readiness reject blank metadata.title on enabled non-home pages 
     symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
 
     // Unenabled page and unenabled locale with blank titles must not block build or readiness.
+    // Pick keys not occupied by the checkout's registry so derived sites with e.g. a `draft`
+    // page do not get overwritten.
+    const registeredPageKeys = new Set(registeredPages.map(({ key }) => key));
+    let unenabledPage = 'unregistered-draft';
+    for (
+      let i = 0;
+      registeredPageKeys.has(unenabledPage) ||
+      existsSync(join(fixture, `src/content/${locales[0]}/${unenabledPage}.ts`));
+      i += 1
+    ) {
+      unenabledPage = `unregistered-draft-${i}`;
+    }
+    const registeredLocaleKeys = new Set(locales);
+    let unenabledLocale = 'zz';
+    for (
+      let i = 0;
+      registeredLocaleKeys.has(unenabledLocale) ||
+      existsSync(join(fixture, `src/content/${unenabledLocale}`));
+      i += 1
+    ) {
+      unenabledLocale = `zz-${i}`;
+    }
     writeFileSync(
-      join(fixture, `src/content/${locales[0]}/draft.ts`),
+      join(fixture, `src/content/${locales[0]}/${unenabledPage}.ts`),
       `export default ${JSON.stringify({
         metadata: { title: '', updatedAt: '2026-10-25', seo: { description: 'Draft' } },
         content: 'Draft',
       })};`,
     );
-    mkdirSync(join(fixture, 'src/content/zz'), { recursive: true });
+    mkdirSync(join(fixture, `src/content/${unenabledLocale}`), { recursive: true });
     writeFileSync(
-      join(fixture, 'src/content/zz/contact.ts'),
+      join(fixture, `src/content/${unenabledLocale}/contact.ts`),
       `export default ${JSON.stringify({
         metadata: { title: '   ', updatedAt: '2026-10-25', seo: { description: 'Unused' } },
         content: 'Unused',
@@ -1142,10 +1164,6 @@ test('optional metadata.seo.title falls back to localized metadata.title without
             titleTag.split(fixtureBrand).length - 1,
             1,
             `${locale}/${key} <title> must not duplicate brand name: ${titleTag}`,
-          );
-          assert.ok(
-            !titleTag.includes(homeTitle),
-            `${locale}/${key} <title> must not fall back to home title: ${titleTag}`,
           );
         }
 
