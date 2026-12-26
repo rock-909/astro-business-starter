@@ -9,12 +9,13 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, parse, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import ts from 'typescript';
 
@@ -212,6 +213,32 @@ const pickMenuKey = (existingKeys, preferred) => {
   while (existingKeys.has(`${base}-${suffix}`)) suffix += 1;
   return `${base}-${suffix}`;
 };
+const pickFixturePage = (existingPages, keptLocales, repo) => {
+  const existingKeys = new Set(existingPages.map((page) => page.key).filter(Boolean));
+  const existingPaths = new Set(
+    existingPages
+      .map((page) => (page.path !== null ? normalizePagePath(page.path) : null))
+      .filter(Boolean),
+  );
+  const existingContentStems = new Set();
+  for (const locale of keptLocales) {
+    const dir = resolve(repo, 'src/content', locale);
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir)) {
+      const dot = entry.indexOf('.');
+      existingContentStems.add(dot === -1 ? entry : entry.slice(0, dot));
+      existingContentStems.add(parse(entry).name);
+    }
+  }
+  const isFree = (slug) =>
+    !existingKeys.has(slug) && !existingPaths.has(`/${slug}`) && !existingContentStems.has(slug);
+  if (isFree('about')) return { key: 'about', path: '/about' };
+  const fallback = 'fixture-guide';
+  if (isFree(fallback)) return { key: fallback, path: `/${fallback}` };
+  let suffix = 2;
+  while (!isFree(`${fallback}-${suffix}`)) suffix += 1;
+  return { key: `${fallback}-${suffix}`, path: `/${fallback}-${suffix}` };
+};
 // One header submenu with two groups: registered pages and an external catalogue link.
 export const derivedMenu = {
   key: 'resources',
@@ -300,7 +327,10 @@ export function writeDerivedSite(repo = '.') {
   const existingAboutPage =
     existingPages.find((page) => page.key === 'about') ??
     existingPages.find((page) => page.path !== null && normalizePagePath(page.path) === '/about');
-  const aboutPageKey = existingAboutPage?.key ?? 'about';
+  // Choose one collision-free synthetic page across registered keys, normalized paths, and
+  // existing content files (including unregistered drafts) in every kept locale.
+  const fixturePage = pickFixturePage(existingPages, keptLocales, repo);
+  const menuAboutKey = existingAboutPage?.key ?? fixturePage.key;
   const existingMenuKeys = new Set(
     navMenusNode.elements
       .filter(ts.isObjectLiteralExpression)
@@ -313,21 +343,21 @@ export function writeDerivedSite(repo = '.') {
     groups: derivedMenu.groups.map((group) => ({
       ...group,
       links: group.links.map((link) =>
-        'page' in link && link.page === 'about' ? { ...link, page: aboutPageKey } : link,
+        'page' in link && link.page === 'about' ? { ...link, page: menuAboutKey } : link,
       ),
     })),
   };
 
   const edits = [];
   if (removedEntry) edits.push(removeObjectProperty(registry, removedEntry.node));
-  if (!existingAboutPage)
-    edits.push(
-      appendArrayElement(
-        sourceFile,
-        pagesNode,
-        "{ key: 'about', path: '/about', kind: 'content', nav: 'main', sitemap: true }",
-      ),
-    );
+  const fixtureNav = existingAboutPage ? '' : " nav: 'main',";
+  edits.push(
+    appendArrayElement(
+      sourceFile,
+      pagesNode,
+      `{ key: '${fixturePage.key}', path: '${fixturePage.path}', kind: 'content',${fixtureNav} sitemap: true }`,
+    ),
+  );
   edits.push(appendArrayElement(sourceFile, navMenusNode, JSON.stringify(fixtureMenu)));
 
   const root = resolve(repo, derivedRoot);
@@ -351,12 +381,10 @@ export function writeDerivedSite(repo = '.') {
   writeFileSync(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
   if (removedLocale)
     rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
-  if (!existingAboutPage) {
-    for (const locale of keptLocales) {
-      const file = join(root, `src/content/${locale}/${aboutPageKey}.ts`);
-      if (!existsSync(file))
-        writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
-    }
+  for (const locale of keptLocales) {
+    const file = join(root, `src/content/${locale}/${fixturePage.key}.ts`);
+    if (!existsSync(file))
+      writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
   }
   const identity = createIdentity(keptLocales);
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
