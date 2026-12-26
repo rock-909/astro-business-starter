@@ -3247,3 +3247,185 @@ test('keyboard Turnstile retry keeps visible focus across loading, re-failure, s
     await assertVisibleFocus(firstPrivacyLink, forcedColors);
   }
 });
+
+test('late Turnstile auto-recovery preserves visible focus without trapping on hidden inputs or stealing external focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  const hiddenInputWidgetScript = `window.turnstile={render(el,options){window.__turnstileOptions=options;el.style.display='block';el.style.width=options.size==='compact'?'150px':'300px';const hiddenInput=document.createElement('input');hiddenInput.type='hidden';hiddenInput.name='cf-turnstile-response';hiddenInput.value='';const invisibleButton=document.createElement('button');invisibleButton.type='button';invisibleButton.style.display='none';invisibleButton.textContent='Hidden';el.append(hiddenInput,invisibleButton);return 'fixture-widget';},reset(){}};`;
+
+  const assertVisibleFocus = async (
+    target: ReturnType<typeof page.locator>,
+    forcedColors: 'none' | 'active',
+  ) => {
+    await expect(target).toBeFocused();
+    const state = await target.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        isBody: document.activeElement === document.body,
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth),
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    expect(state.isBody).toBe(false);
+    expect(state.focusVisible).toBe(true);
+    expect(state.outlineStyle).not.toBe('none');
+    expect(state.outlineWidth).toBeGreaterThanOrEqual(forcedColors === 'active' ? 3 : 2);
+    expect(state.width).toBeGreaterThan(0);
+    expect(state.height).toBeGreaterThan(0);
+  };
+
+  await page.clock.install();
+
+  for (const forcedColors of ['none', 'active'] as const) {
+    await page.emulateMedia({ forcedColors });
+
+    // 1) Initial script timeout -> user Tabs to retry without pressing Enter -> late script load recovers.
+    let releaseScript!: () => void;
+    let heldScript = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      await heldScript;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+
+    const fullNameField = page.getByLabel(f.fullName, { exact: true });
+    const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    releaseScript();
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 2) Post-mount silent timeout -> user Tabs to retry without pressing Enter -> late callback recovers.
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: pendingWidgetScript,
+      }),
+    );
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.unavailable);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, (token: string) => void> })
+        .__turnstileOptions.callback!('fixture-token'),
+    );
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 3) Hidden <input type="hidden" name="cf-turnstile-response"> in widget slot does not trap focus.
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: hiddenInputWidgetScript,
+      }),
+    );
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.unavailable);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'before-interactive-callback'
+      ]!(),
+    );
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeDisabled();
+    await assertVisibleFocus(messageField, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 4) Non-stealing: if user moves focus away from retry before late recovery fires, keep their focus.
+    heldScript = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      await heldScript;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+    await fullNameField.focus();
+    await expect(fullNameField).toBeFocused();
+
+    releaseScript();
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await expect(fullNameField).toBeFocused();
+  }
+});
