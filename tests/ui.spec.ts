@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { replaceExportedArrayInitializer } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
@@ -5751,11 +5752,12 @@ async function withBuiltLongSubmenuFixture(
 
     const routesPath = join(fixture, 'src/site-routes.ts');
     const routesSource = readFileSync(routesPath, 'utf8');
-    const updatedRoutes = routesSource.replace(
-      /export const navMenus:\s*readonly NavMenu\[\]\s*=\s*\[[\s\S]*?\];/,
-      `export const navMenus: readonly NavMenu[] = ${JSON.stringify(fixtureMenus, null, 2)};`,
+    const updatedRoutes = replaceExportedArrayInitializer(
+      routesPath,
+      routesSource,
+      'navMenus',
+      JSON.stringify(fixtureMenus, null, 2),
     );
-    expect(updatedRoutes, 'fixture navMenus replacement').not.toBe(routesSource);
     writeFileSync(routesPath, updatedRoutes);
 
     const baseSite = await loadSite(resolve('.'));
