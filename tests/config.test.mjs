@@ -19,7 +19,7 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { createServer } from 'vite';
 import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.ts';
-import { locales, navMenuIssues, navMenus, pages as registeredPages } from '../src/site-routes.ts';
+import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
@@ -127,25 +127,95 @@ const contentPages = (root) => {
     }))
     .filter((entry) => entry.key && entry.kind && entry.kind !== 'home');
 };
+const readArrayProperty = (obj, propName) => {
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const name =
+      ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null;
+    if (name !== propName) continue;
+    const val = unwrapTypeExpression(prop.initializer);
+    if (ts.isArrayLiteralExpression(val)) return val;
+  }
+  return undefined;
+};
+// Registered header submenus from a checkout/fixture's `src/site-routes.ts`,
+// independent of object property order.
+const contentNavMenus = (root) => {
+  const routesPath = join(root, 'src/site-routes.ts');
+  const source = ts.createSourceFile(
+    routesPath,
+    readFileSync(routesPath, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let table;
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'navMenus' &&
+      node.initializer
+    ) {
+      table = unwrapTypeExpression(node.initializer);
+      return;
+    }
+    if (!table) ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!table || !ts.isArrayLiteralExpression(table)) {
+    throw new Error(`Cannot read navMenus array literal from ${routesPath}`);
+  }
+  return table.elements
+    .filter(ts.isObjectLiteralExpression)
+    .map((menuObj) => {
+      const key = readStringProperty(menuObj, 'key');
+      const groupsArr = readArrayProperty(menuObj, 'groups');
+      if (!key || !groupsArr) return null;
+      const groups = groupsArr.elements
+        .filter(ts.isObjectLiteralExpression)
+        .map((groupObj) => {
+          const groupKey = readStringProperty(groupObj, 'key');
+          const linksArr = readArrayProperty(groupObj, 'links');
+          if (!groupKey || !linksArr) return null;
+          const links = linksArr.elements
+            .filter(ts.isObjectLiteralExpression)
+            .map((linkObj) => {
+              const page = readStringProperty(linkObj, 'page');
+              if (page !== undefined) return { page };
+              const linkKey = readStringProperty(linkObj, 'key');
+              if (linkKey !== undefined) return { key: linkKey };
+              return null;
+            })
+            .filter(Boolean);
+          return { key: groupKey, links };
+        })
+        .filter(Boolean);
+      return { key, groups };
+    })
+    .filter(Boolean);
+};
 const defaultMenuLabels = (menus) =>
   menus.length
     ? Object.fromEntries(
-        menus.map((menu) => [
-          menu.key,
-          {
-            label: `Menu ${menu.key}`,
-            groups: Object.fromEntries(
-              menu.groups.map((group) => [group.key, `Group ${group.key}`]),
-            ),
-            links: Object.fromEntries(
-              menu.groups.flatMap((group) =>
-                group.links
-                  .filter((link) => 'key' in link)
-                  .map((link) => [link.key, `Link ${link.key}`]),
+        menus.map((menu, menuIndex) => {
+          let linkIndex = 0;
+          return [
+            menu.key,
+            {
+              label: `Menu ${menuIndex + 1}`,
+              groups: Object.fromEntries(
+                menu.groups.map((group, groupIndex) => [group.key, `Group ${groupIndex + 1}`]),
               ),
-            ),
-          },
-        ]),
+              links: Object.fromEntries(
+                menu.groups.flatMap((group) =>
+                  group.links
+                    .filter((link) => 'key' in link)
+                    .map((link) => [link.key, `Link ${++linkIndex}`]),
+                ),
+              ),
+            },
+          ];
+        }),
       )
     : undefined;
 // Independent minimal launch-ready messages satisfying messagesSchema without importing
@@ -282,12 +352,20 @@ const createLaunchMessages = (menus) => ({
     description: 'Isolated preview build',
   },
 });
-const writePage = (root, locale, page, text, comment = '', seoTitle = page) =>
+const writePage = (
+  root,
+  locale,
+  page,
+  text,
+  comment = '',
+  seoTitle = 'Northwind Valves Overview',
+  title = 'Northwind Valves Overview',
+) =>
   writeFileSync(
     join(root, `src/content/${locale}/${page}.ts`),
     `${comment}export default ${JSON.stringify({
       metadata: {
-        title: page,
+        title,
         updatedAt: '2026-10-25',
         seo: { title: seoTitle, description: text },
       },
@@ -313,21 +391,23 @@ function writeLaunchCopy(root) {
     writeFileSync(wrangler, JSON.stringify({ name: 'configured-business' }, null, 2));
   }
   const nonHomePages = contentPages(root);
+  const menuLabels = defaultMenuLabels(contentNavMenus(root));
   for (const locale of contentLocales(root)) {
     const localeDir = join(root, `src/content/${locale}`);
     mkdirSync(localeDir, { recursive: true });
     const file = join(localeDir, 'messages.json');
-    let existingMenus;
-    if (existsSync(file)) {
-      const existing = JSON.parse(readFileSync(file, 'utf8'));
-      if (existing?.navigation?.menus) existingMenus = existing.navigation.menus;
-    } else {
-      existingMenus = defaultMenuLabels(navMenus);
-    }
-    writeFileSync(file, JSON.stringify(createLaunchMessages(existingMenus)));
+    writeFileSync(file, JSON.stringify(createLaunchMessages(menuLabels)));
     for (const { key, kind } of nonHomePages) {
       if (kind === 'legal') {
-        writePage(root, locale, key, 'Owner approved legal copy');
+        writePage(
+          root,
+          locale,
+          key,
+          'Owner approved legal copy',
+          '',
+          'Owner approved legal copy',
+          'Owner approved legal copy',
+        );
       } else if (key === 'contact') {
         // A leftover comment naming the starter is not page copy.
         writePage(
@@ -336,9 +416,19 @@ function writeLaunchCopy(root) {
           key,
           'Contact Northwind Valves for industrial valve inquiries.',
           '// Replaced reference site copy\n',
+          'Contact Northwind Valves',
+          'Contact Northwind Valves',
         );
       } else {
-        writePage(root, locale, key, launchCopy);
+        writePage(
+          root,
+          locale,
+          key,
+          launchCopy,
+          '',
+          'Northwind Valves Overview',
+          'Northwind Valves Overview',
+        );
       }
     }
   }
@@ -907,6 +997,93 @@ export function navMenuIssues() { return []; }
     rmSync(extraClean, { recursive: true, force: true });
     rmSync(extraResidual, { recursive: true, force: true });
   }
+  // Spanish-only (en-absent) derived fixture with arbitrary menu/page keys ("sentinel") and
+  // group ("catalogo"): neutral fixture-owned labels pass readiness and schema validation,
+  // while missing registered groups or actual starter residue fail as expected.
+  const makeSpanishMenuFixture = () => {
+    const fixture = mkdtempSync(join(tmpdir(), 'astro-es-sentinel-'));
+    mkdirSync(join(fixture, 'scripts'), { recursive: true });
+    mkdirSync(join(fixture, 'src/lib'), { recursive: true });
+    cpSync(resolve('scripts/readiness.mjs'), join(fixture, 'scripts/readiness.mjs'));
+    cpSync(resolve('src/lib/inquiry-hosts.ts'), join(fixture, 'src/lib/inquiry-hosts.ts'));
+    cpSync(resolve('src/lib/turnstile-keys.ts'), join(fixture, 'src/lib/turnstile-keys.ts'));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    writeFileSync(
+      join(fixture, 'src/site-routes.ts'),
+      frozenSiteRoutes({
+        localeTableCode: `{ es: { name: 'Español', ogLocale: 'es_ES' } }`,
+        extraPagesCode: `{ key: 'sentinel', path: '/sentinel', kind: 'content', nav: 'main', sitemap: true }`,
+        navMenusCode: `[
+  {
+    key: 'sentinel',
+    groups: [
+      {
+        key: 'catalogo',
+        links: [{ page: 'contact' }],
+      },
+    ],
+  },
+]`,
+      }),
+    );
+    writeLaunchCopy(fixture);
+    return fixture;
+  };
+  const spanishIdentity = {
+    ...launchIdentity,
+    readiness: { ownerConfirmedIdentity: true, legalReviewed: { es: true } },
+  };
+  const esClean = makeSpanishMenuFixture();
+  const esMissingGroup = makeSpanishMenuFixture();
+  const esResidual = makeSpanishMenuFixture();
+  try {
+    const { readinessIssues: esReadinessIssues } = await import(
+      pathToFileURL(join(esClean, 'scripts/readiness.mjs')).href
+    );
+    const cleanMessages = JSON.parse(
+      readFileSync(join(esClean, 'src/content/es/messages.json'), 'utf8'),
+    );
+    assertValidMessages('es', cleanMessages);
+    assert.equal(cleanMessages.navigation.menus.sentinel.label, 'Menu 1');
+    assert.equal(cleanMessages.navigation.menus.sentinel.groups.catalogo, 'Group 1');
+    assert.equal(cleanMessages.home.contactLink, 'Contact Northwind Valves');
+    assert.deepEqual(
+      esReadinessIssues(productionPrerequisites, spanishIdentity, pathToFileURL(`${esClean}/`)),
+      [],
+    );
+    // Missing registered group in navigation.menus fails readiness; missing groups object fails schema.
+    const missingGroupFile = join(esMissingGroup, 'src/content/es/messages.json');
+    const missingGroupMessages = JSON.parse(readFileSync(missingGroupFile, 'utf8'));
+    delete missingGroupMessages.navigation.menus.sentinel.groups.catalogo;
+    writeFileSync(missingGroupFile, JSON.stringify(missingGroupMessages));
+    assert.deepEqual(
+      esReadinessIssues(
+        productionPrerequisites,
+        spanishIdentity,
+        pathToFileURL(`${esMissingGroup}/`),
+      ),
+      ['es/messages navigation.menus.sentinel.groups.catalogo is missing'],
+    );
+    const missingGroupsSchema = structuredClone(cleanMessages);
+    delete missingGroupsSchema.navigation.menus.sentinel.groups;
+    assert.throws(
+      () => assertValidMessages('es', missingGroupsSchema),
+      /Invalid messages for "es"[\s\S]*groups/,
+    );
+    // Actual starter residue in Spanish-only derived copy fails readiness.
+    const residualFile = join(esResidual, 'src/content/es/messages.json');
+    const residualMessages = JSON.parse(readFileSync(residualFile, 'utf8'));
+    residualMessages.home.description = 'This reference site is not ready.';
+    writeFileSync(residualFile, JSON.stringify(residualMessages));
+    assert.deepEqual(
+      esReadinessIssues(productionPrerequisites, spanishIdentity, pathToFileURL(`${esResidual}/`)),
+      ['es/messages home.description still contains template copy'],
+    );
+  } finally {
+    rmSync(esClean, { recursive: true, force: true });
+    rmSync(esMissingGroup, { recursive: true, force: true });
+    rmSync(esResidual, { recursive: true, force: true });
+  }
   // The starter's Worker name, frozen, in an otherwise launch-ready copy.
   const named = launchFixture();
   try {
@@ -1404,7 +1581,7 @@ test('build and readiness reject blank metadata.title on enabled non-home pages 
       readinessIssues(productionPrerequisites, launchIdentity, pathToFileURL(`${fixture}/`)),
       [],
     );
-    await loadSite(fixture);
+    const initial = await loadSite(fixture);
 
     for (const locale of locales) {
       for (const page of ['contact', 'privacy']) {
@@ -1458,7 +1635,10 @@ test('build and readiness reject blank metadata.title on enabled non-home pages 
           // Restoring a valid non-empty title succeeds again.
           writeFileSync(file, original);
           const loaded = await loadSite(fixture);
-          assert.equal(loaded.pageContent(locale, page).metadata.title, page);
+          assert.equal(
+            loaded.pageContent(locale, page).metadata.title,
+            initial.pageContent(locale, page).metadata.title,
+          );
         } finally {
           writeFileSync(file, original);
         }
