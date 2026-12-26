@@ -20,7 +20,7 @@ const pages = defineCollection({
     description: z.string().trim().min(1).optional(),
     updatedAt: isoDate,
     seo: z.object({
-      title: z.string().trim().min(1),
+      title: z.string().trim().optional(),
       description: z.string().trim().min(1),
     }),
     faq: z.array(faqItem).optional(),

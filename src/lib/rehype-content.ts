@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   defaultLocale,
   locales,
   localeOfPath,
   localizedPath,
+  pages,
   type Locale,
 } from '../site-routes.ts';
 
@@ -31,15 +34,37 @@ interface VFileLike {
 }
 
 const CONTENT_LOCALE_PATTERN = /[\\/]src[\\/]content[\\/](?:pages|articles)[\\/]([^\\/]+)[\\/]/;
+const STATIC_FILE_PATH = /^\/[^?#]*\.[a-z0-9]+(?:[?#]|$)/i;
+const SAFE_ANCHOR_HREF = /^#[\p{L}\p{M}\p{N}_-]+$/u;
 
-function localeFromFile(file?: VFileLike): Locale {
+function normalizeRoutePath(pathname: string): string {
+  return pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+}
+
+const defaultRegisteredPaths = new Set(pages.map((page) => normalizeRoutePath(page.path)));
+
+function fileRootAndLocale(file?: VFileLike): { root: string; locale: Locale } {
   const filePath = file?.path ?? file?.history?.[0] ?? '';
   const match = CONTENT_LOCALE_PATTERN.exec(filePath);
   const candidate = match?.[1];
-  if (candidate && (locales as readonly string[]).includes(candidate)) {
-    return candidate as Locale;
+  const locale =
+    candidate && (locales as readonly string[]).includes(candidate)
+      ? (candidate as Locale)
+      : defaultLocale;
+  const root = match && match.index > 0 ? filePath.slice(0, match.index) : process.cwd();
+  return { root, locale };
+}
+
+function opensInNewTabFor(root: string, locale: Locale): string {
+  try {
+    const raw = readFileSync(join(root, 'src', 'content', locale, 'messages.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { accessibility?: { opensInNewTab?: unknown } };
+    return typeof parsed.accessibility?.opensInNewTab === 'string'
+      ? parsed.accessibility.opensInNewTab
+      : '';
+  } catch {
+    return '';
   }
-  return defaultLocale;
 }
 
 function isHttpUrl(value: string): boolean {
@@ -56,17 +81,26 @@ function isHttpUrl(value: string): boolean {
  * Validates and transforms a Markdown link href for the given locale.
  * Returns undefined for disallowed schemes or malformed URLs.
  */
-export function resolveMarkdownHref(href: string, locale: Locale): string | undefined {
+export function resolveMarkdownHref(
+  href: string,
+  locale: Locale,
+  registeredPages?: readonly { path: string }[],
+): string | undefined {
   // eslint-disable-next-line no-control-regex -- rejects control characters and whitespace in links on purpose
   if (!href || /[\s\\\u0000-\u0020]/u.test(href) || href.startsWith('//')) return undefined;
-  if (href.startsWith('#')) return href;
+  if (href.startsWith('#')) return SAFE_ANCHOR_HREF.test(href) ? href : undefined;
   if (isHttpUrl(href)) return href;
   if (!href.startsWith('/')) return undefined;
-  // Files and links that already name a language stay as written.
+  const pathname = href.replace(/[?#].*$/s, '');
+  const registeredPaths = registeredPages
+    ? new Set(registeredPages.map((page) => normalizeRoutePath(page.path)))
+    : defaultRegisteredPaths;
+  const isRegisteredRoute = registeredPaths.has(normalizeRoutePath(pathname));
+  // Real static files (not registered routes) and links that already name a language stay as written.
   if (
-    /^\/[^?#]*\.[a-z0-9]+(?:[?#]|$)/i.test(href) ||
     locale === defaultLocale ||
-    localeOfPath(href.replace(/[?#].*$/s, '')) !== defaultLocale
+    localeOfPath(pathname) !== defaultLocale ||
+    (!isRegisteredRoute && STATIC_FILE_PATH.test(href))
   ) {
     return href;
   }
@@ -136,13 +170,17 @@ function enhanceTable(table: HastElement): HastElement {
   };
 }
 
-function transformChildren(parent: { children?: HastNode[] }, locale: Locale): void {
+function transformChildren(
+  parent: { children?: HastNode[] },
+  locale: Locale,
+  opensInNewTab: string,
+): void {
   if (!Array.isArray(parent.children)) return;
   for (let i = 0; i < parent.children.length; i += 1) {
     const node = parent.children[i]!;
     if (node.type !== 'element' || !('tagName' in node)) {
       if ('children' in node && Array.isArray(node.children)) {
-        transformChildren(node, locale);
+        transformChildren(node, locale, opensInNewTab);
       }
       continue;
     }
@@ -162,6 +200,26 @@ function transformChildren(parent: { children?: HastNode[] }, locale: Locale): v
         if (isHttpUrl(resolved)) {
           element.properties.target = '_blank';
           element.properties.rel = 'noopener noreferrer';
+          element.children ??= [];
+          element.children.push(
+            { type: 'text', value: ' ' },
+            {
+              type: 'element',
+              tagName: 'span',
+              properties: { ariaHidden: 'true' },
+              children: [{ type: 'text', value: '↗' }],
+            },
+            ...(opensInNewTab
+              ? [
+                  {
+                    type: 'element' as const,
+                    tagName: 'span',
+                    properties: { className: ['visually-hidden'] },
+                    children: [{ type: 'text' as const, value: `(${opensInNewTab})` }],
+                  },
+                ]
+              : []),
+          );
         }
       }
     } else if (element.tagName === 'img' && typeof element.properties.src === 'string') {
@@ -169,23 +227,24 @@ function transformChildren(parent: { children?: HastNode[] }, locale: Locale): v
         delete element.properties.src;
       }
     } else if (element.tagName === 'table') {
-      transformChildren(element, locale);
+      transformChildren(element, locale, opensInNewTab);
       parent.children[i] = enhanceTable(element);
       continue;
     }
 
-    transformChildren(element, locale);
+    transformChildren(element, locale, opensInNewTab);
   }
 }
 
 /**
  * Rehype plugin that applies locale prefixing to root-relative Markdown links,
- * adds `target="_blank" rel="noopener noreferrer"` to external links, strips unsafe
- * link/image URLs, and wraps tables in an accessible scrollable region.
+ * adds `target="_blank" rel="noopener noreferrer"` and accessible cues to external links,
+ * strips unsafe link/image URLs, and wraps tables in an accessible scrollable region.
  */
 export function rehypeContent() {
   return (tree: HastRoot, file?: VFileLike) => {
-    const locale = localeFromFile(file);
-    transformChildren(tree, locale);
+    const { root, locale } = fileRootAndLocale(file);
+    const opensInNewTab = opensInNewTabFor(root, locale);
+    transformChildren(tree, locale, opensInNewTab);
   };
 }

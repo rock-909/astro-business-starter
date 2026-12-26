@@ -1,3 +1,17 @@
+import { spawnSync } from 'node:child_process';
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { startHarness } from './harness.mjs';
+import { loadSite } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
 
 type Locale = Site['locales'][number];
@@ -452,13 +466,52 @@ test('native validation keeps fields; verification load failure is explained wit
   site,
 }) => {
   const f = form(site, homeLocale(site));
+  const fullName = page.getByLabel(f.fullName, { exact: true });
+  const email = page.getByLabel(f.email, { exact: true });
+  const status = page.locator('[data-form-status]');
   await page.goto(contactPath(site, homeLocale(site)));
   await dismissConsent(page, site);
-  await page.getByLabel(f.email, { exact: true }).fill('not-an-email');
+  await email.fill('not-an-email');
   await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
   await expect(page.getByText(f.errors.fullName.required, { exact: true })).toBeVisible();
   await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
-  await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('not-an-email');
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await expect(email).toHaveValue('not-an-email');
+  await fullName.fill('Valid Buyer');
+  await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#fullName-error')).toBeHidden();
+  await expect(page.locator('#fullName-error')).toHaveText('');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.required);
+  await page.locator('#website').evaluate((el: HTMLInputElement) => {
+    el.value = 'https://spam.example';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.required);
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('+buyer@example.test');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.invalid);
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('buyer@localhost');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.invalid);
+  await expect(status).toContainText(f.errors.fieldSummary);
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeHidden();
+  await expect(page.locator('#email-error')).toHaveText('');
+  await expect(status).toHaveText('');
+  await expect(status).not.toHaveAttribute('data-state');
   await page.unroute('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit');
   await page.route(
     'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
@@ -505,8 +558,8 @@ test('no-JS content, legal links, and secure fallback remain readable', async ({
     page.getByRole('button', { name: site.messages(locale).cookie.settings }),
   ).toBeHidden();
   await expect(page.locator('[data-theme-switcher]')).toBeHidden();
-  // Like the reference site, a visit without scripts is shown light.
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  // Without scripts, no theme is forced so the OS color scheme applies.
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme');
   // Without the form, a configured mailbox is the way to reach the business.
   const email = site.site.contact.email;
   if (email)
@@ -640,7 +693,8 @@ test('the sticky header marks the current page, offers contact as a button, and 
   await dismissConsent(page, site);
   await page.mouse.move(0, 0);
   await settled(page);
-  const current = { color: await tokenColor(page, '--foreground'), underline: 'none' };
+  const current = { color: await tokenColor(page, '--foreground'), underline: 'underline' };
+  const hovered = { color: await tokenColor(page, '--foreground'), underline: 'none' };
   const other = { color: await tokenColor(page, '--muted-foreground'), underline: 'none' };
   expect(current.color).not.toBe(other.color);
   // Sticky like the reference site: 64px, a translucent background, and it stays on top.
@@ -652,7 +706,7 @@ test('the sticky header marks the current page, offers contact as a button, and 
   await expect(banner).toHaveCSS('position', 'sticky');
   await expect(banner).toHaveCSS('top', '0px');
   await expect(banner).toHaveCSS('backdrop-filter', 'blur(12px)');
-  // The current item is in the foreground colour, the others grey; nothing is underlined.
+  // The current item uses foreground colour and an underline; inactive items are grey without one.
   const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
   const currentItem = nav.locator(':scope > ul > li > a[aria-current="page"]');
   await expect(currentItem).toHaveAttribute('href', site.pathFor(locale, 'home'));
@@ -663,12 +717,15 @@ test('the sticky header marks the current page, offers contact as a button, and 
   for (const item of otherItems) {
     const name = (await item.textContent())!.trim();
     expect(await look(item), name).toEqual(other);
-    // Hover darkens the text without an underline, and the current item turns grey so only
-    // one item is highlighted at a time.
+    // Hover darkens the sibling text without an underline, while the current item keeps its
+    // underline so the active page cue is never hidden by hover.
     await item.hover();
     await settled(page);
-    expect(await look(item), `${name} hovered`).toEqual(current);
-    expect(await look(currentItem), `current while ${name} is hovered`).toEqual(other);
+    expect(await look(item), `${name} hovered`).toEqual(hovered);
+    expect(await look(currentItem), `current while ${name} is hovered`).toEqual({
+      color: other.color,
+      underline: 'underline',
+    });
     await page.mouse.move(0, 300);
     await page.keyboard.press('Escape');
     await settled(page);
@@ -688,7 +745,7 @@ test('the sticky header marks the current page, offers contact as a button, and 
     expect(await look(trigger)).toEqual(other);
     await trigger.hover();
     await settled(page);
-    expect(await look(trigger)).toEqual(current);
+    expect(await look(trigger)).toEqual(hovered);
     await page.mouse.move(0, 300);
   }
   // A configured logo gives hover feedback without an underline.
@@ -734,7 +791,307 @@ test('the sticky header marks the current page, offers contact as a button, and 
   }
 });
 
-test('a first visit is light even on a dark system; the system and dark choices persist', async ({
+test('current-page navigation indicators use non-color cues across themes, hover, focus, mobile and forced colors', async ({
+  page,
+  browser,
+  site,
+  baseURL,
+}) => {
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const contrastRatio = (fg: number[], bg: number[]) => {
+    const luminance = (channels: number[]) => {
+      const [r, g, b] = channels.slice(0, 3).map((value) => {
+        const channel = value / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      });
+      return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
+    };
+    const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
+    return (light! + 0.05) / (dark! + 0.05);
+  };
+  const desktopStyle = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        fontWeight: Number(style.fontWeight),
+        decorationLine: style.textDecorationLine,
+        decorationThickness: style.textDecorationThickness,
+        decorationColor: window.rgba(style.textDecorationColor),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+      };
+    });
+  const mobileStyle = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        fontWeight: Number(style.fontWeight),
+        borderLeftStyle: style.borderLeftStyle,
+        borderLeftWidth: style.borderLeftWidth,
+        borderLeftColor: window.rgba(style.borderLeftColor),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+      };
+    });
+  const tabTo = async (scope: ReturnType<Page['locator']>, target: ReturnType<Page['locator']>) => {
+    const maxSteps = await scope.evaluate((root) => {
+      const selector =
+        'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return [...root.querySelectorAll<HTMLElement>(selector)].filter(
+        (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden',
+      ).length;
+    });
+    for (let step = 0; step < Math.max(maxSteps, 1); step++) {
+      await page.keyboard.press('Tab');
+      if (await target.evaluate((el) => el === document.activeElement)) break;
+    }
+    await expect(target).toBeFocused();
+  };
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+
+  for (const theme of ['light', 'dark'] as const) {
+    await themeButton(page, site, locale, theme).click();
+    await page.mouse.move(0, 0);
+    await settled(page);
+
+    const banner = page.getByRole('banner');
+    expect((await banner.boundingBox())!.height, `${theme} header height`).toBe(65);
+    const pageBg = await page.evaluate(() =>
+      window.rgba(getComputedStyle(document.documentElement).backgroundColor),
+    );
+    const nav = banner.getByRole('navigation', { name: t.accessibility.mainNavigation });
+    const currentItem = nav.locator(':scope > ul > li > a[aria-current="page"]');
+    const resting = await desktopStyle(currentItem);
+    expect(resting.decorationLine, `${theme} desktop active underline`).toBe('underline');
+    expect(resting.decorationThickness, `${theme} desktop active thickness`).toBe('2px');
+    expect(resting.fontWeight, `${theme} desktop active weight`).toBe(600);
+    expect(
+      contrastRatio(resting.decorationColor, pageBg),
+      `${theme} desktop active underline contrast`,
+    ).toBeGreaterThanOrEqual(3);
+
+    // Hovering the active item itself keeps its underline and weight.
+    await currentItem.hover();
+    await settled(page);
+    const selfHovered = await desktopStyle(currentItem);
+    expect(selfHovered.decorationLine, `${theme} self-hover underline`).toBe('underline');
+    expect(selfHovered.decorationThickness, `${theme} self-hover thickness`).toBe('2px');
+    expect(selfHovered.fontWeight, `${theme} self-hover weight`).toBe(600);
+
+    // Hovering sibling items must not remove or hide the active underline, while siblings stay un-underlined.
+    const siblings = await nav
+      .locator(':scope > ul > li > :is(a, button):not([aria-current])')
+      .all();
+    for (const sibling of siblings) {
+      await sibling.hover();
+      await settled(page);
+      const siblingLook = await desktopStyle(sibling);
+      expect(siblingLook.decorationLine, `${theme} hovered sibling underline`).toBe('none');
+      expect(siblingLook.fontWeight, `${theme} hovered sibling weight`).toBe(500);
+      const activeDuringSiblingHover = await desktopStyle(currentItem);
+      expect(
+        activeDuringSiblingHover.decorationLine,
+        `${theme} active underline during sibling hover`,
+      ).toBe('underline');
+      expect(activeDuringSiblingHover.decorationThickness).toBe('2px');
+      expect(
+        contrastRatio(activeDuringSiblingHover.decorationColor, pageBg),
+        `${theme} active underline contrast during sibling hover`,
+      ).toBeGreaterThanOrEqual(3);
+      await page.mouse.move(0, 300);
+      await page.keyboard.press('Escape');
+      await settled(page);
+    }
+
+    // Keyboard focus outline stays distinct from the active underline.
+    await page.locator('.skip-link').focus();
+    await tabTo(banner, currentItem);
+    const focused = await desktopStyle(currentItem);
+    expect(focused.decorationLine, `${theme} focused active underline`).toBe('underline');
+    expect(focused.outlineStyle, `${theme} focused active outline style`).toBe('solid');
+    expect(focused.outlineWidth, `${theme} focused active outline width`).toBe('2px');
+    await currentItem.evaluate((el) => (el as HTMLElement).blur());
+  }
+
+  // Submenu active link indicators (derived site configures navMenus).
+  const firstMenu = site.navMenus.find((menu) =>
+    menu.groups.some((group) => group.links.some((link) => 'page' in link)),
+  );
+  const firstMenuPage = firstMenu?.groups
+    .flatMap((group) => group.links)
+    .find((link): link is { page: Site['pages'][number]['key'] } => 'page' in link);
+  if (firstMenu && firstMenuPage) {
+    const labels = site.menuLabels(locale, firstMenu);
+    const expectedHref = site.pathFor(locale, firstMenuPage.page);
+    await page.goto(expectedHref);
+    await dismissConsent(page, site);
+    const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+    const trigger = nav.getByRole('button', { name: labels.label, exact: true });
+    const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+    await trigger.click();
+    await expect(panel).toBeVisible();
+    const activeSubLinks = await panel
+      .locator(`.nav-sub-link[aria-current="page"][href="${expectedHref}"]`)
+      .all();
+    expect(activeSubLinks.length, 'desktop submenu active link count').toBeGreaterThan(0);
+    for (const activeSubLink of activeSubLinks) {
+      const activeSubText = activeSubLink.locator('> span:first-child');
+      await expect(activeSubLink).toBeVisible();
+      const subResting = await desktopStyle(activeSubText);
+      expect(subResting.decorationLine, 'desktop submenu active underline').toBe('underline');
+      expect(subResting.decorationThickness, 'desktop submenu active thickness').toBe('2px');
+      expect(await activeSubLink.evaluate((el) => Number(getComputedStyle(el).fontWeight))).toBe(
+        600,
+      );
+      await activeSubLink.hover();
+      await settled(page);
+      const subHovered = await desktopStyle(activeSubText);
+      expect(subHovered.decorationLine, 'desktop submenu active underline on hover').toBe(
+        'underline',
+      );
+      expect(subHovered.decorationThickness).toBe('2px');
+    }
+  }
+
+  // Mobile drawer (light & dark themes) and touch target height.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+  for (const theme of ['light', 'dark'] as const) {
+    await themeButton(page, site, locale, theme).click();
+    await settled(page);
+    await page
+      .getByRole('banner')
+      .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+      .click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    const drawerBg = await drawer.evaluate((el) =>
+      window.rgba(getComputedStyle(el).backgroundColor),
+    );
+    const activeMobile = drawer.locator('.mobile-nav-item[aria-current="page"]');
+    const mStyle = await mobileStyle(activeMobile);
+    expect(mStyle.borderLeftStyle, `${theme} mobile active border style`).toBe('solid');
+    expect(mStyle.borderLeftWidth, `${theme} mobile active border width`).toBe('3px');
+    expect(mStyle.fontWeight, `${theme} mobile active weight`).toBe(600);
+    expect(
+      (await activeMobile.boundingBox())!.height,
+      `${theme} mobile touch target`,
+    ).toBeGreaterThanOrEqual(44);
+    expect(
+      contrastRatio(mStyle.borderLeftColor, drawerBg),
+      `${theme} mobile active border contrast`,
+    ).toBeGreaterThanOrEqual(3);
+
+    // Keyboard focus on mobile active link remains distinct from the left border.
+    await tabTo(drawer, activeMobile);
+    const mFocused = await mobileStyle(activeMobile);
+    expect(mFocused.borderLeftWidth).toBe('3px');
+    expect(mFocused.outlineStyle).toBe('solid');
+    expect(mFocused.outlineWidth).toBe('2px');
+
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+  }
+
+  // Mobile submenu active link indicator.
+  if (firstMenu && firstMenuPage) {
+    const labels = site.menuLabels(locale, firstMenu);
+    const expectedHref = site.pathFor(locale, firstMenuPage.page);
+    await page.goto(expectedHref);
+    await dismissConsent(page, site);
+    await page
+      .getByRole('banner')
+      .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+      .click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    const section = drawer.locator('details.mobile-group', {
+      has: page.getByText(labels.label, { exact: true }),
+    });
+    await section.locator(':scope > summary').click();
+    const activeMobileSubs = await section
+      .locator(`.mobile-sub-link[aria-current="page"][href="${expectedHref}"]`)
+      .all();
+    expect(activeMobileSubs.length, 'mobile submenu active link count').toBeGreaterThan(0);
+    for (const activeMobileSub of activeMobileSubs) {
+      await expect(activeMobileSub).toBeVisible();
+      const subMobileStyle = await mobileStyle(activeMobileSub);
+      expect(subMobileStyle.borderLeftStyle, 'mobile submenu active border style').toBe('solid');
+      expect(subMobileStyle.borderLeftWidth, 'mobile submenu active border width').toBe('3px');
+      expect(subMobileStyle.fontWeight, 'mobile submenu active weight').toBe(600);
+      expect((await activeMobileSub.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+    await page.keyboard.press('Escape');
+  }
+
+  // No-script mobile fallback panel keeps the same 3px left accent bar.
+  const noJsContext = await browser.newContext({
+    baseURL,
+    javaScriptEnabled: false,
+    viewport: { width: 390, height: 844 },
+  });
+  try {
+    const noJsPage = await noJsContext.newPage();
+    await noJsPage.goto(site.pathFor(locale, 'home'));
+    await noJsPage.locator('[data-mobile-fallback] > summary').click();
+    const fallbackActive = noJsPage.locator(
+      '[data-mobile-fallback-panel] .mobile-nav-item[aria-current="page"]',
+    );
+    await expect(fallbackActive).toBeVisible();
+    const fallbackStyle = await fallbackActive.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        fontWeight: Number(style.fontWeight),
+        borderLeftStyle: style.borderLeftStyle,
+        borderLeftWidth: style.borderLeftWidth,
+      };
+    });
+    expect(fallbackStyle.borderLeftStyle, 'no-JS fallback active border style').toBe('solid');
+    expect(fallbackStyle.borderLeftWidth, 'no-JS fallback active border width').toBe('3px');
+    expect(fallbackStyle.fontWeight, 'no-JS fallback active weight').toBe(600);
+    expect((await fallbackActive.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  } finally {
+    await noJsContext.close();
+  }
+
+  // Forced Colors Mode preserves desktop underline, mobile left border, and 3px focus outline.
+  await page.emulateMedia({ forcedColors: 'active' });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+  const fcBanner = page.getByRole('banner');
+  const fcDesktop = fcBanner
+    .getByRole('navigation', { name: t.accessibility.mainNavigation })
+    .locator(':scope > ul > li > a[aria-current="page"]');
+  const fcDesktopStyle = await desktopStyle(fcDesktop);
+  expect(fcDesktopStyle.decorationLine, 'forced-colors desktop underline').toBe('underline');
+  expect(fcDesktopStyle.decorationThickness, 'forced-colors desktop thickness').toBe('2px');
+  await page.locator('.skip-link').focus();
+  await tabTo(fcBanner, fcDesktop);
+  const fcFocused = await desktopStyle(fcDesktop);
+  expect(fcFocused.outlineStyle, 'forced-colors focus outline style').toBe('solid');
+  expect(fcFocused.outlineWidth, 'forced-colors focus outline width').toBe('3px');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole('banner')
+    .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+    .click();
+  const fcDrawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+  await expect(fcDrawer).toBeVisible();
+  const fcMobileStyle = await mobileStyle(
+    fcDrawer.locator('.mobile-nav-item[aria-current="page"]'),
+  );
+  expect(fcMobileStyle.borderLeftStyle, 'forced-colors mobile border style').toBe('solid');
+  expect(fcMobileStyle.borderLeftWidth, 'forced-colors mobile border width').toBe('3px');
+});
+
+test('a first visit follows the system theme; light and dark choices persist', async ({
   page,
   site,
 }) => {
@@ -753,19 +1110,23 @@ test('a first visit is light even on a dark system; the system and dark choices 
   };
   const background = () =>
     page.evaluate(() => window.rgba(getComputedStyle(document.documentElement).backgroundColor));
-  await expect(html).toHaveAttribute('data-theme', 'light');
-  expect(await pressed()).toEqual(['light']);
-  const light = await background();
-  await themeButton(page, site, homeLocale(site), 'system').click();
-  await expect(html).not.toHaveAttribute('data-theme');
-  expect(await background()).not.toEqual(light);
-  await page.reload();
   await expect(html).not.toHaveAttribute('data-theme');
   expect(await pressed()).toEqual(['system']);
+  const dark = await background();
+  await themeButton(page, site, homeLocale(site), 'light').click();
+  await expect(html).toHaveAttribute('data-theme', 'light');
+  expect(await background()).not.toEqual(dark);
+  await page.reload();
+  await expect(html).toHaveAttribute('data-theme', 'light');
+  expect(await pressed()).toEqual(['light']);
   await themeButton(page, site, homeLocale(site), 'dark').click();
   await page.reload();
   await expect(html).toHaveAttribute('data-theme', 'dark');
   expect(await pressed()).toEqual(['dark']);
+  await themeButton(page, site, homeLocale(site), 'system').click();
+  await page.reload();
+  await expect(html).not.toHaveAttribute('data-theme');
+  expect(await pressed()).toEqual(['system']);
 });
 
 test('footer links are grey without an underline and darken on hover; in-content links keep a grey underline', async ({
@@ -823,11 +1184,43 @@ test('on a page shorter than the window the footer sits at its bottom, aligned w
 }) => {
   const home = site.pathFor(homeLocale(site), 'home');
   // A window taller than the page, so there is spare room the footer must not leave below it.
+  // Compute the window height from the rendered chrome and main content at each width so a
+  // derived site with longer copy or extra footer links still satisfies the short-page premise
+  // (including the 404 section's 60vh minimum height, which leaves 40% for header and footer).
   for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: 2000 });
     for (const path of [home, `${home === '/' ? '' : home}/missing-offering`]) {
+      await page.setViewportSize({ width, height: 800 });
       await page.goto(path);
       await dismissConsent(page, site);
+      const viewportHeight = await page.evaluate(() => {
+        const main = document.querySelector('main')!;
+        const chromeHeight = [...document.body.children]
+          .filter((child) => {
+            if (child === main || (child instanceof HTMLElement && child.hidden)) return false;
+            const style = getComputedStyle(child);
+            return (
+              style.display !== 'none' &&
+              style.position !== 'fixed' &&
+              style.position !== 'absolute'
+            );
+          })
+          .reduce((sum, child) => {
+            const style = getComputedStyle(child);
+            return (
+              sum +
+              child.getBoundingClientRect().height +
+              parseFloat(style.marginTop) +
+              parseFloat(style.marginBottom)
+            );
+          }, 0);
+        const spareRoom = 200;
+        return Math.max(
+          2000,
+          Math.ceil(chromeHeight + main.scrollHeight + spareRoom),
+          Math.ceil((chromeHeight + spareRoom) / 0.4),
+        );
+      });
+      await page.setViewportSize({ width, height: viewportHeight });
       const box = await page.evaluate(() => {
         const footer = document.querySelector('footer')!;
         const footerInner = footer.firstElementChild!.getBoundingClientRect();
@@ -841,8 +1234,8 @@ test('on a page shorter than the window the footer sits at its bottom, aligned w
           header: [headerInner.left, headerInner.width],
         };
       });
-      expect(box.footerBottom, `${path} at ${width}px`).toBe(2000);
-      expect(box.pageHeight, `${path} at ${width}px`).toBe(2000);
+      expect(box.footerBottom, `${path} at ${width}px`).toBe(viewportHeight);
+      expect(box.pageHeight, `${path} at ${width}px`).toBe(viewportHeight);
       expect(box.footer, `${path} at ${width}px`).toEqual(box.header);
     }
   }
@@ -1082,37 +1475,180 @@ test('on a phone, every Tab stop up to the footer stays clear of the open cookie
   }
 });
 
-test('the cookie card stays on screen at 400% zoom and in landscape, scrolling inside itself', async ({
+test('on short viewports, header and cookie card unstick so Tab focus and Customize stay visible', async ({
   page,
   site,
 }) => {
+  const routes = [
+    ...site.locales.flatMap((locale) => site.pages.map(({ key }) => site.pathFor(locale, key))),
+    `${site.pathFor(homeLocale(site), 'home').replace(/\/$/, '')}/no-such-page`,
+  ];
   for (const [width, height] of [
     [320, 256],
     [568, 320],
   ] as const) {
     await page.setViewportSize({ width, height });
+    for (const path of routes) {
+      await page.goto(path);
+      await settled(page);
+      const metrics = await page.evaluate(() => {
+        const html = getComputedStyle(document.documentElement);
+        const header = getComputedStyle(document.querySelector('.site-header')!);
+        const banner = getComputedStyle(document.querySelector('[data-cookie-banner]')!);
+        return {
+          headerPosition: header.position,
+          bannerPosition: banner.position,
+          scrollPaddingTop: html.scrollPaddingTop,
+          scrollPaddingBottom: html.scrollPaddingBottom,
+          bannerSpace: document.documentElement.style.getPropertyValue('--cookie-banner-space'),
+        };
+      });
+      expect(metrics.headerPosition, `${path} at ${width}x${height} header`).toBe('static');
+      expect(metrics.bannerPosition, `${path} at ${width}x${height} banner`).toBe('static');
+      expect(metrics.scrollPaddingTop, `${path} at ${width}x${height} scroll-padding-top`).toBe(
+        '0px',
+      );
+      expect(
+        metrics.scrollPaddingBottom,
+        `${path} at ${width}x${height} scroll-padding-bottom`,
+      ).toBe('0px');
+      expect(metrics.bannerSpace, `${path} at ${width}x${height} --cookie-banner-space`).toBe(
+        '0px',
+      );
+    }
+
     for (const locale of site.locales) {
       const path = contactPath(site, locale);
       const { cookie } = site.messages(locale);
       await page.goto(path);
       const banner = page.locator('[data-cookie-banner]');
       await banner.getByRole('button', { name: cookie.customize, exact: true }).click();
-      // The card rises 0.5rem as it enters; measure where it comes to rest.
       await settled(page);
-      const box = (await banner.boundingBox())!;
-      expect(box.y, `${path} at ${width}x${height} card top`).toBeGreaterThanOrEqual(0);
-      expect(box.y + box.height).toBeLessThanOrEqual(height);
-      // The privacy link a visitor is consenting under can be reached and seen.
-      const link = banner.getByRole('link', { name: cookie.learnMore, exact: true });
-      await link.focus();
-      const linkBox = (await link.boundingBox())!;
-      expect(linkBox.y, `${path} at ${width}x${height} link`).toBeGreaterThanOrEqual(0);
-      expect(linkBox.y + linkBox.height).toBeLessThanOrEqual(height);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(overflow, `${path} at ${width}x${height} horizontal overflow`).toBe(false);
+      // Every control inside the expanded banner stays reachable by keyboard and visible.
+      const controls = [
+        banner.getByRole('link', { name: cookie.learnMore, exact: true }),
+        banner.getByRole('button', { name: cookie.rejectAll, exact: true }),
+        banner.getByRole('button', { name: cookie.acceptAll, exact: true }),
+        banner.getByRole('button', { name: cookie.customize, exact: true }),
+        banner.getByRole('checkbox', { name: cookie.analytics }),
+        banner.getByRole('checkbox', { name: cookie.advertising }),
+        banner.getByRole('button', { name: cookie.saveChoices, exact: true }),
+      ];
+      for (const control of controls) {
+        await control.focus();
+        const box = (await control.boundingBox())!;
+        expect(box.y + box.height, `${path} at ${width}x${height} control bottom`).toBeGreaterThan(
+          0,
+        );
+        expect(box.y, `${path} at ${width}x${height} control top`).toBeLessThan(height);
+        expect(box.x, `${path} at ${width}x${height} control left`).toBeGreaterThanOrEqual(0);
+        expect(
+          box.x + box.width,
+          `${path} at ${width}x${height} control right`,
+        ).toBeLessThanOrEqual(width + 1);
+      }
+    }
+  }
+
+  // First-visit Tab navigation at 320x256 keeps every focused control in header, main, and footer
+  // visible (zero completely obscured elements, WCAG 2.2 SC 2.4.11).
+  await page.setViewportSize({ width: 320, height: 256 });
+  for (const locale of site.locales) {
+    for (const key of ['home', 'contact'] as const) {
+      const path = site.pathFor(locale, key);
+      await page.goto(path);
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+      const obscured: string[] = [];
+      let reachedMain = false;
+      let reachedFooterEnd = false;
+      for (let step = 0; step < 80; step++) {
+        await page.keyboard.press('Tab');
+        const stop = await page.evaluate(() => {
+          const focused = document.activeElement as HTMLElement | null;
+          if (!focused || focused === document.body) return null;
+          if (focused.closest('[data-cookie-banner]')) return { inCard: true } as const;
+          const rects = Array.from(focused.getClientRects());
+          const boxes = rects.length > 0 ? rects : [focused.getBoundingClientRect()];
+          const unoccluded = boxes.some((rect) => {
+            const left = Math.max(rect.left, 0);
+            const right = Math.min(rect.right, window.innerWidth);
+            const top = Math.max(rect.top, 0);
+            const bottom = Math.min(rect.bottom, window.innerHeight);
+            if (right - left < 1 || bottom - top < 1) return false;
+            const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+            return hit !== null && focused.contains(hit);
+          });
+          return {
+            inCard: false,
+            inMain: !!focused.closest('main'),
+            name: `${focused.tagName} ${focused.getAttribute('aria-label') || focused.getAttribute('name') || focused.textContent?.trim()}`,
+            obscured: !unoccluded,
+          } as const;
+        });
+        if (!stop) continue;
+        if (stop.inCard) break;
+        if (stop.inMain) reachedMain = true;
+        reachedFooterEnd = stop.name === `BUTTON ${site.messages(locale).theme.dark}`;
+        if (stop.obscured) obscured.push(stop.name);
+      }
+      expect(reachedMain, `${path} at 320x256 Tab reached main`).toBe(true);
+      expect(reachedFooterEnd, `${path} at 320x256 Tab reached footer theme switcher`).toBe(true);
+      expect(obscured, `${path} at 320x256 obscured focus stops`).toEqual([]);
     }
   }
 });
 
-test('Customize sits on the left but is reached last, and Tab moves straight into the options it reveals', async ({
+test('on standard phone and desktop viewports, header and cookie card stay sticky and capped at 45dvh', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const { cookie } = site.messages(locale);
+  for (const [width, height] of [
+    [390, 844],
+    [1280, 800],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await page.goto(contactPath(site, locale));
+    await settled(page);
+    const maxAllowed = Math.ceil(height * 0.45);
+    const before = await page.evaluate(() => {
+      const header = document.querySelector('.site-header')!;
+      const banner = document.querySelector('[data-cookie-banner]')!;
+      const html = getComputedStyle(document.documentElement);
+      return {
+        headerPosition: getComputedStyle(header).position,
+        bannerPosition: getComputedStyle(banner).position,
+        bannerHeight: banner.getBoundingClientRect().height,
+        scrollPaddingTop: parseFloat(html.scrollPaddingTop),
+        scrollPaddingBottom: parseFloat(html.scrollPaddingBottom),
+      };
+    });
+    expect(before.headerPosition, `${width}x${height} header`).toBe('sticky');
+    expect(before.bannerPosition, `${width}x${height} banner`).toBe('sticky');
+    expect(before.bannerHeight, `${width}x${height} collapsed height`).toBeLessThanOrEqual(
+      maxAllowed,
+    );
+    expect(before.scrollPaddingTop, `${width}x${height} scroll-padding-top`).toBeGreaterThan(0);
+    expect(before.scrollPaddingBottom, `${width}x${height} scroll-padding-bottom`).toBeGreaterThan(
+      0,
+    );
+    await page.getByRole('button', { name: cookie.customize, exact: true }).click();
+    await settled(page);
+    const expandedHeight = await page
+      .locator('[data-cookie-banner]')
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(expandedHeight, `${width}x${height} expanded height`).toBeLessThanOrEqual(maxAllowed);
+  }
+});
+
+test('Customize sits on the left and matches forward Tab order through decisions and expanded options', async ({
   page,
   site,
 }) => {
@@ -1131,6 +1667,7 @@ test('Customize sits on the left but is reached last, and Tab moves straight int
     expect(customizeBox.x + customizeBox.width).toBeLessThan(rejectBox.x);
     expect(rejectBox.x + rejectBox.width).toBeLessThan(allowBox.x);
     expect(Math.abs(rejectBox.width - allowBox.width)).toBeLessThanOrEqual(1);
+    expect(await button.evaluate((element) => getComputedStyle(element).order)).toBe('0');
     const collapsed = await button.evaluate((element) => getComputedStyle(element).backgroundColor);
     await button.focus();
     await page.keyboard.press('Enter');
@@ -1139,7 +1676,13 @@ test('Customize sits on the left but is reached last, and Tab moves straight int
     expect(await button.evaluate((element) => getComputedStyle(element).backgroundColor)).not.toBe(
       collapsed,
     );
-    for (const label of [cookie.analytics, cookie.advertising, cookie.saveChoices]) {
+    for (const label of [
+      cookie.rejectAll,
+      cookie.acceptAll,
+      cookie.analytics,
+      cookie.advertising,
+      cookie.saveChoices,
+    ]) {
       await page.keyboard.press('Tab');
       expect(
         await page.evaluate(
@@ -1423,16 +1966,16 @@ test('choosing after reopening cookie settings hands focus back to the footer co
     await page.goto(site.pathFor(locale, 'privacy'));
     await dismissConsent(page, site);
     const trigger = page.getByRole('button', { name: cookie.settings, exact: true });
-    // Once with a quick choice, once through the expanded options.
+    // Once with a quick choice, once through the expanded options, using forward Tab only.
     for (const finalChoice of [cookie.rejectAll, cookie.saveChoices]) {
       await trigger.focus();
       await page.keyboard.press('Enter');
       await expect(page.getByRole('button', { name: cookie.customize, exact: true })).toBeFocused();
       if (finalChoice === cookie.saveChoices) {
         await page.keyboard.press('Enter');
-        for (let step = 0; step < 3; step++) await page.keyboard.press('Tab');
+        for (let step = 0; step < 5; step++) await page.keyboard.press('Tab');
       } else {
-        for (let step = 0; step < 2; step++) await page.keyboard.press('Shift+Tab');
+        await page.keyboard.press('Tab');
       }
       await expect(page.getByRole('button', { name: finalChoice, exact: true })).toBeFocused();
       await page.keyboard.press('Enter');
@@ -1455,11 +1998,192 @@ test('a pointer click that leaves focus on the page still hands focus back after
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await trigger.dispatchEvent('click');
   await expect(page.getByRole('button', { name: cookie.customize, exact: true })).toBeFocused();
-  for (let step = 0; step < 2; step++) await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: cookie.rejectAll, exact: true })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.locator('[data-cookie-banner]')).toBeHidden();
   await expect(trigger).toBeFocused();
+});
+
+test('dismissing the cookie card on a first visit moves focus to main content without stealing external focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const { cookie } = site.messages(locale);
+  const main = page.locator('#main-content');
+  const banner = page.locator('[data-cookie-banner]');
+
+  // All three first-visit dismissal paths keep keyboard focus on #main-content instead of body.
+  await page.setViewportSize({ width: 1280, height: 480 });
+  for (const action of [cookie.rejectAll, cookie.acceptAll, cookie.saveChoices]) {
+    await page.goto(site.pathFor(locale, 'privacy'));
+    await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    await page.reload();
+    await expect(banner).toBeVisible();
+    if (action === cookie.saveChoices) {
+      await banner.getByRole('button', { name: cookie.customize, exact: true }).click();
+    }
+    const control = banner.getByRole('button', { name: action, exact: true });
+    await control.focus();
+    await page.evaluate(() => window.scrollTo(0, 120));
+    const scrollBefore = await page.evaluate(() => window.scrollY);
+    expect(scrollBefore).toBeGreaterThan(0);
+    await page.keyboard.press('Enter');
+    await expect(banner).toBeHidden();
+    await expect(main).toBeFocused();
+    expect(await page.evaluate(() => window.scrollY)).toBe(scrollBefore);
+  }
+
+  // When focus is outside the banner (e.g. external/mouse focus), dismissal must not steal it.
+  await page.goto(site.pathFor(locale, 'home'));
+  await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+  await page.reload();
+  await expect(banner).toBeVisible();
+  const externalControl = page.locator('[data-site-header] a[href]').first();
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await banner.getByRole('button', { name: cookie.rejectAll, exact: true }).dispatchEvent('click');
+  await expect(banner).toBeHidden();
+  await expect(externalControl).toBeFocused();
+
+  // Cross-tab storage sync preserves external focus, but rescues focus if it was inside the card.
+  await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+  await page.reload();
+  await expect(banner).toBeVisible();
+  await externalControl.focus();
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'cookie-consent',
+      JSON.stringify({
+        consent: { necessary: true, analytics: false, advertising: false },
+        updatedAt: new Date().toISOString(),
+        version: 3,
+      }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'cookie-consent' }));
+  });
+  await expect(banner).toBeHidden();
+  await expect(externalControl).toBeFocused();
+
+  await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+  await page.reload();
+  await expect(banner).toBeVisible();
+  await banner.getByRole('button', { name: cookie.rejectAll, exact: true }).focus();
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'cookie-consent',
+      JSON.stringify({
+        consent: { necessary: true, analytics: false, advertising: false },
+        updatedAt: new Date().toISOString(),
+        version: 3,
+      }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'cookie-consent' }));
+  });
+  await expect(banner).toBeHidden();
+  await expect(main).toBeFocused();
+});
+
+test('cross-tab cookie dismissal clears a stale footer opener while preserving external focus', async ({
+  page,
+  context,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const { cookie } = site.messages(locale);
+  const banner = page.locator('[data-cookie-banner]');
+  const main = page.locator('#main-content');
+  const footerTrigger = page.getByRole('button', { name: cookie.settings, exact: true });
+
+  await page.goto(site.pathFor(locale, 'privacy'));
+  await dismissConsent(page, site);
+  await expect(banner).toBeHidden();
+
+  const sibling = await context.newPage();
+  await mockWidget(sibling);
+  await sibling.goto(site.pathFor(locale, 'home'));
+  const siblingBanner = sibling.locator('[data-cookie-banner]');
+  await expect(siblingBanner).toBeHidden();
+
+  // Tab A reopens the cookie card from the footer (recording opener), then moves focus outside.
+  await footerTrigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeVisible();
+  await expect(siblingBanner).toBeVisible();
+  const externalControl = page.locator('[data-site-header] a[href]').first();
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+
+  // Tab B consents, hiding Tab A's card via storage sync without stealing external focus.
+  await siblingBanner.getByRole('button', { name: cookie.rejectAll, exact: true }).click();
+  await expect(siblingBanner).toBeHidden();
+  await expect(banner).toBeHidden();
+  await expect(externalControl).toBeFocused();
+
+  // Tab B reopens and withdraws consent, making Tab A's card reappear unprompted.
+  await sibling.getByRole('button', { name: cookie.settings, exact: true }).click();
+  await expect(siblingBanner).toBeVisible();
+  await expect(banner).toBeVisible();
+
+  // Choosing in Tab A must move focus to #main-content rather than the stale footer trigger.
+  await banner.getByRole('button', { name: cookie.rejectAll, exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeHidden();
+  await expect(main).toBeFocused();
+  await sibling.close();
+});
+
+test('dismissing the language suggestion bar moves focus to the header without stealing external focus', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const [first, second] = [homeLocale(site), secondLocale(site)];
+  test.skip(!second, 'single-language site: nothing to suggest');
+  const suggested = site.messages(first).languageSuggestion;
+
+  for (const viewport of [
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ]) {
+    const context = await browser.newContext({ baseURL, locale: first, viewport });
+    const page = await context.newPage();
+    await page.goto(site.pathFor(second!, 'home'));
+    const bar = page.getByRole('region', { name: suggested.label });
+    await expect(bar).toBeVisible();
+    const dismiss = bar.getByRole('button', { name: suggested.dismiss, exact: true });
+    await dismiss.focus();
+    await page.keyboard.press('Enter');
+    await expect(bar).toBeHidden();
+    const active = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      return {
+        tag: el?.tagName ?? '',
+        id: el?.id ?? '',
+        inHeader: !!el?.closest('[data-site-header]'),
+        visible: !!el && el.getClientRects().length > 0,
+      };
+    });
+    expect(active.tag).not.toBe('BODY');
+    expect(active.inHeader || active.id === 'main-content').toBe(true);
+    expect(active.visible).toBe(true);
+    await context.close();
+  }
+
+  // External focus outside the language bar is not stolen when the bar is dismissed.
+  const context = await browser.newContext({ baseURL, locale: first });
+  const page = await context.newPage();
+  await page.goto(site.pathFor(second!, 'home'));
+  const bar = page.getByRole('region', { name: suggested.label });
+  await expect(bar).toBeVisible();
+  const externalControl = page.locator('[data-cookie-banner] a[href]').first();
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await bar.getByRole('button', { name: suggested.dismiss, exact: true }).dispatchEvent('click');
+  await expect(bar).toBeHidden();
+  await expect(externalControl).toBeFocused();
+  await context.close();
 });
 
 test('the language menu opens on hover or click, checks the current language and closes on Escape; one language shows none', async ({
@@ -1493,9 +2217,23 @@ test('the language menu opens on hover or click, checks the current language and
   const currentOption = list.locator('[aria-current="true"]');
   await expect(currentOption).toHaveText(name(locale));
   await expect(currentOption.locator('svg')).toHaveCount(1);
-  for (const language of site.locales.filter((language) => language !== locale))
+  for (const language of site.locales.filter((language): boolean => language !== locale))
     await expect(languageLink(page, site, language)).toHaveAttribute('hreflang', language);
   await expect(list.getByRole('link')).toHaveCount(site.locales.length - 1);
+  await page.mouse.move(0, 500);
+  await expect(list).toBeHidden();
+  // Hover-open while focus is elsewhere: Escape closes it without stealing focus, and hover still works after.
+  const externalField = page.getByLabel(form(site, locale).fullName, { exact: true });
+  await externalField.focus();
+  await expect(externalField).toBeFocused();
+  await trigger.hover();
+  await expect(list).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(list).toBeHidden();
+  await expect(externalField).toBeFocused();
+  await page.mouse.move(0, 500);
+  await trigger.hover();
+  await expect(list).toBeVisible();
   await page.mouse.move(0, 500);
   await expect(list).toBeHidden();
   // A click right after the hover keeps it open, also once the pointer leaves.
@@ -1628,7 +2366,7 @@ const recordDrawerTransitions = (page: Page) =>
     const started: DrawerTransition[] = [];
     (window as unknown as { drawerTransitions: DrawerTransition[] }).drawerTransitions = started;
     element.addEventListener('transitionrun', (event) => {
-      if (event.target !== element) return;
+      if (!(event instanceof TransitionEvent) || event.target !== element) return;
       const transition = document
         .getAnimations()
         .find(
@@ -1735,6 +2473,7 @@ test('with reduced motion the drawer and overlays stop moving but keep short fad
   await page.goto(site.pathFor(locale, 'home'));
   // The cookie card fades in over 200ms without rising.
   const entrance = await page.locator('[data-cookie-banner]').evaluate((card) => {
+    if (!(card instanceof HTMLElement)) throw new Error('Expected HTMLElement');
     card.style.animation = 'none';
     void card.offsetWidth;
     card.style.animation = '';
@@ -1774,6 +2513,77 @@ test('with reduced motion the drawer and overlays stop moving but keep short fad
     { pseudo: '::backdrop', duration: 200 },
     { pseudo: '::backdrop', duration: 200 },
   ]);
+});
+
+test('holding an enabled button keeps colour feedback and drops active scale only under reduced motion', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const f = form(site, locale);
+  const home = site.pathFor(locale, 'home');
+  const readButtonState = (target: ReturnType<Page['locator']>) =>
+    target.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        scale: style.scale,
+        background: window.rgba(style.backgroundColor).join(),
+      };
+    });
+  const pressAndRead = async (target: ReturnType<Page['locator']>) => {
+    await target.scrollIntoViewIfNeeded();
+    await page.mouse.move(0, 0);
+    await settled(page);
+    const resting = await readButtonState(target);
+    const box = (await target.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await settled(page);
+    const pressed = await readButtonState(target);
+    // Move off the target before releasing so the press-and-hold does not submit or navigate.
+    await page.mouse.move(0, 0);
+    await page.mouse.up();
+    await settled(page);
+    return { resting, pressed };
+  };
+
+  for (const reducedMotion of ['reduce', 'no-preference'] as const) {
+    const expectedScale = reducedMotion === 'reduce' ? 'none' : '0.98';
+    await page.emulateMedia({ reducedMotion });
+
+    // Primary <button class="button"> on the contact form (enabled once verification completes).
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    await expect(submit).toBeEnabled();
+    const primaryActiveBg = await tokenColor(page, '--button-primary-hover-bg');
+    const primary = await pressAndRead(submit);
+    expect(primary.resting.scale, `${reducedMotion} primary resting scale`).toBe('none');
+    expect(primary.pressed.scale, `${reducedMotion} primary pressed scale`).toBe(expectedScale);
+    expect(primary.pressed.background, `${reducedMotion} primary pressed bg changes`).not.toBe(
+      primary.resting.background,
+    );
+    expect(primary.pressed.background, `${reducedMotion} primary pressed bg token`).toBe(
+      primaryActiveBg,
+    );
+
+    // Outline <a class="button outline"> on the not-found page.
+    await page.goto(`${home === '/' ? '' : home}/missing-offering`);
+    const outlineButton = page
+      .locator('main')
+      .getByRole('link', { name: t.footer.sections.navigation.contact, exact: true });
+    const outlineActiveBg = await tokenColor(page, '--button-outline-hover-bg');
+    const outline = await pressAndRead(outlineButton);
+    expect(outline.resting.scale, `${reducedMotion} outline resting scale`).toBe('none');
+    expect(outline.pressed.scale, `${reducedMotion} outline pressed scale`).toBe(expectedScale);
+    expect(outline.pressed.background, `${reducedMotion} outline pressed bg changes`).not.toBe(
+      outline.resting.background,
+    );
+    expect(outline.pressed.background, `${reducedMotion} outline pressed bg token`).toBe(
+      outlineActiveBg,
+    );
+  }
 });
 
 test('configured submenus open as a full-width panel with keyboard support and collapse in the phone drawer', async ({
@@ -1822,9 +2632,37 @@ test('configured submenus open as a full-width panel with keyboard support and c
     (element) => window.rgba(getComputedStyle(element, '::after').backgroundColor)[3]!,
   );
   expect(Math.abs(dim - 128)).toBeLessThanOrEqual(1);
-  // Leaving closes it; a click toggles it; a press outside closes it.
+  // Leaving closes it; hover-open with external focus closes on Escape without stealing focus.
   await page.mouse.move(5, 600);
   await expect(panel).toBeHidden();
+  const externalControl = page
+    .getByRole('banner')
+    .getByRole('link', { name: t.navigation.contactSales, exact: true });
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(externalControl).toBeFocused();
+  // Hover-open with focus on a sibling nav link also preserves that focus on Escape, and hover still works after.
+  const siblingLink = nav.locator(':scope > ul > li > a').first();
+  await page.mouse.move(5, 600);
+  await siblingLink.focus();
+  await expect(siblingLink).toBeFocused();
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(siblingLink).toBeFocused();
+  await page.mouse.move(5, 600);
+  await trigger.hover();
+  await expect(panel).toBeVisible();
+  await page.mouse.move(5, 600);
+  await expect(panel).toBeHidden();
+  // A click toggles it; a press outside closes it.
   await trigger.click();
   await expect(panel).toBeVisible();
   await page.mouse.click(5, 700);
@@ -1891,6 +2729,110 @@ test('configured submenus open as a full-width panel with keyboard support and c
   await section.locator('summary').click();
   for (const name of linkNames)
     await expect(section.getByRole('link', { name, exact: true })).toBeVisible();
+});
+
+test('when a submenu and a language menu are both open, Escape closes the focused menu first without stealing external focus', async ({
+  page,
+  site,
+}) => {
+  test.skip(site.locales.length < 2, 'single-language site has no language menu');
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const path = site.pathFor(locale, 'home');
+  // The template ships with multiple languages and no configured submenu; inject one matching
+  // SiteHeader's markup when absent so both desktop menus are bound by the same header script.
+  const configuredMenu = site.navMenus[0];
+  const submenuLabel = configuredMenu ? site.menuLabels(locale, configuredMenu).label : 'Resources';
+  if (!configuredMenu) {
+    const termsPath = site.pathFor(locale, 'terms');
+    const termsTitle = escapeHtml(site.pageContent(locale, 'terms').metadata.title);
+    const submenuItem = `<li class="nav-menu" data-nav-menu="resources"><button type="button" class="header-nav-item" aria-expanded="false" aria-controls="header-nav-panel-resources" data-nav-trigger="resources">${escapeHtml(submenuLabel)}</button><div class="nav-panel" id="header-nav-panel-resources" data-nav-panel><div class="nav-panel-inner"><div class="nav-group"><ul aria-label="${escapeHtml(submenuLabel)}"><li><a class="nav-sub-link" href="${termsPath}"><span>${termsTitle}</span></a></li></ul></div></div></div></li>`;
+    await page.route(
+      (url) => url.pathname === path,
+      async (route) => {
+        if (route.request().resourceType() !== 'document') return route.continue();
+        const response = await route.fetch();
+        const html = (await response.text()).replace(
+          /(<ul\b[^>]*\bdata-header-nav\b[^>]*>[\s\S]*?)(<\/ul>)/,
+          `$1${submenuItem}$2`,
+        );
+        await route.fulfill({ response, body: html });
+      },
+    );
+  }
+  await page.goto(path);
+  await dismissConsent(page, site);
+  const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+  const navTrigger = nav.getByRole('button', { name: submenuLabel, exact: true });
+  const navPanel = page.locator(`#${await navTrigger.getAttribute('aria-controls')}`);
+  const langTrigger = languageTrigger(page, site, locale);
+  const langList = page
+    .locator('[data-language-menu]')
+    .getByRole('list', { name: t.navigation.language });
+
+  // 1. Keyboard-open language menu (focus on language link), then hover-open nav submenu.
+  await langTrigger.focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(langList).toBeVisible();
+  await expect(langList.getByRole('link').first()).toBeFocused();
+  await navTrigger.hover();
+  await expect(navPanel).toBeVisible();
+  // Wait past the language menu close timer (80ms) to confirm both menus remain stably open.
+  await page.waitForTimeout(150);
+  await expect(langList).toBeVisible();
+  await expect(navPanel).toBeVisible();
+  // First Escape closes the focused language menu and returns focus to the language trigger.
+  await page.keyboard.press('Escape');
+  await expect(langList).toBeHidden();
+  await expect(langTrigger).toBeFocused();
+  await expect(navPanel).toBeVisible();
+  // Second Escape closes the unfocused hover nav submenu without stealing focus from langTrigger.
+  await page.keyboard.press('Escape');
+  await expect(navPanel).toBeHidden();
+  await expect(navTrigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(langTrigger).toBeFocused();
+
+  // 2. Keyboard-open nav submenu (focus on panel link), then hover-open language menu.
+  await page.mouse.move(5, 600);
+  await navTrigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(navPanel).toBeVisible();
+  await expect(navPanel.getByRole('link').first()).toBeFocused();
+  await langTrigger.hover();
+  await expect(langList).toBeVisible();
+  // Wait past the nav submenu close timer (150ms) to confirm both menus remain stably open.
+  await page.waitForTimeout(200);
+  await expect(navPanel).toBeVisible();
+  await expect(langList).toBeVisible();
+  // First Escape closes the focused nav submenu and returns focus to the nav trigger.
+  await page.keyboard.press('Escape');
+  await expect(navPanel).toBeHidden();
+  await expect(navTrigger).toHaveAttribute('aria-expanded', 'false');
+  await expect(navTrigger).toBeFocused();
+  await expect(langList).toBeVisible();
+  // Second Escape closes the unfocused hover language menu without stealing focus from navTrigger.
+  await page.keyboard.press('Escape');
+  await expect(langList).toBeHidden();
+  await expect(navTrigger).toBeFocused();
+
+  // 3. External focus: hover-opening either menu and pressing Escape preserves external focus.
+  const externalControl = page
+    .getByRole('banner')
+    .getByRole('link', { name: t.navigation.contactSales, exact: true });
+  await page.mouse.move(5, 600);
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+  await navTrigger.hover();
+  await expect(navPanel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(navPanel).toBeHidden();
+  await expect(externalControl).toBeFocused();
+  await page.mouse.move(5, 600);
+  await langTrigger.hover();
+  await expect(langList).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(langList).toBeHidden();
+  await expect(externalControl).toBeFocused();
 });
 
 test('every registered page is linked from its navigation, and content pages get the page shell', async ({
@@ -2053,14 +2995,262 @@ test('the theme switcher shows the current theme and the header brand follows th
   const banner = page.getByRole('banner');
   // The brand slot holds the logo image only, never the site name as text.
   await expect(banner.locator('.header-left')).toHaveText('');
+  const logoConfig = site.site.brandAssets.logo;
   const logo = banner.locator('.brand img');
-  if (site.site.brandAssets.logo?.status === 'ready') {
+  if (logoConfig?.status === 'ready') {
     await expect(logo).toBeVisible();
     expect((await logo.boundingBox())!.height).toBe(32);
-    await expect(logo).toHaveCSS('filter', 'invert(1)');
+    if (logoConfig.invertInDark === false) {
+      await expect(logo).toHaveAttribute('data-invert-in-dark', 'false');
+      await expect(logo).toHaveCSS('filter', 'none');
+    } else {
+      await expect(logo).not.toHaveAttribute('data-invert-in-dark');
+      await expect(logo).toHaveCSS('filter', 'invert(1)');
+    }
     await themeButton(page, site, site.locales.at(-1)!, 'light').click();
     await expect(logo).toHaveCSS('filter', 'none');
   } else await expect(logo).toHaveCount(0);
+});
+
+// Sample two horizontal points (25% and 75% width, vertical center) from the composited logo screenshot.
+async function sampleLogoRgb(page: Page, logo: ReturnType<Page['locator']>) {
+  const png = await logo.screenshot();
+  const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+  return page.evaluate(async (src) => {
+    const image = new Image();
+    image.src = src;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(image, 0, 0);
+    const y = Math.floor(image.height / 2);
+    const at = (x: number) => [...ctx.getImageData(x, y, 1, 1).data.slice(0, 3)];
+    return {
+      left: at(Math.floor(image.width * 0.25)),
+      right: at(Math.floor(image.width * 0.75)),
+    };
+  }, dataUrl);
+}
+
+const expectTwoColorPreserved = (pixels: { left: number[]; right: number[] }) => {
+  // Left half stays crimson red (#e11d48 = 225, 29, 72)
+  expect(pixels.left[0]).toBeGreaterThan(200);
+  expect(pixels.left[1]).toBeLessThan(60);
+  expect(pixels.left[2]).toBeLessThan(100);
+  // Right half stays sky blue (#0284c7 = 2, 132, 199)
+  expect(pixels.right[0]).toBeLessThan(40);
+  expect(pixels.right[1]).toBeGreaterThan(110);
+  expect(pixels.right[2]).toBeGreaterThan(175);
+};
+
+async function expectLogoDecoded(logo: ReturnType<Page['locator']>) {
+  await expect(logo).toBeVisible();
+  await expect
+    .poll(() =>
+      logo.evaluate(
+        (img: HTMLImageElement) => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0,
+      ),
+    )
+    .toBe(true);
+}
+
+async function withBuiltLogoFixture(
+  options: { svg: string; invertInDark?: boolean },
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-fixture-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+    writeFileSync(join(fixture, 'public/brand/logo.svg'), options.svg);
+    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          ...identity,
+          brandAssets: {
+            ...identity.brandAssets,
+            logo: {
+              status: 'ready',
+              horizontal: '/brand/logo.svg',
+              width: 160,
+              height: 40,
+              ...(options.invertInDark === undefined ? {} : { invertInDark: options.invertInDark }),
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = `${harness.url}${fixtureSite.pathFor(locale, 'home')}`;
+    await run({ fixtureSite, homeUrl, locale });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+test('header logo dark-mode inversion follows site logo configuration across light, manual dark, and system dark mode', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const home = site.pathFor(locale, 'home');
+  const logoConfig = site.site.brandAssets.logo;
+  const logo = page.getByRole('banner').locator('.brand img');
+
+  if (logoConfig?.status !== 'ready') {
+    // No logo configured: unchanged across light, manual dark, and system dark mode.
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.goto(home);
+    await dismissConsent(page, site);
+    await expect(logo).toHaveCount(0);
+    await themeButton(page, site, locale, 'light').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(logo).toHaveCount(0);
+    await themeButton(page, site, locale, 'dark').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(logo).toHaveCount(0);
+    await themeButton(page, site, locale, 'system').click();
+    await expect(page.locator('html')).not.toHaveAttribute('data-theme');
+    await expect(logo).toHaveCount(0);
+    return;
+  }
+
+  const invertInDark = logoConfig.invertInDark !== false;
+
+  // Explicitly select light, manual dark, and system dark themes against the checkout's real logo asset.
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto(home);
+  await dismissConsent(page, site);
+  await expectLogoDecoded(logo);
+  if (invertInDark) await expect(logo).not.toHaveAttribute('data-invert-in-dark');
+  else await expect(logo).toHaveAttribute('data-invert-in-dark', 'false');
+
+  // Light mode: never inverted.
+  await themeButton(page, site, locale, 'light').click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await expect(logo).toHaveCSS('filter', 'none');
+
+  // Manual dark mode: invert by default, preserve when invertInDark is false.
+  await themeButton(page, site, locale, 'dark').click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expect(logo).toHaveCSS('filter', invertInDark ? 'invert(1)' : 'none');
+
+  // System dark mode: invert by default, preserve when invertInDark is false.
+  await themeButton(page, site, locale, 'system').click();
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme');
+  await expect(logo).toHaveCSS('filter', invertInDark ? 'invert(1)' : 'none');
+});
+
+test('a built site with brandAssets.logo.invertInDark set to false preserves two-color logo pixels in dark mode', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'fixed invertInDark=false fixture runs once');
+  await withBuiltLogoFixture(
+    {
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>\n',
+      invertInDark: false,
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const logo = page.getByRole('banner').locator('.brand img');
+
+      // Explicitly select light, manual dark, and system dark themes (real built HTML & SVG served by workerd, zero mocking).
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+      await expectLogoDecoded(logo);
+      await expect(logo).toHaveAttribute('data-invert-in-dark', 'false');
+
+      // Light mode: unaffected, two-color logo keeps original colors.
+      await themeButton(page, fixtureSite, locale, 'light').click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+      await expect(logo).toHaveCSS('filter', 'none');
+      expectTwoColorPreserved(await sampleLogoRgb(page, logo));
+
+      // Manual dark mode: two-color logo keeps original colors.
+      await themeButton(page, fixtureSite, locale, 'dark').click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await expect(logo).toHaveCSS('filter', 'none');
+      expectTwoColorPreserved(await sampleLogoRgb(page, logo));
+
+      // System dark mode: two-color logo keeps original colors.
+      await themeButton(page, fixtureSite, locale, 'system').click();
+      await expect(page.locator('html')).not.toHaveAttribute('data-theme');
+      await expect(logo).toHaveCSS('filter', 'none');
+      expectTwoColorPreserved(await sampleLogoRgb(page, logo));
+    },
+  );
+});
+
+test('a built site with default brandAssets.logo inverts monochrome logo pixels in dark mode', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'fixed default-invert fixture runs once');
+  await withBuiltLogoFixture(
+    {
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" fill="#000000"/></svg>\n',
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const logo = page.getByRole('banner').locator('.brand img');
+
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+      await expectLogoDecoded(logo);
+      await expect(logo).not.toHaveAttribute('data-invert-in-dark');
+
+      // Light mode: black monochrome logo is not inverted.
+      await themeButton(page, fixtureSite, locale, 'light').click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+      await expect(logo).toHaveCSS('filter', 'none');
+      expect((await sampleLogoRgb(page, logo)).left.every((c) => c <= 20)).toBe(true);
+
+      // Manual dark mode: black monochrome logo inverts to white.
+      await themeButton(page, fixtureSite, locale, 'dark').click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await expect(logo).toHaveCSS('filter', 'invert(1)');
+      expect((await sampleLogoRgb(page, logo)).left.every((c) => c >= 235)).toBe(true);
+
+      // System dark mode: black monochrome logo inverts to white.
+      await themeButton(page, fixtureSite, locale, 'system').click();
+      await expect(page.locator('html')).not.toHaveAttribute('data-theme');
+      await expect(logo).toHaveCSS('filter', 'invert(1)');
+      expect((await sampleLogoRgb(page, logo)).left.every((c) => c >= 235)).toBe(true);
+    },
+  );
 });
 
 test('page shells put the description under the title, show no date, and give content and legal sections a contents card', async ({
@@ -2304,6 +3494,7 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
 }) => {
   const locale = homeLocale(site);
   const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
   const submit = page.getByRole('button', { name: f.submit, exact: true });
   await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
   await page.goto(contactPath(site, locale));
@@ -2311,7 +3502,11 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
   await page.getByLabel(f.fullName, { exact: true }).fill('Retry Buyer');
   await page.getByLabel(f.email, { exact: true }).fill('retry@example.test');
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText(f.unknown);
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'warning');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Retry Buyer');
   await expect(submit).toBeDisabled();
   expect(
@@ -2320,28 +3515,185 @@ test('unconfirmed delivery keeps draft and retries only after explicit buyer act
   await request.post(controlURL, { data: { email: 'accept', airtable: 'reject' } });
   await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.success);
+  await expect(status).toContainText('INQ-');
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
 });
 
-test('server canonical validation maps an email rejection to localized field and focus', async ({
+test('server canonical validation maps a rejection to localized field and focus', async ({
+  page,
+  site,
+}) => {
+  const locale = secondLocale(site) ?? homeLocale(site);
+  const f = form(site, locale);
+  const fullName = page.getByLabel(f.fullName, { exact: true });
+  const email = page.getByLabel(f.email, { exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await fullName.fill('\u202e');
+  await email.fill('buyer@example.test');
+  const submitted = page.waitForRequest((req) => req.url().includes('/_actions/inquiry'));
+  await submit.click();
+  await submitted;
+  await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByText(f.errors.fullName.invalid, { exact: true })).toBeVisible();
+  await expect(fullName).toBeFocused();
+  await expect(page.locator('[data-form-status] strong')).toHaveText(f.statusPrefix.error);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'error'));
+  await expect(fullName).toHaveValue('\u202e');
+  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+  await expect(submit).toBeEnabled();
+  await fullName.focus();
+  await fullName.fill('Valid Buyer');
+  await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#fullName-error')).toBeHidden();
+  await expect(page.locator('#fullName-error')).toHaveText('');
+  await expect(page.locator('[data-form-status]')).toHaveText('');
+  await expect(fullName).toBeFocused();
+  await expect(submit).toBeEnabled();
+  await email.fill('+buyer@example.test');
+  await submit.click();
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
+  await expect(email).toBeFocused();
+  await expect(email).toHaveValue('+buyer@example.test');
+  await email.fill('-buyer@example.test');
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeVisible();
+  await expect(page.locator('#email-error')).toHaveText(f.errors.email.invalid);
+  await expect(page.locator('[data-form-status]')).toContainText(f.errors.fieldSummary);
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(page.locator('#email-error')).toBeHidden();
+  await expect(page.locator('#email-error')).toHaveText('');
+  await expect(page.locator('[data-form-status]')).toHaveText('');
+  await expect(email).toBeFocused();
+  await expect(submit).toBeEnabled();
+});
+
+test('plus-prefixed email is rejected locally with zero POSTs, keeps its error on unedited blur, and recovers when edited', async ({
   page,
   site,
 }) => {
   const locale = secondLocale(site) ?? homeLocale(site);
   const f = form(site, locale);
   const email = page.getByLabel(f.email, { exact: true });
+  const emailError = page.locator('#email-error');
+  let inquiryPosts = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    if (route.request().method() === 'POST') inquiryPosts += 1;
+    await route.continue();
+  });
   await page.goto(contactPath(site, locale));
   await dismissConsent(page, site);
   await page.getByLabel(f.fullName, { exact: true }).fill('Valid Buyer');
   await email.fill('+buyer@example.test');
   await page.getByRole('button', { name: f.submit, exact: true }).click();
   await expect(email).toHaveAttribute('aria-invalid', 'true');
-  await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
   await expect(email).toBeFocused();
-  await expect(page.locator('[data-form-status] strong')).toHaveText(f.statusPrefix.error);
-  expect(await calloutColors(page)).toEqual(await toneColors(page, 'error'));
-  await expect(email).toHaveValue('+buyer@example.test');
+  expect(inquiryPosts).toBe(0);
+
+  // Tabbing away without editing preserves the client-rejected field error with 0 POSTs.
+  await email.press('Tab');
+  await expect(email).not.toBeFocused();
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
+  expect(inquiryPosts).toBe(0);
+
+  // Editing to a valid address clears the field error immediately and allows submission.
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeHidden();
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  expect(inquiryPosts).toBe(1);
+});
+
+test('server-rejected email sends POST, keeps its error on unedited blur, clears on edit, and succeeds on manual re-submit', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = secondLocale(site) ?? homeLocale(site);
+  const f = form(site, locale);
+  const email = page.getByLabel(f.email, { exact: true });
+  const emailError = page.locator('#email-error');
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  let inquiryPosts = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    inquiryPosts += 1;
+    if (inquiryPosts === 1) {
+      // Forward to the real local Astro Action / workerd, altering only the outgoing email to
+      // trigger genuine server-side validation rejection without synthesizing any response.
+      const payload = route.request().postDataJSON() as Record<string, unknown>;
+      await route.continue({
+        postData: JSON.stringify({ ...payload, email: '+buyer@example.test' }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Valid Buyer');
+  await email.fill('rejected@example.test');
+  const firstActionResponse = page.waitForResponse(
+    (response) =>
+      response.url().includes('/_actions/inquiry') && response.request().method() === 'POST',
+  );
+  await submit.click();
+  const rejectionResponse = await firstActionResponse;
+  expect(rejectionResponse.status()).toBe(400);
+  const rejectionBody = (await rejectionResponse.json()) as {
+    type?: string;
+    code?: string;
+    message?: string;
+  };
+  expect(rejectionBody.type).toBe('AstroActionError');
+  expect(rejectionBody.code).toBe('BAD_REQUEST');
+  expect(JSON.parse(rejectionBody.message ?? '')).toEqual({
+    code: 'INQUIRY_VALIDATION_FAILED',
+    fields: ['email'],
+  });
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
+  await expect(email).toBeFocused();
+  await expect(page.locator('[data-form-status]')).toContainText(f.errors.fieldSummary);
+  expect(inquiryPosts).toBe(1);
+  const { calls: callsAfterReject } = await (await request.get(controlURL)).json();
+  expect(
+    callsAfterReject.filter((call: { url: string }) =>
+      /api\.(resend|airtable)\.com/.test(call.url),
+    ),
+  ).toHaveLength(0);
+
+  // Tabbing away without editing preserves the server-rejected field error.
+  await email.press('Tab');
+  await expect(email).not.toBeFocused();
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
+
+  // Editing to a valid address clears the field error immediately; manual re-submit sends POST #2.
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeHidden();
+  await expect(page.locator('[data-form-status]')).toHaveText('');
+  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+  await submit.click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  expect(inquiryPosts).toBe(2);
 });
 
 test('rate-limit cooldown blocks repeat submit until elapsed and still needs fresh token', async ({
@@ -2353,6 +3705,7 @@ test('rate-limit cooldown blocks repeat submit until elapsed and still needs fre
   const locale = homeLocale(site);
   const f = form(site, locale);
   const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const status = page.locator('[data-form-status]');
   await page.clock.install();
   await request.post(controlURL, { data: { rateCount: 11, rateTtl: 60000 } });
   await page.goto(contactPath(site, locale));
@@ -2360,17 +3713,27 @@ test('rate-limit cooldown blocks repeat submit until elapsed and still needs fre
   await page.getByLabel(f.fullName, { exact: true }).fill('Rate Buyer');
   await page.getByLabel(f.email, { exact: true }).fill('rate@example.test');
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText(f.errors.rateLimitSummary);
+  await expect(status).toHaveAttribute('data-state', 'error');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.error);
+  await expect(status).toContainText(f.errors.rateLimitSummary);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'error'));
+  await page.getByLabel(f.fullName, { exact: true }).fill('Rate Buyer Updated');
+  await expect(status).toContainText(f.errors.rateLimitSummary);
   await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
   await expect(submit).toBeDisabled();
   await page.locator('[data-inquiry-form]').dispatchEvent('submit');
   const state = await (await request.get(controlURL)).json();
   expect(state.calls).toHaveLength(1);
   await page.clock.fastForward(60001);
+  await expect(status).toHaveAttribute('data-state', 'info');
+  await expect(status).toHaveText(f.errors.rateLimitReady);
+  await expect(status.locator('strong')).toHaveCount(0);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'info'));
   await expect(submit).toBeEnabled();
   await request.post(controlURL, { data: { rateCount: 1 } });
   await submit.click();
-  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status).toContainText('INQ-');
 });
 
 test('losing the real Action response after provider acceptance retains data and does not retry', async ({
@@ -2381,6 +3744,7 @@ test('losing the real Action response after provider acceptance retains data and
 }) => {
   const locale = homeLocale(site);
   const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
   await page.goto(contactPath(site, locale));
   await dismissConsent(page, site);
   await page.getByLabel(f.fullName, { exact: true }).fill('Response Lost Buyer');
@@ -2395,7 +3759,11 @@ test('losing the real Action response after provider acceptance retains data and
     await route.abort('connectionfailed');
   });
   await page.getByRole('button', { name: f.submit, exact: true }).click();
-  await expect(page.locator('[data-form-status]')).toContainText(f.unknown);
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'warning');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Response Lost Buyer');
   await expect(page.getByRole('button', { name: f.submit, exact: true })).toBeDisabled();
   const { calls } = await (await request.get(controlURL)).json();
@@ -2403,6 +3771,44 @@ test('losing the real Action response after provider acceptance retains data and
     calls.filter((call: { url: string }) => /api\.(resend|airtable)\.com/.test(call.url)),
   ).toHaveLength(2);
   expect(responsesDropped).toBe(1);
+});
+
+test('30s client timeout renders warning status, preserves draft, and does not auto-retry', async ({
+  page,
+  site,
+}) => {
+  const locale = secondLocale(site) ?? homeLocale(site);
+  const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
+  await page.clock.install();
+  let attempts = 0;
+  let releasePending: (() => void) | undefined;
+  await page.route('**/_actions/inquiry', async (route) => {
+    attempts++;
+    await new Promise<void>((resolve) => {
+      releasePending = resolve;
+    });
+    await route.abort('timedout');
+  });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Timeout Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('timeout@example.test');
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'info');
+  await page.clock.fastForward(30001);
+  await expect(status).toHaveAttribute('data-state', 'warning');
+  await expect(status.locator('strong')).toHaveText(f.statusPrefix.warning);
+  await expect(status).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  expect(await calloutColors(page)).toEqual(await toneColors(page, 'warning'));
+  await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Timeout Buyer');
+  expect(
+    await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft')!).fullName),
+  ).toBe('Timeout Buyer');
+  await expect(page.getByRole('button', { name: f.submit, exact: true })).toBeDisabled();
+  expect(attempts).toBe(1);
+  releasePending?.();
 });
 
 test('configured analytics uses real consent code: no optional tag before consent, clean URL, withdrawal', async ({
@@ -2614,7 +4020,8 @@ test('storage denial keeps unsent details on the current language page', async (
   });
   for (const locale of site.locales) {
     const f = form(site, locale);
-    const next = site.locales.find((language) => language !== locale)!;
+    const next = site.locales.find((language): boolean => language !== locale);
+    if (!next) throw new Error(`Expected an alternate locale for ${locale}`);
     await page.goto(contactPath(site, locale));
     await dismissConsent(page, site);
     await page.getByLabel(f.fullName, { exact: true }).fill('Unsaved Buyer');
@@ -2820,5 +4227,1338 @@ test('click-only campaigns keep landing context only with analytics consent', as
       localStorage.clear();
       sessionStorage.clear();
     });
+  }
+});
+
+test('secondary mobile touch targets meet 40-44px hit areas with spacing and alignment', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const first = homeLocale(site);
+  const second = secondLocale(site);
+  const targetLocale = second ?? first;
+  const findTocPage = (locale: Locale) =>
+    site.pages.find(
+      ({ key, kind }) =>
+        kind !== 'home' &&
+        kind !== 'contact' &&
+        site
+          .pageContent(locale, key as Exclude<typeof key, 'home'>)
+          .content.split('\n')
+          .some((line) => line.trim().startsWith('## ')),
+    );
+  const tocPage = findTocPage(targetLocale);
+  const fallbackTocPage = !tocPage && second ? findTocPage(first) : undefined;
+  const context = await browser.newContext({
+    baseURL,
+    locale: first,
+    viewport: { width: 390, height: 844 },
+    reducedMotion: 'reduce',
+  });
+  const page = await context.newPage();
+  await page.goto(site.pathFor(targetLocale, tocPage ? tocPage.key : 'home'));
+  await dismissConsent(page, site);
+
+  // Footer theme switcher: three >= 40x40px buttons with visible gap.
+  const themeButtons = page
+    .getByRole('group', { name: site.messages(targetLocale).accessibility.themeSelector })
+    .getByRole('button');
+  await expect(themeButtons).toHaveCount(3);
+  const themeBoxes = await Promise.all(
+    (await themeButtons.all()).map(async (button) => (await button.boundingBox())!),
+  );
+  for (const box of themeBoxes) {
+    expect(box.width).toBeGreaterThanOrEqual(40);
+    expect(box.height).toBeGreaterThanOrEqual(40);
+  }
+  for (let i = 1; i < themeBoxes.length; i++)
+    expect(
+      themeBoxes[i]!.x - (themeBoxes[i - 1]!.x + themeBoxes[i - 1]!.width),
+    ).toBeGreaterThanOrEqual(4);
+
+  // Mobile TOC links: each link is at least 44px tall.
+  const assertTocLinkHeight = async (locale: Locale, minHeight: number) => {
+    const tocLinks = page
+      .getByRole('navigation', { name: site.messages(locale).legal.tableOfContents })
+      .getByRole('link');
+    const count = await tocLinks.count();
+    expect(count).toBeGreaterThan(0);
+    for (const link of await tocLinks.all())
+      expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(minHeight);
+  };
+  if (tocPage) await assertTocLinkHeight(targetLocale, 44);
+
+  // Language suggestion dismiss button: >= 40x40px and aligned with the header menu button below.
+  if (second) {
+    const suggested = site.messages(first).languageSuggestion;
+    const close = page
+      .getByRole('region', { name: suggested.label })
+      .getByRole('button', { name: suggested.dismiss, exact: true });
+    await expect(close).toBeVisible();
+    const closeBox = (await close.boundingBox())!;
+    expect(closeBox.width).toBeGreaterThanOrEqual(40);
+    expect(closeBox.height).toBeGreaterThanOrEqual(40);
+    const menuButton = page.getByRole('button', {
+      name: site.messages(targetLocale).accessibility.openMenu,
+      exact: true,
+    });
+    const menuBox = (await menuButton.boundingBox())!;
+    expect(Math.abs(closeBox.x + closeBox.width - (menuBox.x + menuBox.width))).toBeLessThanOrEqual(
+      1,
+    );
+  }
+
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.setViewportSize({ width: 320, height: 640 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  if (tocPage) {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await assertTocLinkHeight(targetLocale, 40);
+  } else if (fallbackTocPage) {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(site.pathFor(first, fallbackTocPage.key));
+    await dismissConsent(page, site);
+    await assertTocLinkHeight(first, 44);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await assertTocLinkHeight(first, 40);
+  }
+
+  await context.close();
+});
+
+test('inquiry fields validate inline on blur and clear errors immediately on valid input', async ({
+  page,
+  site,
+}) => {
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const emailError = page.locator('#email-error');
+    const fullNameError = page.locator('#fullName-error');
+
+    await fullName.fill('Jane Doe');
+    await email.fill('not-an-email');
+    await email.press('Tab');
+    await expect(message).toBeFocused();
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+
+    await email.fill('jane@example.test');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeHidden();
+
+    await fullName.clear();
+    await fullName.press('Tab');
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+
+    await fullName.fill('Jane Doe');
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+  }
+});
+
+test('message counter tracks typing, paste, restored drafts, tone thresholds, and reset', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const format = new Intl.NumberFormat(locale);
+  const expected = (count: number) =>
+    f.messageCounter.replace('{count}', format.format(count)).replace('{max}', format.format(2000));
+
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  const counter = page.locator('[data-message-counter]');
+  const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+  await expect(counter).toHaveText(expected(0));
+  await expect(counter).toHaveCSS('font-variant-numeric', /tabular-nums/);
+  await expect(counter).not.toHaveAttribute('data-tone');
+
+  await message.fill('a'.repeat(1799));
+  await expect(counter).toHaveText(expected(1799));
+  await expect(counter).not.toHaveAttribute('data-tone');
+
+  await message.fill('a'.repeat(1800));
+  await expect(counter).toHaveText(expected(1800));
+  await expect(counter).toHaveAttribute('data-tone', 'warning');
+  expect(await counter.evaluate((el) => window.rgba(getComputedStyle(el).color).join())).toBe(
+    await tokenColor(page, '--warning-foreground'),
+  );
+
+  await message.fill('a'.repeat(2000));
+  await expect(counter).toHaveText(expected(2000));
+  await expect(counter).toHaveAttribute('data-tone', 'error');
+  expect(await counter.evaluate((el) => window.rgba(getComputedStyle(el).color).join())).toBe(
+    await tokenColor(page, '--error-foreground'),
+  );
+
+  // Restoring a saved draft on reload updates the counter immediately.
+  await page.reload();
+  await expect(counter).toHaveText(expected(2000));
+  await expect(counter).toHaveAttribute('data-tone', 'error');
+
+  // Successful submission resets the form and returns the counter to 0 / 2,000.
+  await page.getByLabel(f.fullName, { exact: true }).fill('Counter Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('counter@example.test');
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  await expect(counter).toHaveText(expected(0));
+  await expect(counter).not.toHaveAttribute('data-tone');
+});
+
+test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear helper reasons', async ({
+  page,
+  site,
+}) => {
+  await page.unroute('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit');
+  await page.route(
+    'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
+    (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: pendingWidgetScript,
+      }),
+  );
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    const submit = page.locator('[data-submit]');
+    const helper = page.locator('#submit-helper');
+
+    await expect(submit).toBeDisabled();
+    await expect(submit).toHaveAttribute('aria-describedby', 'submit-helper');
+    await expect(helper).toBeVisible();
+    await expect(helper).toHaveText(f.submitHelper.verificationRequired);
+
+    for (const theme of ['light', 'dark'] as const) {
+      await themeButton(page, site, locale, theme).click();
+      await settled(page);
+      const metrics = await submit.evaluate((button) => {
+        const luminance = (color: string) => {
+          const channels = window
+            .rgba(color)
+            .slice(0, 3)
+            .map((value) => {
+              const channel = Number(value) / 255;
+              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+            });
+          return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
+        };
+        const style = getComputedStyle(button);
+        const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort(
+          (a, b) => b - a,
+        );
+        return {
+          ratio: (light! + 0.05) / (dark! + 0.05),
+          cursor: style.cursor,
+          pointerEvents: style.pointerEvents,
+          opacity: Number(style.opacity),
+        };
+      });
+      expect(metrics.ratio, `${locale} ${theme} disabled contrast`).toBeGreaterThanOrEqual(4.5);
+      expect(metrics.cursor, `${locale} ${theme} cursor`).toBe('not-allowed');
+      expect(metrics.pointerEvents, `${locale} ${theme} pointer-events`).not.toBe('none');
+      expect(metrics.opacity, `${locale} ${theme} opacity`).toBe(1);
+    }
+
+    // Expired and unavailable verification update the helper text, and completion clears it.
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'expired-callback'
+      ]!(),
+    );
+    await expect(helper).toHaveText(f.submitHelper.verificationExpired);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'error-callback'
+      ]!(),
+    );
+    await expect(helper).toHaveText(f.submitHelper.verificationUnavailable);
+
+    await page.evaluate(() =>
+      (
+        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+      ).__turnstileOptions.callback('fixture-token'),
+    );
+    await expect(submit).toBeEnabled();
+    await expect(helper).toBeHidden();
+    await expect(helper).toHaveText('');
+  }
+});
+
+test('hanging Turnstile script times out cleanly, preserves drafts without storage, and recovers via keyboard retry', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const context = await browser.newContext({ baseURL });
+    const page = await context.newPage();
+    await installColorProbe(page);
+    await page.addInitScript(() => {
+      const denied = () => {
+        throw new DOMException('Storage disabled', 'SecurityError');
+      };
+      Object.defineProperty(window, 'sessionStorage', {
+        configurable: true,
+        value: {
+          getItem: denied,
+          setItem: denied,
+          removeItem: denied,
+          clear: denied,
+          key: () => null,
+          length: 0,
+        },
+      });
+    });
+    await page.clock.install();
+    let scriptRequests = 0;
+    let shouldHang = true;
+    await page.route(`${turnstileUrl}*`, async (route) => {
+      scriptRequests += 1;
+      if (shouldHang) return;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+    let inquiryRequests = 0;
+    await page.route('**/_actions/inquiry', async (route) => {
+      inquiryRequests += 1;
+      await route.continue();
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await page.getByLabel(f.fullName, { exact: true }).fill('Alice Buyer');
+    await page.getByLabel(f.email, { exact: true }).fill('buyer@example.test');
+    await page.getByLabel(messageLabel(site, locale), { exact: true }).fill('Need 200 valves');
+
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+    await expect(status).toHaveText(f.turnstile.loading);
+    await expect(retry).toBeHidden();
+    await expect(submit).toBeDisabled();
+
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    expect(await status.evaluate((note) => window.rgba(getComputedStyle(note).color).join())).toBe(
+      await tokenColor(page, '--error-foreground'),
+    );
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    const email = site.site.contact.email;
+    if (email) {
+      const fallback = page.locator('[data-turnstile-fallback]');
+      await expect(fallback).toBeVisible();
+      await expect(fallback.getByRole('link', { name: email, exact: true })).toHaveAttribute(
+        'href',
+        `mailto:${email}`,
+      );
+    } else {
+      await expect(page.locator('[data-turnstile-fallback]')).toHaveCount(0);
+      await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
+      await expect(status).not.toContainText(/email us at the address on this page/i);
+      await expect(status).not.toContainText(/dirección de correo de esta página/i);
+    }
+
+    // Attempting submission without a token must never invoke the inquiry Action.
+    await page.locator('[data-inquiry-form]').dispatchEvent('submit');
+    expect(inquiryRequests).toBe(0);
+    expect(scriptRequests).toBe(1);
+
+    // Activate manual retry via keyboard after network recovers.
+    shouldHang = false;
+    await retry.focus();
+    await expect(retry).toBeFocused();
+    await page.keyboard.press('Enter');
+
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+    await expect(submit).toBeEnabled();
+    await expect(submit).toBeFocused();
+    expect(scriptRequests).toBe(2);
+
+    // All typed draft fields survive in-page retry even with sessionStorage blocked.
+    await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Alice Buyer');
+    await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('buyer@example.test');
+    await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue(
+      'Need 200 valves',
+    );
+
+    await submit.click();
+    await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+    expect(inquiryRequests).toBe(1);
+    await context.close();
+  }
+});
+
+test('late Turnstile script load after timeout auto-recovers before manual retry', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  await page.clock.install();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, async (route) => {
+    await held;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: widgetScript,
+    });
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.loadFailed);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Original script arrives late before the user clicks retry: auto-recover cleanly.
+  release();
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(submit).toBeEnabled();
+});
+
+test('silent Turnstile mount times out without blank lock, cancels watchdog on interactive callback, and auto-recovers on late token', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: pendingWidgetScript,
+    }),
+  );
+
+  // Part A: normal interactive challenge fires before-interactive-callback -> watchdog cancels.
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+  await page.evaluate(() =>
+    (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+      'before-interactive-callback'
+    ]!(),
+  );
+  await page.clock.fastForward(15_000);
+  await expect(status).toHaveText('');
+  await expect(retry).toBeHidden();
+  await expect(submit).toBeDisabled();
+
+  // Part B: silent mount with no callbacks -> times out to error + retry, then recovers on late callback.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+  await expect(status).toHaveText('');
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  await page.evaluate(() =>
+    (window as unknown as { __turnstileOptions: Record<string, (token: string) => void> })
+      .__turnstileOptions.callback!('fixture-token'),
+  );
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(submit).toBeEnabled();
+});
+
+test('manual Turnstile retry isolates stale callbacks and prevents duplicate widgets or submissions', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  const multiAttemptWidgetScript = `window.__turnstileAttempts=[];window.turnstile={render(el,options){window.__turnstileAttempts.push(options);el.style.display='block';el.style.width='300px';const button=document.createElement('button');button.type='button';button.textContent='[Test] Widget '+window.__turnstileAttempts.length;el.append(button);return 'widget-'+window.__turnstileAttempts.length;},reset(){},remove(){}};`;
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: multiAttemptWidgetScript,
+    }),
+  );
+  let inquiryRequests = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    inquiryRequests += 1;
+    await route.continue();
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __turnstileAttempts?: unknown[] }).__turnstileAttempts?.length ??
+          0,
+      ),
+    )
+    .toBe(1);
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+
+  await retry.click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __turnstileAttempts?: unknown[] }).__turnstileAttempts?.length ??
+          0,
+      ),
+    )
+    .toBe(2);
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(retry).toBeHidden();
+
+  // Stale callbacks from attempt 1 must be ignored completely.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[0]!.callback!('stale-token');
+    attempts[0]!['error-callback']!();
+  });
+  await expect(submit).toBeDisabled();
+  await expect(retry).toBeHidden();
+
+  // Current attempt 2 callback unlocks submit cleanly.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[1]!.callback!('fixture-token');
+  });
+  await expect(submit).toBeEnabled();
+  await page.getByLabel(f.fullName, { exact: true }).fill('Alice Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('buyer@example.test');
+  await submit.click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+  expect(inquiryRequests).toBe(1);
+});
+
+test('post-submit Turnstile reset silent hang times out and recovers across real field-error and unknown Action paths', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const expectedUnknown = site.site.contact.email ? f.unknown : f.unknownNoEmail;
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  // Initial mount delivers a token cleanly; post-submit reset() emits no callback (silent hang).
+  const silentResetWidgetScript = `window.__turnstileAttempts=[];window.__turnstileResetCalls=0;window.turnstile={render(el,options){window.__turnstileAttempts.push(options);el.style.display='block';el.style.width='300px';const button=document.createElement('button');button.type='button';button.textContent='[Test] Widget '+window.__turnstileAttempts.length;el.append(button);if(window.__turnstileAttempts.length===1){queueMicrotask(()=>options.callback('initial-token'));}return 'widget-'+window.__turnstileAttempts.length;},reset(){window.__turnstileResetCalls+=1;},remove(){}};`;
+
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: silentResetWidgetScript,
+    }),
+  );
+
+  // Path 1: Real Action correctable field-error (fullName = '\u202e') with silent reset() hang.
+  let inquiryPosts = 0;
+  await page.route('**/_actions/inquiry', async (route) => {
+    if (route.request().method() === 'POST') inquiryPosts += 1;
+    await route.continue();
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  const fullName = page.getByLabel(f.fullName, { exact: true });
+  const email = page.getByLabel(f.email, { exact: true });
+  const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+  const formStatus = page.locator('[data-form-status]');
+  const verificationStatus = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const submitHelper = page.locator('[data-submit-helper]');
+
+  await expect(submit).toBeEnabled();
+  await fullName.fill('\u202e');
+  await email.fill('buyer@example.test');
+  await message.fill('Need quote for valves.');
+  await submit.click();
+
+  await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+  await expect(formStatus).toContainText(f.errors.fieldSummary);
+  await expect(fullName).toBeFocused();
+  expect(inquiryPosts).toBe(1);
+
+  // Before 10s timeout: submit disabled with verificationRequired helper, retry hidden, no error note.
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.verificationRequired);
+  await expect(retry).toBeHidden();
+  await expect(verificationStatus).toHaveText('');
+  await page.clock.fastForward(9_000);
+  await expect(retry).toBeHidden();
+  await expect(verificationStatus).toHaveText('');
+  await expect(fullName).toBeFocused();
+
+  // After 10s timeout: error note + retry button appear without overwriting form status, draft, or focus.
+  await page.clock.fastForward(1_001);
+  await expect(verificationStatus).toHaveText(f.turnstile.unavailable);
+  await expect(verificationStatus).toHaveAttribute('data-tone', 'error');
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.verificationUnavailable);
+  await expect(formStatus).toContainText(f.errors.fieldSummary);
+  await expect(fullName).toHaveValue('\u202e');
+  await expect(message).toHaveValue('Need quote for valves.');
+  await expect(fullName).toBeFocused();
+
+  // Manual retry sends 0 POSTs, prevents duplicate widgets, and isolates stale callbacks from attempt 1.
+  await retry.click();
+  expect(inquiryPosts).toBe(1);
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(retry).toBeHidden();
+  await expect(formStatus).toContainText(f.errors.fieldSummary);
+
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[0]!.callback!('stale-attempt-1-token');
+    attempts[0]!['error-callback']!();
+  });
+  await expect(submit).toBeDisabled();
+  await expect(retry).toBeHidden();
+
+  // Fresh token on attempt 2 enables submit without auto-resubmitting; only manual submit sends POST #2.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[1]!.callback!('fresh-attempt-2-token');
+  });
+  await expect(submit).toBeEnabled();
+  expect(inquiryPosts).toBe(1);
+  await fullName.fill('Recovered Buyer');
+  await submit.click();
+  await expect(formStatus).toContainText('INQ-');
+  expect(inquiryPosts).toBe(2);
+
+  // Path 2: Real Action `unknown` outcome (DELIVERY_UNCONFIRMED) with silent reset() hang.
+  inquiryPosts = 0;
+  await request.post(controlURL, { data: { reset: true } });
+  await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await expect(submit).toBeEnabled();
+  await fullName.fill('Unknown Path Buyer');
+  await email.fill('unknown@example.test');
+  await message.fill('Keep this draft intact.');
+  await submit.click();
+
+  await expect(formStatus).toHaveAttribute('data-state', 'warning');
+  await expect(formStatus).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  await expect(formStatus).toBeFocused();
+  expect(inquiryPosts).toBe(1);
+
+  // Before 10s: retry hidden, warning status & draft intact.
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.verificationRequired);
+  await expect(retry).toBeHidden();
+  await page.clock.fastForward(9_000);
+  await expect(retry).toBeHidden();
+  await expect(formStatus).toBeFocused();
+
+  // After 10s: recovery entry appears, warning banner & draft & focus preserved.
+  await page.clock.fastForward(1_001);
+  await expect(verificationStatus).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+  await expect(formStatus).toHaveAttribute('data-state', 'warning');
+  await expect(formStatus).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+  await expect(fullName).toHaveValue('Unknown Path Buyer');
+  await expect(message).toHaveValue('Keep this draft intact.');
+  await expect(formStatus).toBeFocused();
+
+  // Restore provider acceptance, click retry (0 POSTs), emit fresh token (no auto-resubmit), then manually submit.
+  await request.post(controlURL, { data: { email: 'accept', airtable: 'reject' } });
+  await retry.click();
+  expect(inquiryPosts).toBe(1);
+  await expect(page.locator('[data-turnstile] button')).toHaveCount(1);
+  await expect(formStatus).toHaveText(`${f.statusPrefix.warning} ${expectedUnknown}`);
+
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts[1]!.callback!('fresh-unknown-retry-token');
+  });
+  await expect(submit).toBeEnabled();
+  expect(inquiryPosts).toBe(1);
+  await submit.click();
+  await expect(formStatus).toContainText('INQ-');
+  expect(inquiryPosts).toBe(2);
+});
+
+test('post-submit Turnstile reset handles interactive callback, sync callback, and sync throw cleanly', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  // Mode controlled via window.__resetMode: 'interactive' | 'sync-token' | 'throw'
+  const controllableResetScript = `window.__turnstileAttempts=[];window.turnstile={render(el,options){window.__turnstileAttempts.push(options);el.style.display='block';el.style.width='300px';const button=document.createElement('button');button.type='button';button.textContent='[Test] Widget '+window.__turnstileAttempts.length;el.append(button);queueMicrotask(()=>options.callback('token-'+window.__turnstileAttempts.length));return 'widget-'+window.__turnstileAttempts.length;},reset(){const current=window.__turnstileAttempts.at(-1);if(window.__resetMode==='interactive'){current['before-interactive-callback']?.();}else if(window.__resetMode==='sync-token'){current.callback('sync-reset-token');}else if(window.__resetMode==='throw'){throw new Error('reset boom');}},remove(){}};`;
+
+  await page.clock.install();
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: controllableResetScript,
+    }),
+  );
+
+  await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  const fullName = page.getByLabel(f.fullName, { exact: true });
+  const email = page.getByLabel(f.email, { exact: true });
+  const verificationStatus = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+  await expect(submit).toBeEnabled();
+  await fullName.fill('Edge Case Buyer');
+  await email.fill('edge@example.test');
+
+  // 1) Interactive callback during reset() cancels the 10s watchdog so user interaction is not interrupted.
+  await page.evaluate(() => {
+    (window as unknown as { __resetMode?: string }).__resetMode = 'interactive';
+  });
+  await submit.click();
+  await expect(submit).toBeDisabled();
+  await page.clock.fastForward(15_000);
+  await expect(retry).toBeHidden();
+  await expect(verificationStatus).toHaveText('');
+
+  // Complete interactive challenge manually -> submit re-enables.
+  await page.evaluate(() => {
+    const attempts = (
+      window as unknown as {
+        __turnstileAttempts: Array<Record<string, (...args: string[]) => void>>;
+      }
+    ).__turnstileAttempts;
+    attempts.at(-1)!.callback!('after-interactive-token');
+  });
+  await expect(submit).toBeEnabled();
+
+  // 2) Synchronous callback inside reset() keeps submit enabled and does not arm the 10s timeout.
+  await page.evaluate(() => {
+    (window as unknown as { __resetMode?: string }).__resetMode = 'sync-token';
+  });
+  await submit.click();
+  await expect(submit).toBeEnabled();
+  await page.clock.fastForward(15_000);
+  await expect(submit).toBeEnabled();
+  await expect(retry).toBeHidden();
+
+  // 3) Synchronous throw inside reset() immediately shows error + retry and recovers via manual retry.
+  await page.evaluate(() => {
+    (window as unknown as { __resetMode?: string }).__resetMode = 'throw';
+  });
+  await submit.click();
+  await expect(verificationStatus).toHaveText(f.turnstile.unavailable);
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await retry.click();
+  await expect(retry).toBeHidden();
+  await expect(submit).toBeEnabled();
+});
+
+test('no-JS keeps Turnstile retry control hidden', async ({ browser, baseURL, site }) => {
+  const locale = homeLocale(site);
+  const context = await browser.newContext({ javaScriptEnabled: false, baseURL });
+  const page = await context.newPage();
+  await page.goto(contactPath(site, locale));
+  await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
+  await expect(page.locator('[data-turnstile-recovery]')).toBeHidden();
+  await context.close();
+});
+
+test('keyboard Turnstile retry keeps visible focus across loading, re-failure, success, and forced-colors without stealing focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+
+  const assertVisibleFocus = async (
+    target: ReturnType<typeof page.locator>,
+    forcedColors: 'none' | 'active',
+  ) => {
+    await expect(target).toBeFocused();
+    const state = await target.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth),
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    expect(state.focusVisible).toBe(true);
+    expect(state.outlineStyle).not.toBe('none');
+    expect(state.outlineWidth).toBeGreaterThanOrEqual(forcedColors === 'active' ? 3 : 2);
+    expect(state.width).toBeGreaterThan(0);
+    expect(state.height).toBeGreaterThan(0);
+  };
+
+  for (const forcedColors of ['none', 'active'] as const) {
+    await page.emulateMedia({ forcedColors });
+    let nextMode: 'error' | 'hold-then-error' | 'hold-then-ok' = 'error';
+    let releaseHeld: (() => void) | undefined;
+
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      const mode = nextMode;
+      if (mode === 'error') {
+        await route.abort('failed');
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        releaseHeld = resolve;
+      });
+      if (mode === 'hold-then-error') {
+        await route.abort('failed');
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/javascript',
+          body: widgetScript,
+        });
+      }
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+
+    const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const fullNameField = page.getByLabel(f.fullName, { exact: true });
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+
+    // Reach retry button via keyboard Tab from the preceding field.
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    // 1) Loading state -> re-failure state -> next Tab returns to retry button.
+    nextMode = 'hold-then-error';
+    await page.keyboard.press('Enter');
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+
+    releaseHeld?.();
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+    await assertVisibleFocus(status, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    // 2) Loading state -> next Tab reaches privacy link, and user-moved focus is NOT stolen on success.
+    nextMode = 'hold-then-ok';
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    await fullNameField.focus();
+    await expect(fullNameField).toBeFocused();
+    releaseHeld?.();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await expect(fullNameField).toBeFocused();
+
+    // 3) Success while status still holds focus -> focus moves to enabled submit, next Tab reaches privacy link.
+    nextMode = 'error';
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    nextMode = 'hold-then-ok';
+    await page.keyboard.press('Enter');
+    await expect(status).toHaveText(f.turnstile.loading);
+    await assertVisibleFocus(status, forcedColors);
+
+    releaseHeld?.();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+  }
+});
+
+test('late Turnstile auto-recovery preserves visible focus without trapping on hidden inputs or stealing external focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  const hiddenInputWidgetScript = `window.turnstile={render(el,options){window.__turnstileOptions=options;el.style.display='block';el.style.width=options.size==='compact'?'150px':'300px';const hiddenInput=document.createElement('input');hiddenInput.type='hidden';hiddenInput.name='cf-turnstile-response';hiddenInput.value='';const invisibleButton=document.createElement('button');invisibleButton.type='button';invisibleButton.style.display='none';invisibleButton.textContent='Hidden';el.append(hiddenInput,invisibleButton);return 'fixture-widget';},reset(){}};`;
+
+  const assertVisibleFocus = async (
+    target: ReturnType<typeof page.locator>,
+    forcedColors: 'none' | 'active',
+  ) => {
+    await expect(target).toBeFocused();
+    const state = await target.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        isBody: document.activeElement === document.body,
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth),
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    expect(state.isBody).toBe(false);
+    expect(state.focusVisible).toBe(true);
+    expect(state.outlineStyle).not.toBe('none');
+    expect(state.outlineWidth).toBeGreaterThanOrEqual(forcedColors === 'active' ? 3 : 2);
+    expect(state.width).toBeGreaterThan(0);
+    expect(state.height).toBeGreaterThan(0);
+  };
+
+  await page.clock.install();
+
+  for (const forcedColors of ['none', 'active'] as const) {
+    await page.emulateMedia({ forcedColors });
+
+    // 1) Initial script timeout -> user Tabs to retry without pressing Enter -> late script load recovers.
+    let releaseScript!: () => void;
+    let heldScript = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      await heldScript;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+
+    const fullNameField = page.getByLabel(f.fullName, { exact: true });
+    const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const status = page.locator('[data-verification-status]');
+    const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    releaseScript();
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 2) Post-mount silent timeout -> user Tabs to retry without pressing Enter -> late callback recovers.
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: pendingWidgetScript,
+      }),
+    );
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.unavailable);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, (token: string) => void> })
+        .__turnstileOptions.callback!('fixture-token'),
+    );
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await assertVisibleFocus(submit, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 3) Hidden <input type="hidden" name="cf-turnstile-response"> in widget slot does not trap focus.
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: hiddenInputWidgetScript,
+      }),
+    );
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await expect.poll(() => page.evaluate(() => '__turnstileOptions' in window)).toBe(true);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.unavailable);
+    await expect(retry).toBeVisible();
+    await expect(submit).toBeDisabled();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'before-interactive-callback'
+      ]!(),
+    );
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeDisabled();
+    await assertVisibleFocus(messageField, forcedColors);
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+
+    // 4) Non-stealing: if user moves focus away from retry before late recovery fires, keep their focus.
+    heldScript = new Promise<void>((resolve) => {
+      releaseScript = resolve;
+    });
+    await page.unroute(turnstileUrl);
+    await page.route(turnstileUrl, async (route) => {
+      await heldScript;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: widgetScript,
+      });
+    });
+
+    await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+    await dismissConsent(page, site);
+    await page.clock.fastForward(10_001);
+    await expect(status).toHaveText(f.turnstile.loadFailed);
+    await expect(retry).toBeVisible();
+
+    await messageField.focus();
+    await page.keyboard.press('Tab');
+    await assertVisibleFocus(retry, forcedColors);
+    await fullNameField.focus();
+    await expect(fullNameField).toBeFocused();
+
+    releaseScript();
+    await expect(retry).toBeHidden();
+    await expect(status).toHaveText('');
+    await expect(submit).toBeEnabled();
+    await expect(fullNameField).toBeFocused();
+  }
+});
+
+test('synchronous Turnstile error-callback inside render() preserves error message, retry UI, and focus', async ({
+  page,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const turnstileUrl = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit*';
+  const syncErrorWidgetScript = `window.turnstile={render(el,options){window.__syncRenderCalls=(window.__syncRenderCalls||0)+1;if(window.__syncRenderCalls<=2){options['error-callback']?.();return 'sync-error-widget';}el.style.display='block';el.style.width=options.size==='compact'?'150px':'300px';options.callback('fixture-token');return 'recovered-widget';},reset(){},remove(){}};`;
+
+  await page.clock.install();
+
+  // 1) Initial load + manual keyboard retry with synchronous error-callback inside render().
+  await page.route(turnstileUrl, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: syncErrorWidgetScript,
+    }),
+  );
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+
+  const status = page.locator('[data-verification-status]');
+  const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const messageField = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Keyboard retry triggers a second synchronous error-callback: message stays intact and focused.
+  await messageField.focus();
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(status).toBeFocused();
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  // Next retry succeeds normally and unlocks submission.
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  await expect(retry).toBeHidden();
+  await expect(status).toHaveText('');
+  await expect(submit).toBeEnabled();
+  await expect(submit).toBeFocused();
+
+  // 2) Late script load while retry holds focus (without Enter) firing synchronous error-callback.
+  let releaseScript!: () => void;
+  const heldScript = new Promise<void>((resolve) => {
+    releaseScript = resolve;
+  });
+  await page.unroute(turnstileUrl);
+  await page.route(turnstileUrl, async (route) => {
+    await heldScript;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/javascript',
+      body: `window.turnstile={render(_el,options){options['error-callback']?.();return 'late-sync-error';},reset(){},remove(){}};`,
+    });
+  });
+
+  await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
+  await dismissConsent(page, site);
+  await page.clock.fastForward(10_001);
+  await expect(status).toHaveText(f.turnstile.loadFailed);
+  await expect(retry).toBeVisible();
+
+  await messageField.focus();
+  await page.keyboard.press('Tab');
+  await expect(retry).toBeFocused();
+
+  releaseScript();
+  await expect(status).toHaveText(f.turnstile.unavailable);
+  await expect(status).toHaveAttribute('data-tone', 'error');
+  await expect(status).toBeFocused();
+  await expect(retry).toBeVisible();
+  await expect(submit).toBeDisabled();
+});
+test('typography scales with browser default font size without overflow or overlap', async ({
+  page,
+  context,
+  site,
+}) => {
+  await mockWidget(page);
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const cdp = await context.newCDPSession(page);
+  const readFontSize = async (selector: string) =>
+    parseFloat(
+      await page
+        .locator(selector)
+        .first()
+        .evaluate((el) => getComputedStyle(el).fontSize),
+    );
+
+  for (const viewport of [
+    { name: 'desktop', width: 1280, height: 800 },
+    { name: 'mobile', width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    for (const defaultPx of [16, 20, 24]) {
+      const scale = defaultPx / 16;
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: defaultPx } });
+
+      await page.goto(site.pathFor(locale, 'home'));
+      await dismissConsent(page, site);
+
+      expect(await readFontSize('html'), `${viewport.name} ${defaultPx}px root`).toBeCloseTo(
+        16 * scale,
+        2,
+      );
+      expect(await readFontSize('body'), `${viewport.name} ${defaultPx}px body`).toBeCloseTo(
+        16 * scale,
+        2,
+      );
+      expect(
+        await readFontSize('.header-cta'),
+        `${viewport.name} ${defaultPx}px header CTA`,
+      ).toBeCloseTo(14 * scale, 2);
+
+      if (viewport.name === 'desktop') {
+        expect(
+          await readFontSize('.header-nav-item'),
+          `${viewport.name} ${defaultPx}px nav item`,
+        ).toBeCloseTo(14 * scale, 2);
+      } else {
+        await page.getByRole('button', { name: t.accessibility.openMenu, exact: true }).click();
+        const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+        await expect(drawer).toBeVisible();
+        expect(
+          await readFontSize('.mobile-nav-item'),
+          `${viewport.name} ${defaultPx}px drawer nav item`,
+        ).toBeCloseTo(16 * scale, 2);
+        await page.keyboard.press('Escape');
+        await expect(drawer).toBeHidden();
+      }
+
+      const homeOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(homeOverflow, `${viewport.name} ${defaultPx}px home horizontal overflow`).toBe(false);
+
+      await page.goto(contactPath(site, locale));
+      await dismissConsent(page, site);
+
+      expect(
+        await readFontSize('html'),
+        `${viewport.name} ${defaultPx}px contact root`,
+      ).toBeCloseTo(16 * scale, 2);
+      expect(
+        await readFontSize('.field label'),
+        `${viewport.name} ${defaultPx}px form label`,
+      ).toBeCloseTo(14 * scale, 2);
+      expect(
+        await readFontSize('input:not([type="checkbox"])'),
+        `${viewport.name} ${defaultPx}px form input`,
+      ).toBeCloseTo(14 * scale, 2);
+      expect(
+        await readFontSize('.field-counter'),
+        `${viewport.name} ${defaultPx}px message counter`,
+      ).toBeCloseTo(12 * scale, 2);
+      expect(
+        await readFontSize('[data-inquiry-form] button[type="submit"]'),
+        `${viewport.name} ${defaultPx}px submit button`,
+      ).toBeCloseTo(14 * scale, 2);
+
+      const contactLayout = await page.evaluate(() => {
+        const els = [
+          ...document.querySelectorAll(
+            '.field label, .field input, .field textarea, [data-inquiry-form] button[type="submit"]',
+          ),
+        ];
+        const rects = els.map((el) => el.getBoundingClientRect());
+        let overlaps = 0;
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i];
+            const b = rects[j];
+            if (a.width === 0 || b.width === 0) continue;
+            if (
+              a.left < b.right - 1 &&
+              a.right > b.left + 1 &&
+              a.top < b.bottom - 1 &&
+              a.bottom > b.top + 1
+            )
+              overlaps++;
+          }
+        }
+        return {
+          overflowX: document.documentElement.scrollWidth > window.innerWidth,
+          overlaps,
+        };
+      });
+      expect(
+        contactLayout.overflowX,
+        `${viewport.name} ${defaultPx}px contact horizontal overflow`,
+      ).toBe(false);
+      expect(contactLayout.overlaps, `${viewport.name} ${defaultPx}px form overlaps`).toBe(0);
+    }
   }
 });

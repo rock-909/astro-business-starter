@@ -10,6 +10,7 @@ import {
   site,
   messages,
   pathFor,
+  pageSeoTitle,
   type Locale,
   type PageKey,
   type PageKind,
@@ -34,8 +35,8 @@ if (page !== 'home' && !entry) {
 }
 const rendered = entry ? await render(entry) : undefined;
 const Content = rendered?.Content;
-// Each language titles its own home page; the identity default is only the fallback.
-const title = entry?.data.seo.title || t.home.metadata.title || site.seo.defaultTitle;
+// Each language titles its own home page; non-home pages prefer explicit SEO title, else page title.
+const title = pageSeoTitle(locale, page);
 const description = entry?.data.seo.description || t.home.metadata.description;
 const address = [
   site.company?.location?.address,
@@ -69,7 +70,7 @@ const hasContactMethods = Boolean(
     <div class:list={['page-narrow', { 'page-split': kind === 'contact' }]}>
       <div class="page-main">
         <header class="page-header">
-          <h1>{entry!.data.title}</h1>
+          <h1>{entry!.data.title.trim()}</h1>
           {entry!.data.description && <p class="page-description">{entry!.data.description}</p>}
         </header>
         <StaticContent headings={rendered!.headings} locale={locale} showToc={kind !== 'contact'}>

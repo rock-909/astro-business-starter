@@ -1,6 +1,6 @@
 /** Site identity, copy and page content, resolved from the registry in `site-routes.ts`. */
 import identity from './site-data.json';
-import { assertValidSiteConfig } from './site-schema';
+import { assertValidMessages, assertValidSiteConfig, type Messages } from './site-schema';
 import { parseFrontmatter } from './lib/frontmatter';
 import {
   locales,
@@ -11,7 +11,6 @@ import {
   type NavMenu,
   type PageKey,
 } from './site-routes';
-import type defaultMessages from './content/en/messages.json';
 
 export {
   locales,
@@ -38,7 +37,7 @@ export interface ContentPage {
     /** One visible sentence under the page title. */
     description?: string;
     updatedAt: string;
-    seo: { title: string; description: string };
+    seo: { title?: string; description: string };
     /** Shown as plain questions and answers after the body, and as FAQPage structured data. */
     faq?: FaqItem[];
   };
@@ -67,9 +66,9 @@ export function canonical(locale: Locale, page: PageKey): string {
 }
 // Every registered language and page must ship its own copy: a missing file fails the
 // build here instead of falling back to another language or rendering an empty page.
-// The EN messages are the type reference; `npm test` keeps every language's keys equal.
-export type Messages = typeof defaultMessages;
-const messageFiles = import.meta.glob<Messages>('./content/*/messages.json', {
+// Every enabled language's dictionary is validated against `messagesSchema` in `site-schema.ts`.
+export type { Messages };
+const messageFiles = import.meta.glob<unknown>('./content/*/messages.json', {
   eager: true,
   import: 'default',
 });
@@ -95,7 +94,7 @@ function parsePageEntry(raw: string): ContentPage {
       ...(typeof data.description === 'string' ? { description: data.description } : {}),
       updatedAt,
       seo: {
-        title: typeof seo.title === 'string' ? seo.title : '',
+        ...(typeof seo.title === 'string' ? { title: seo.title } : {}),
         description: typeof seo.description === 'string' ? seo.description : '',
       },
       ...(faq !== undefined ? { faq } : {}),
@@ -120,6 +119,27 @@ const missing = locales.flatMap((locale) => [
 ]);
 if (missing.length)
   throw new Error(`Registered languages and pages need their content:\n${missing.join('\n')}`);
+// Every enabled non-home page needs a visible title; an empty one would build an empty <h1>.
+const titleProblems = locales.flatMap((locale) =>
+  pages
+    .filter((page) => page.key !== 'home')
+    .flatMap((page) => {
+      const entry = pageEntries.get(`${locale}/${page.key}`);
+      const title: unknown = entry?.page.metadata?.title;
+      return typeof title === 'string' && title.trim() !== ''
+        ? []
+        : [
+            `${entry?.file ?? `src/content/pages/${locale}/${page.key}.md`}: metadata.title must be non-empty text`,
+          ];
+    }),
+);
+if (titleProblems.length) throw new Error(`Invalid page title:\n${titleProblems.join('\n')}`);
+const validatedMessages = Object.fromEntries(
+  locales.map((locale) => [
+    locale,
+    assertValidMessages(locale, messageFiles[`./content/${locale}/messages.json`]),
+  ]),
+) as Record<Locale, Messages>;
 // Validate FAQ frontmatter shape so an empty question or answer cannot publish empty JSON-LD.
 const faqProblems = [...pageEntries.values()].flatMap(({ file, page }) => {
   const faq: unknown = page.metadata.faq;
@@ -133,7 +153,7 @@ const faqProblems = [...pageEntries.values()].flatMap(({ file, page }) => {
 });
 if (faqProblems.length) throw new Error(`Invalid page FAQ:\n${faqProblems.join('\n')}`);
 export function messages(locale: Locale): Messages {
-  return messageFiles[`./content/${locale}/messages.json`]!;
+  return validatedMessages[locale];
 }
 // A submenu without its labels in some language, or linking an unknown page, fails the build.
 const menuIssues = locales.flatMap((locale) => navMenuIssues(locale, messages(locale)));
@@ -141,15 +161,16 @@ if (menuIssues.length)
   throw new Error(`Header submenus are misconfigured:\n${menuIssues.join('\n')}`);
 /** A submenu's labels in one language; `navMenuIssues` has checked they all exist. */
 export function menuLabels(locale: Locale, menu: NavMenu) {
-  const navigation = messages(locale).navigation as { menus?: Record<string, unknown> };
-  return navigation.menus![menu.key] as {
-    label: string;
-    groups: Record<string, string>;
-    links?: Record<string, string>;
-  };
+  return messages(locale).navigation.menus![menu.key]!;
 }
 export function pageContent(locale: Locale, page: Exclude<PageKey, 'home'>): ContentPage {
   return pageEntries.get(`${locale}/${page}`)!.page;
+}
+export function pageSeoTitle(locale: Locale, page: PageKey): string {
+  if (page === 'home') return messages(locale).home.metadata.title || site.seo.defaultTitle;
+  const { metadata } = pageContent(locale, page);
+  const seoTitle = typeof metadata.seo?.title === 'string' ? metadata.seo.title.trim() : '';
+  return seoTitle || metadata.title.trim();
 }
 export function shouldIndex(page: PageKey) {
   return (

@@ -84,8 +84,13 @@ const isIndexed = !notFound && (indexable ?? shouldIndex(activePage));
 // otherwise the page's own title does.
 const navPages = (place: 'main' | 'support') =>
   pages.filter((item) => 'nav' in item && item.nav === place);
-const navLabel = (key: PageKey, labels: Partial<Record<string, string>>) =>
-  labels[key] ?? (key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title);
+const navLabel = (key: PageKey, labels: Partial<Record<string, string>>) => {
+  const label = Object.hasOwn(labels, key) ? labels[key] : undefined;
+  return (
+    (typeof label === 'string' ? label.trim() : '') ||
+    (key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title)
+  );
+};
 // Brand names for the configured social keys; they are the same in every language.
 const socialNames = { linkedin: 'LinkedIn', twitter: 'X' } satisfies Record<
   keyof typeof site.social,
@@ -124,7 +129,7 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
 ---
 
 <!doctype html>
-<html lang={locale} data-theme="light">
+<html lang={locale}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -356,17 +361,8 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
           {t.cookie.learnMore}
         </a>
       </p>
-      {/* Customize sits on the left but comes last in the DOM, right before the options it
-          reveals, so Tab moves from it straight into them. */}
+      {/* DOM order matches visual order: Customize, Reject all, Allow all, then expanded choices. */}
       <div class="cookie-actions">
-        <div class="cookie-decisions">
-          <button type="button" class="button outline small" data-consent-reject>
-            {t.cookie.rejectAll}
-          </button>
-          <button type="button" class="button outline small" data-consent-accept>
-            {t.cookie.acceptAll}
-          </button>
-        </div>
         <button
           type="button"
           class="button outline small cookie-customize"
@@ -375,7 +371,16 @@ const publicGaId = /^G-[A-Z0-9]+$/.test(import.meta.env.PUBLIC_GA_MEASUREMENT_ID
           aria-controls="cookie-category-choices"
         >
           {t.cookie.customize}
+          <Icon name="chevron-down" class="icon chevron" />
         </button>
+        <div class="cookie-decisions">
+          <button type="button" class="button outline small" data-consent-reject>
+            {t.cookie.rejectAll}
+          </button>
+          <button type="button" class="button outline small" data-consent-accept>
+            {t.cookie.acceptAll}
+          </button>
+        </div>
       </div>
       <div class="cookie-choices" id="cookie-category-choices" hidden>
         <div class="cookie-categories">

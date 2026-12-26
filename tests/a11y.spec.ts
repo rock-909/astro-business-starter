@@ -33,8 +33,8 @@ for (const [device, viewport] of Object.entries(viewports))
     test.describe(`${device}, ${theme} theme`, () => {
       test.use({ viewport, colorScheme: theme });
       test.beforeEach(async ({ page }) => {
-        // The stored choice the footer switcher would save; a first visit is light.
-        if (theme === 'dark') await page.addInitScript(() => localStorage.setItem('theme', 'dark'));
+        // The stored choice the footer switcher would save; a first visit follows the system.
+        await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
       });
       const at = async (page: Page, path: string) => {
         await page.goto(path);
@@ -113,14 +113,14 @@ for (const [device, viewport] of Object.entries(viewports))
               await expect(trigger).toHaveAttribute('aria-expanded', 'false');
             }
           }
-          if (site.locales.length < 2) continue;
+          const other = site.locales.find((code): boolean => code !== locale);
+          if (!other) continue;
           const trigger = banner
             .getByLabel(t.language.replace('{language}', site.localeTable[locale].name), {
               exact: true,
             })
             .filter({ visible: true });
           await trigger.click();
-          const other = site.locales.find((code) => code !== locale)!;
           await expect(
             page.getByRole('link', { name: site.localeTable[other].name, exact: true }),
           ).toBeVisible();
@@ -134,7 +134,11 @@ for (const [device, viewport] of Object.entries(viewports))
         for (const locale of site.locales) {
           const f = site.messages(locale).inquiry.form;
           await at(page, site.pathFor(locale, 'contact'));
-          await page.getByLabel(f.email, { exact: true }).fill('not-an-email');
+          const email = page.getByLabel(f.email, { exact: true });
+          await email.fill('not-an-email');
+          await email.blur();
+          await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
+          await expectAccessible(page, `${locale} inquiry blur error`);
           await page.getByRole('button', { name: f.submit, exact: true }).click();
           await expect(page.getByText(f.errors.fullName.required, { exact: true })).toBeVisible();
           await expect(page.getByText(f.errors.email.invalid, { exact: true })).toBeVisible();
@@ -143,6 +147,86 @@ for (const [device, viewport] of Object.entries(viewports))
       });
     });
 
+test('inquiry form toggles aria-describedby and clears error text on recovery', async ({
+  page,
+  site,
+}) => {
+  await page.goto(site.pathFor(site.locales[0], 'home'));
+  await rejectCookies(page, site);
+  for (const locale of site.locales) {
+    const f = site.messages(locale).inquiry.form;
+    await page.evaluate(() => sessionStorage.clear());
+    await page.goto(site.pathFor(locale, 'contact'));
+
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(`${f.message} (${f.optional})`, { exact: true });
+    const fullNameError = page.locator('#fullName-error');
+    const emailError = page.locator('#email-error');
+    const messageError = page.locator('#message-error');
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+
+    // Initial state: no error IDs bound in aria-describedby; message keeps its hint.
+    await expect(fullName).not.toHaveAttribute('aria-describedby');
+    await expect(email).not.toHaveAttribute('aria-describedby');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint');
+    await expect(fullNameError).toBeHidden();
+    await expect(fullNameError).toHaveText('');
+    await expect(emailError).toBeHidden();
+    await expect(emailError).toHaveText('');
+    await expect(messageError).toBeHidden();
+    await expect(messageError).toHaveText('');
+
+    // Trigger validation errors on all three fields.
+    await email.fill('not-an-email');
+    const maxMessageLength = Number(await message.getAttribute('maxlength'));
+    await message.evaluate((el) => el.removeAttribute('maxlength'));
+    await message.fill('x'.repeat(maxMessageLength + 1));
+    await submit.click();
+
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullName).toHaveAttribute('aria-describedby', 'fullName-error');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(email).toHaveAttribute('aria-describedby', 'email-error');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+
+    await expect(message).toHaveAttribute('aria-invalid', 'true');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint message-error');
+    await expect(messageError).toBeVisible();
+    await expect(messageError).toHaveText(f.errors.message.tooLong);
+
+    // Repeated invalid submission must not duplicate tokens in aria-describedby.
+    await submit.click();
+    await expect(fullName).toHaveAttribute('aria-describedby', 'fullName-error');
+    await expect(email).toHaveAttribute('aria-describedby', 'email-error');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint message-error');
+
+    // Recover fullName and message while keeping email invalid.
+    await fullName.fill('Jane Doe');
+    await message.fill('Valid inquiry message');
+    await submit.click();
+
+    await expect(fullName).not.toHaveAttribute('aria-invalid');
+    await expect(fullName).not.toHaveAttribute('aria-describedby');
+    await expect(fullNameError).toBeHidden();
+    await expect(fullNameError).toHaveText('');
+
+    await expect(message).not.toHaveAttribute('aria-invalid');
+    await expect(message).toHaveAttribute('aria-describedby', 'message-hint');
+    await expect(messageError).toBeHidden();
+    await expect(messageError).toHaveText('');
+
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(email).toHaveAttribute('aria-describedby', 'email-error');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+  }
+});
+
 // The check above is only worth something if it fails: a field that loses its label and
 // text that loses its contrast must both be reported.
 test('axe reports a field without a label and text without contrast', async ({ page, site }) => {
@@ -150,6 +234,7 @@ test('axe reports a field without a label and text without contrast', async ({ p
   const f = site.messages(locale).inquiry.form;
   await page.goto(site.pathFor(locale, 'contact'));
   await rejectCookies(page, site);
+  await page.evaluate(() => window.scrollTo(0, 0));
   expect(await violatedRules(page)).toEqual([]);
   const field = page.getByLabel(f.fullName, { exact: true });
   await field.evaluate((input) => {
@@ -164,4 +249,417 @@ test('axe reports a field without a label and text without contrast', async ({ p
   const rules = await violatedRules(page);
   expect(rules).toContain('label');
   expect(rules).toContain('color-contrast');
+});
+
+async function measureContrast(page: Page, fgColor: string, bgColor: string): Promise<number> {
+  return page.evaluate(
+    ([fg, bg]) => {
+      const toSrgb = (value: string): [number, number, number] => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext('2d')!;
+        ctx.fillStyle = value;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        return [r, g, b];
+      };
+      const luminance = ([r, g, b]: [number, number, number]) => {
+        const [rl, gl, bl] = [r, g, b].map((c) => {
+          const s = c / 255;
+          return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+      };
+      const l1 = luminance(toSrgb(fg));
+      const l2 = luminance(toSrgb(bg));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    },
+    [fgColor, bgColor],
+  );
+}
+
+for (const theme of themes) {
+  test.describe(`control borders and non-text contrast, ${theme} theme`, () => {
+    test.use({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
+    test.beforeEach(async ({ page }) => {
+      await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
+    });
+
+    test('--control-border meets >= 3:1 contrast on all surfaces and scales in prefers-contrast', async ({
+      page,
+      site,
+    }) => {
+      await page.goto(site.pathFor(site.locales[0], 'home'));
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+
+      const tokens = await page.evaluate(() => {
+        const s = getComputedStyle(document.documentElement);
+        return {
+          controlBorder: s.getPropertyValue('--control-border').trim(),
+          foreground: s.getPropertyValue('--foreground').trim(),
+          background: s.getPropertyValue('--background').trim(),
+          card: s.getPropertyValue('--card').trim(),
+          popover: s.getPropertyValue('--popover').trim(),
+          muted: s.getPropertyValue('--muted').trim(),
+        };
+      });
+
+      for (const surface of ['background', 'card', 'popover', 'muted'] as const) {
+        const ratio = await measureContrast(page, tokens.controlBorder, tokens[surface]);
+        expect(ratio, `${theme} --control-border vs --${surface}`).toBeGreaterThanOrEqual(3);
+      }
+
+      // Skip link renders a 2px --control-border border on focus.
+      const skipLink = page.locator('.skip-link');
+      await skipLink.focus();
+      const skipStyles = await skipLink.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return {
+          borderTopWidth: s.borderTopWidth,
+          borderTopStyle: s.borderTopStyle,
+          borderTopColor: s.borderTopColor,
+        };
+      });
+      expect(skipStyles.borderTopWidth).toBe('2px');
+      expect(skipStyles.borderTopStyle).toBe('solid');
+      const skipRatio = await measureContrast(page, skipStyles.borderTopColor, tokens.background);
+      expect(skipRatio, `${theme} .skip-link border vs --background`).toBeGreaterThanOrEqual(3);
+
+      // prefers-contrast: more maps --control-border to --foreground in both themes.
+      await page.emulateMedia({ contrast: 'more' });
+      const highContrast = await page.evaluate(() => {
+        const s = getComputedStyle(document.documentElement);
+        return {
+          controlBorder: s.getPropertyValue('--control-border').trim(),
+          foreground: s.getPropertyValue('--foreground').trim(),
+        };
+      });
+      const hcRatio = await measureContrast(page, highContrast.controlBorder, tokens.background);
+      const fgRatio = await measureContrast(page, highContrast.foreground, tokens.background);
+      expect(hcRatio).toBeCloseTo(fgRatio, 2);
+    });
+
+    test('outline buttons, cookie customize chevron, and theme switcher borders pass checks', async ({
+      page,
+      site,
+    }) => {
+      const locale = site.locales[0];
+      const { cookie } = site.messages(locale);
+      await page.goto(site.pathFor(locale, 'home'));
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+
+      // Cookie banner outline buttons meet >= 3:1 contrast against --popover.
+      const bannerBg = await page
+        .locator('.cookie-banner')
+        .evaluate((el) => getComputedStyle(el).backgroundColor);
+      const cookieOutlines = page.locator('.cookie-banner .button.outline');
+      const count = await cookieOutlines.count();
+      expect(count).toBeGreaterThanOrEqual(3);
+      for (let i = 0; i < count; i++) {
+        const btn = cookieOutlines.nth(i);
+        if (!(await btn.isVisible())) continue;
+        const borderColor = await btn.evaluate((el) => getComputedStyle(el).borderTopColor);
+        const ratio = await measureContrast(page, borderColor, bannerBg);
+        expect(ratio, `${theme} cookie .button.outline[${i}]`).toBeGreaterThanOrEqual(3);
+      }
+
+      // Expanded cookie-customize shows --foreground border and rotated chevron on desktop.
+      const customize = page.getByRole('button', { name: cookie.customize, exact: true });
+      const chevron = customize.locator('> .chevron');
+      await expect(chevron).toBeVisible();
+      await customize.click();
+      await expect(customize).toHaveAttribute('aria-expanded', 'true');
+      await expect(async () => {
+        const expanded = await customize.evaluate((el) => {
+          const btnStyle = getComputedStyle(el);
+          const rootStyle = getComputedStyle(document.documentElement);
+          const svg = el.querySelector('.chevron')!;
+          return {
+            borderColor: btnStyle.borderTopColor,
+            foreground: rootStyle.getPropertyValue('--foreground').trim(),
+            chevronRotate: getComputedStyle(svg).rotate,
+          };
+        });
+        const expandedRatio = await measureContrast(page, expanded.borderColor, bannerBg);
+        const fgRatio = await measureContrast(page, expanded.foreground, bannerBg);
+        expect(expandedRatio).toBeCloseTo(fgRatio, 2);
+        expect(expanded.chevronRotate).toBe('180deg');
+      }).toPass();
+
+      // Theme switcher uses real CSS borders, no ring box-shadow, and keeps 40x40 buttons.
+      const switcher = page.locator('.theme-switcher');
+      const switcherStyles = await switcher.evaluate((el) => {
+        const s = getComputedStyle(el);
+        const buttons = [...el.querySelectorAll('button')].map((b) => {
+          const bs = getComputedStyle(b);
+          const rect = b.getBoundingClientRect();
+          return {
+            pressed: b.getAttribute('aria-pressed'),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            borderWidth: bs.borderTopWidth,
+            borderStyle: bs.borderTopStyle,
+            borderColor: bs.borderTopColor,
+            boxShadow: bs.boxShadow,
+          };
+        });
+        return {
+          borderWidth: s.borderTopWidth,
+          borderStyle: s.borderTopStyle,
+          borderColor: s.borderTopColor,
+          boxShadow: s.boxShadow,
+          buttons,
+        };
+      });
+      expect(switcherStyles.borderWidth).toBe('1px');
+      expect(switcherStyles.borderStyle).toBe('solid');
+      expect(switcherStyles.boxShadow).toBe('none');
+      const bg = await page.evaluate(() =>
+        getComputedStyle(document.documentElement).getPropertyValue('--background').trim(),
+      );
+      expect(await measureContrast(page, switcherStyles.borderColor, bg)).toBeGreaterThanOrEqual(3);
+      for (const b of switcherStyles.buttons) {
+        expect(b.width).toBe(40);
+        expect(b.height).toBe(40);
+        expect(b.borderWidth).toBe('1px');
+        expect(b.borderStyle).toBe('solid');
+        if (b.pressed === 'true') {
+          expect(await measureContrast(page, b.borderColor, bg)).toBeGreaterThanOrEqual(3);
+        }
+      }
+
+      // /404 outline button meets >= 3:1 contrast on desktop and mobile.
+      const missing = `${site.pathFor(locale, 'home').replace(/\/$/, '')}/no-such-page`;
+      await page.goto(missing);
+      for (const vp of [
+        { width: 1280, height: 800 },
+        { width: 375, height: 812 },
+      ]) {
+        await page.setViewportSize(vp);
+        const outlineBtn = page.locator('.not-found-actions .button.outline').first();
+        await expect(outlineBtn).toBeVisible();
+        const borderColor = await outlineBtn.evaluate((el) => getComputedStyle(el).borderTopColor);
+        const ratio = await measureContrast(page, borderColor, bg);
+        expect(
+          ratio,
+          `${theme} /404 .button.outline at ${vp.width}x${vp.height}`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    });
+  });
+}
+
+test('forced-colors: active preserves theme switcher and expanded cookie-customize borders', async ({
+  page,
+  site,
+}) => {
+  const locale = site.locales[0];
+  const { cookie } = site.messages(locale);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.emulateMedia({ forcedColors: 'active' });
+  await page.goto(site.pathFor(locale, 'home'));
+
+  const switcher = page.locator('.theme-switcher');
+  const pressed = switcher.locator("button[aria-pressed='true']");
+  const customize = page.getByRole('button', { name: cookie.customize, exact: true });
+  await customize.click();
+  await expect(customize).toHaveAttribute('aria-expanded', 'true');
+
+  const styles = await page.evaluate(() => {
+    const sw = getComputedStyle(document.querySelector('.theme-switcher')!);
+    const active = getComputedStyle(
+      document.querySelector(".theme-switcher button[aria-pressed='true']")!,
+    );
+    const cust = getComputedStyle(
+      document.querySelector(".cookie-customize[aria-expanded='true']")!,
+    );
+    return {
+      switcherBorderWidth: sw.borderTopWidth,
+      switcherBorderStyle: sw.borderTopStyle,
+      switcherBorderColor: sw.borderTopColor,
+      activeBorderWidth: active.borderTopWidth,
+      activeBorderStyle: active.borderTopStyle,
+      activeBorderColor: active.borderTopColor,
+      activeBackground: active.backgroundColor,
+      activeColor: active.color,
+      customizeBorderWidth: cust.borderTopWidth,
+      customizeBorderStyle: cust.borderTopStyle,
+      customizeBorderColor: cust.borderTopColor,
+    };
+  });
+
+  expect(styles.switcherBorderWidth).toBe('1px');
+  expect(styles.switcherBorderStyle).toBe('solid');
+  expect(styles.activeBorderWidth).toBe('1px');
+  expect(styles.activeBorderStyle).toBe('solid');
+  expect(styles.activeBackground).not.toBe('rgba(0, 0, 0, 0)');
+  expect(styles.activeColor).not.toBe(styles.activeBackground);
+  expect(styles.customizeBorderWidth).toBe('1px');
+  expect(styles.customizeBorderStyle).toBe('solid');
+  await expect(pressed).toBeVisible();
+});
+
+for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+  test(`cookie-customize chevron expands and collapses cleanly (${reducedMotion})`, async ({
+    page,
+    site,
+  }) => {
+    const locale = site.locales[0];
+    const { cookie } = site.messages(locale);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.emulateMedia({ reducedMotion });
+    await page.goto(site.pathFor(locale, 'home'));
+
+    const customize = page.getByRole('button', { name: cookie.customize, exact: true });
+    const chevron = customize.locator('> .chevron');
+    await expect(chevron).toBeVisible();
+
+    const readState = () =>
+      customize.evaluate((el) => {
+        const svg = el.querySelector('.chevron')!;
+        const style = getComputedStyle(svg);
+        const btnRect = el.getBoundingClientRect();
+        return {
+          expanded: el.getAttribute('aria-expanded'),
+          rotate: style.rotate,
+          transitionDuration: style.transitionDuration,
+          width: Math.round(btnRect.width),
+          height: Math.round(btnRect.height),
+        };
+      });
+
+    const initial = await readState();
+    expect(initial.expanded).toBe('false');
+    expect(['none', '0deg']).toContain(initial.rotate);
+    const durationSec = Number.parseFloat(initial.transitionDuration);
+    if (reducedMotion === 'reduce') {
+      expect(durationSec).toBeLessThanOrEqual(0.0001);
+    } else {
+      expect(durationSec).toBeCloseTo(0.15, 3);
+    }
+
+    // Expand: pre-trigger -> settled 180deg without button size shift.
+    await customize.click();
+    await expect(customize).toHaveAttribute('aria-expanded', 'true');
+    await expect(async () => {
+      const state = await readState();
+      expect(state.rotate).toBe('180deg');
+      expect(state.width).toBe(initial.width);
+      expect(state.height).toBe(initial.height);
+    }).toPass();
+
+    // Collapse: expanded -> settled 0deg/none without button size shift.
+    await customize.click();
+    await expect(customize).toHaveAttribute('aria-expanded', 'false');
+    await expect(async () => {
+      const state = await readState();
+      expect(['none', '0deg']).toContain(state.rotate);
+      expect(state.width).toBe(initial.width);
+      expect(state.height).toBe(initial.height);
+    }).toPass();
+  });
+}
+test('inquiry form status banner shows focus-visible outline in default and forced-colors modes', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  await request.post(controlURL, { data: { reset: true } });
+  const locale = site.locales[0];
+  const f = site.messages(locale).inquiry.form;
+  await page.goto(site.pathFor(locale, 'contact'));
+  await rejectCookies(page, site);
+
+  await page.getByLabel(f.fullName, { exact: true }).fill('Keyboard Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('keyboard+focus@example.test');
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  await expect(submit).toBeEnabled();
+
+  // Trigger submission via keyboard so Chromium keeps keyboard focus-visible modality.
+  await submit.focus();
+  await page.keyboard.press('Enter');
+
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status).toContainText('INQ-');
+  await expect(status).toBeFocused();
+
+  const readFocusOutline = () =>
+    status.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+        outlineOffset: style.outlineOffset,
+      };
+    });
+
+  const defaultOutline = await readFocusOutline();
+  expect(defaultOutline.focusVisible).toBe(true);
+  expect(defaultOutline.outlineStyle).toBe('solid');
+  expect(parseFloat(defaultOutline.outlineWidth)).toBeGreaterThanOrEqual(2);
+  expect(defaultOutline.outlineOffset).toBe('2px');
+
+  await page.emulateMedia({ forcedColors: 'active' });
+  await status.evaluate((el) => {
+    (el as HTMLElement).blur();
+    (el as HTMLElement).focus();
+  });
+  await expect(status).toBeFocused();
+
+  const forcedColorsOutline = await readFocusOutline();
+  expect(forcedColorsOutline.focusVisible).toBe(true);
+  expect(forcedColorsOutline.outlineStyle).toBe('solid');
+  expect(forcedColorsOutline.outlineWidth).toBe('3px');
+});
+
+test('cookie banner DOM order matches visual order and forward Tab sequence on first visit and reopen', async ({
+  page,
+  site,
+}) => {
+  const locale = site.locales[0];
+  const { cookie } = site.messages(locale);
+  await page.goto(site.pathFor(locale, 'home'));
+  const banner = page.getByRole('region', { name: cookie.title });
+  await expect(banner).toBeVisible();
+  const customize = banner.getByRole('button', { name: cookie.customize, exact: true });
+  const reject = banner.getByRole('button', { name: cookie.rejectAll, exact: true });
+  const accept = banner.getByRole('button', { name: cookie.acceptAll, exact: true });
+
+  expect(await customize.evaluate((el) => getComputedStyle(el).order)).toBe('0');
+  const [cBox, rBox, aBox] = await Promise.all([
+    customize.boundingBox(),
+    reject.boundingBox(),
+    accept.boundingBox(),
+  ]);
+  expect(cBox!.x + cBox!.width).toBeLessThan(rBox!.x);
+  expect(rBox!.x + rBox!.width).toBeLessThan(aBox!.x);
+
+  // First visit: forward Tab moves Customize -> Reject all -> Allow all, and dismissal focuses #main-content.
+  await customize.focus();
+  await page.keyboard.press('Tab');
+  await expect(reject).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(accept).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeHidden();
+  await expect(page.locator('#main-content')).toBeFocused();
+
+  // Reopen from footer: Customize is focused first, forward Tab reaches Reject all and Allow all,
+  // and closing returns focus to the footer trigger.
+  const trigger = page.getByRole('button', { name: cookie.settings, exact: true });
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeVisible();
+  await expect(customize).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(reject).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(accept).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeHidden();
+  await expect(trigger).toBeFocused();
 });

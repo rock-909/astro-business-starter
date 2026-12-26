@@ -6,6 +6,7 @@ import { loadEnv } from 'vite';
 import { unstable_readConfig } from 'wrangler';
 import { parseFrontmatter, stripHtmlComments } from '../src/lib/frontmatter.ts';
 import { parseAllowedHosts } from '../src/lib/inquiry-hosts.ts';
+import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import { locales, navMenuIssues, pages } from '../src/site-routes.ts';
 
 const publicHostname = (host) =>
@@ -143,7 +144,7 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
       );
   }
   if (
-    /^[123]x0{20,}[A-Z]{2}$/.test(env.TURNSTILE_SECRET_KEY || '') ||
+    isTurnstileTestSecret(env.TURNSTILE_SECRET_KEY || '') ||
     /^[123]x0{12,}/.test(env.PUBLIC_TURNSTILE_SITE_KEY || '')
   )
     issues.push('Turnstile test keys are not production credentials');
@@ -223,6 +224,9 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
         continue;
       }
       const raw = read(file);
+      const { data, body } = parseFrontmatter(raw);
+      if (typeof data?.title !== 'string' || !data.title.trim())
+        issues.push(`${locale}/${key} metadata.title must contain nonblank text`);
       if (kind === 'legal') {
         if (
           /placeholder|to be completed|incomplete|por completar|incomplet[ao]|marcador de posición/i.test(
@@ -232,7 +236,6 @@ export function readinessIssues(env = process.env, data, root = new URL('../', i
           issues.push(`${locale}/${key} still contains template legal text`);
         continue;
       }
-      const { data, body } = parseFrontmatter(raw);
       for (const [path, value] of stringLeaves(data))
         if (templateCopy.test(value))
           issues.push(`${locale}/${key} metadata.${path} still contains template copy`);

@@ -24,13 +24,14 @@ npx playwright install chromium
 npm run verify
 ```
 
-`verify` 依次运行 ESLint、类型检查、测试构建、真实 workerd Action 测试和浏览器测试。只替换 Turnstile、Resend、Airtable、Upstash 与 GA 的外部边界，不替换应用 Action。**测试构建含公开 widget 测试配置，不得部署。**
+`verify` 依次运行格式检查、ESLint、类型检查、测试构建、真实 workerd Action 测试和浏览器测试。只替换 Turnstile、Resend、Airtable、Upstash 与 GA 的外部边界，不替换应用 Action。**测试构建含公开 widget 测试配置，不得部署。**
 
 已有 Chromium 时可指定 `CHROMIUM_PATH=/absolute/path/to/chromium npm run verify`。人名、邮箱、token 和 provider ID 都是合成测试数据。
 
 `build:test` 同时构建模板和 `tests/derived-site.mjs` 描述的派生站夹具（配置了联系方式、Logo、社交链接并改写了文案，去掉了西语、加了一个通用 About 页面和一个页头二级菜单，并对它单独运行 `astro check`），workerd 与浏览器测试对两份构建都运行；期望的页面、语言和文案从各自的 `src/site.ts` 与 messages 读取，所以派生站改文案、改页面、改语言不会让测试误报。浏览器测试使用本地 `127.0.0.1:4173`–`4176`（模板应用与控制服务、派生站应用与控制服务）；同一台机器并行运行多个工作副本时用 `TEST_PORT=<起始端口>` 整体移开。控制服务不进入应用构建。端口上已有服务时，本地默认直接报错而不复用，以免测到别的工作副本或旧构建；确认它服务当前构建后才可用 `PLAYWRIGHT_REUSE_EXISTING_SERVER=true` 复用。
 
 ```sh
+npm run format:check
 npm run lint
 npm run check
 npm run build:test
@@ -38,7 +39,7 @@ npm test
 npm run test:browser
 ```
 
-ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式只归 Prettier 管。代码格式由 Prettier 检查，不在 `verify` 内：`npm run format` 改写格式，`npm run format:check` 只检查；CI 在 `verify` 前运行后者。
+ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式只归 Prettier 管。`npm run format` 改写格式，`npm run format:check` 只检查（已包含在 `verify` 首位）。
 
 验证结果和明确未验证的范围见 [ACCEPTANCE.md](ACCEPTANCE.md)。
 
@@ -70,7 +71,7 @@ ESLint（`eslint.config.mjs`）只查可能的缺陷，不允许警告；格式�
 - **写一篇文章（Articles 与 RSS）**：在 `src/content/articles/<语言>/<slug>.md`（或 `.mdx`）新增文章，frontmatter 包含 `title`、`description`、`publishDate`、`author`，可选 `updatedAt`、`draft`（默认 `false`）、`tags` 和 `image`（字符串或 `{ src, alt }`，`src` 与正文图片一样只允许 `http(s)://` 或以 `/` 开头的站内根相对路径）。模板自带的 `welcome.md` 默认 `draft: true`，不会进入公开列表、sitemap、`llms.txt` 或 `/rss.xml`；发布真实文章时新增自己的 slug 文件并保持 `draft: false`，不发文章时保持全部草稿或删除示例即可。
 - **加页头二级菜单**：在 `src/site-routes.ts` 的 `navMenus` 里写分组和链接（已登记的页面，或新标签页打开的 https 外链），每种语言在 `messages.json` 的 `navigation.menus` 下写菜单名、分组名和外链文字；注释里有完整示例。宽屏是整宽面板，手机在抽屉里折叠展开。缺文字或链到没登记的页面时构建失败，`npm run readiness` 也会列出。
 - **去掉一种语言**（如西语）：删掉 `src/site-routes.ts` 里 `localeTable` 的 `es` 那一行，移走 `src/content/es/`、`src/content/pages/es/` 和 `src/content/articles/es/`，再从 `src/site-data.json` 的 `readiness.legalReviewed` 删掉 `es`（留着会被配置校验拒绝）。只剩一种语言时不显示语言切换，hreflang、og:locale 和 sitemap 只列剩下的语言，旧的 `/es/...` 网址返回 404。
-- **增加一种语言**：在 `localeTable` 加一行（`name` 是语言自己的名字，语言菜单里显示它；`ogLocale`），把 `src/content/en/messages.json`、`src/content/pages/en/`（以及若使用文章功能则含 `src/content/articles/en/`）复制到对应的 `<代码>` 目录并全部翻译，在 `legalReviewed` 加上这个语言。它的网址在 `/<代码>` 下。第一个语言是默认语言，不加前缀；文案类型以英文 `messages.json` 为准，如果去掉英语，要把 `src/site.ts` 里 `Messages` 的类型来源改成新的默认语言。
+- **增加一种语言**：在 `localeTable` 加一行（`name` 是语言自己的名字，语言菜单里显示它；`ogLocale`），把 `src/content/en/messages.json`、`src/content/pages/en/`（以及若使用文章功能则含 `src/content/articles/en/`）复制到对应的 `<代码>` 目录并全部翻译，在 `legalReviewed` 加上这个语言。它的网址在 `/<代码>` 下。第一个语言是默认语言，不加前缀；每种启用语言的 `messages.json` 都按 `src/site-schema.ts` 中的 `messagesSchema` 校验，去掉英语无需修改 `src/site.ts`。
 - **已有派生站迁移（从旧 `.ts` 页面到 Content Collections，不覆盖派生正文）**：
   1. 保留现有 `src/content/<语言>/messages.json` 与 `src/site-data.json`，不要用模板的 `src/content/pages/` 或 `messages.json` 覆盖自己已经改写好的文案与正文。
   2. 在每种已登记语言的 `src/content/<语言>/messages.json` 中**增量合并**新增的顶层 `articles` 字段（`title`、`description`、`readMore`、`backToArticles`、`publishedOn`、`updatedOn`、`byAuthor`、`rssFeed`、`empty`，结构见模板 `src/content/en/messages.json` 与 `src/content/es/messages.json`），并把非英文语言翻译为对应语言；即使站点发布零篇文章，`/articles` 与 `/<语言>/articles` 列表页仍会读取这些字段，缺少会导致 `npm run check` / `npm run build` 或语言键一致性测试失败。

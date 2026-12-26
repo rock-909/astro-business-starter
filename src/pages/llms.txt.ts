@@ -1,7 +1,6 @@
 import { getCollection } from 'astro:content';
-import { site, pages, locales, localeTable, canonical, messages } from '../site';
+import { site, pages, locales, localeTable, canonical, messages, pageSeoTitle } from '../site';
 import { articleCanonical, articleIndexCanonical, getPublishedArticles } from '../lib/articles';
-
 export const prerender = true;
 
 export async function GET() {
@@ -13,14 +12,13 @@ export async function GET() {
   for (const locale of locales) {
     lines.push(`## ${localeTable[locale].name}`, '');
     for (const page of pages.filter((page) => page.sitemap)) {
-      const content =
+      const description =
         page.key === 'home'
-          ? {
-              title: messages(locale).home.metadata.title || site.seo.defaultTitle,
-              description: messages(locale).home.metadata.description,
-            }
-          : pageEntries.get(`${locale}/${page.key}`)!.seo;
-      lines.push(`- [${content.title}](${canonical(locale, page.key)}): ${content.description}`);
+          ? messages(locale).home.metadata.description
+          : pageEntries.get(`${locale}/${page.key}`)!.seo.description;
+      lines.push(
+        `- [${pageSeoTitle(locale, page.key)}](${canonical(locale, page.key)}): ${description}`,
+      );
     }
     const localeArticles = publishedArticles.filter((item) => item.locale === locale);
     if (localeArticles.length > 0) {

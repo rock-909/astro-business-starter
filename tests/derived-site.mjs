@@ -10,7 +10,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,14 +17,11 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import { stringify as stringifyYaml } from 'yaml';
-import { localeTable, pages } from '../src/site-routes.ts';
+import ts from 'typescript';
 
 export const derivedRoot = 'dist/derived-site';
-// The language the fixture removes; its content directory is not copied at all.
-const removedLocale = 'es';
-const keptLocales = Object.keys(localeTable).filter((locale) => locale !== removedLocale);
 
-const identity = {
+const createIdentity = (keptLocales) => ({
   name: 'Northwind Valves',
   description: 'Industrial valve supplier for water utilities',
   contact: {
@@ -56,7 +52,7 @@ const identity = {
     defaultTitle: 'Northwind Valves',
     defaultDescription: 'Gate, ball and check valves for water utilities.',
   },
-};
+});
 const logo =
   '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" rx="6" fill="#123"/><text x="12" y="26" fill="#fff" font-family="sans-serif" font-size="16">Northwind</text></svg>\n';
 const favicon =
@@ -105,10 +101,117 @@ const aboutPage = {
   content:
     '## Our workshop\n\nNorthwind Valves has machined valves in Leeds since 2004.\n\n## Where we ship\n\nWater utilities across the UK. [Ask for a quote](/contact).',
 };
-// Edits src/site-routes.ts the way an owner would, failing loudly if the registry moved.
-const replaceOnce = (text, pattern, replacement) => {
-  if (!pattern.test(text)) throw new Error(`Derived fixture cannot find ${pattern} in site-routes`);
-  return text.replace(pattern, replacement);
+// Unwraps `as const`, `satisfies ...`, and parenthesised initialisers in site-routes.ts.
+const unwrapExpression = (node) => {
+  let current = node;
+  while (
+    current &&
+    (ts.isAsExpression(current) ||
+      ts.isSatisfiesExpression(current) ||
+      ts.isParenthesizedExpression(current))
+  )
+    current = current.expression;
+  return current;
+};
+const findExportedInitializer = (sourceFile, name) => {
+  for (const statement of sourceFile.statements) {
+    if (
+      !ts.isVariableStatement(statement) ||
+      !statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+    )
+      continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (ts.isIdentifier(declaration.name) && declaration.name.text === name) {
+        const initializer = unwrapExpression(declaration.initializer);
+        if (initializer) return initializer;
+      }
+    }
+  }
+  throw new Error(`Derived fixture cannot find exported ${name} in site-routes`);
+};
+const propertyNameText = (name) =>
+  ts.isIdentifier(name) ||
+  ts.isStringLiteral(name) ||
+  ts.isNumericLiteral(name) ||
+  ts.isNoSubstitutionTemplateLiteral(name)
+    ? name.text
+    : null;
+const objectStringProperty = (objectLiteral, keyName) => {
+  for (const prop of objectLiteral.properties) {
+    if (!ts.isPropertyAssignment(prop) || propertyNameText(prop.name) !== keyName) continue;
+    const value = unwrapExpression(prop.initializer);
+    if (value && (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)))
+      return value.text;
+  }
+  return null;
+};
+const appendArrayElement = (sourceFile, arrayLiteral, itemText) => {
+  if (arrayLiteral.elements.length === 0)
+    return {
+      start: arrayLiteral.getStart(sourceFile),
+      end: arrayLiteral.getEnd(),
+      text: `[${itemText}]`,
+    };
+  if (arrayLiteral.elements.hasTrailingComma) {
+    const closeBracket = arrayLiteral.getEnd() - 1;
+    return { start: closeBracket, end: closeBracket, text: `\n  ${itemText},\n` };
+  }
+  const lastEnd = arrayLiteral.elements[arrayLiteral.elements.length - 1].getEnd();
+  return { start: lastEnd, end: lastEnd, text: `, ${itemText}` };
+};
+const removeObjectProperty = (text, prop) => {
+  const comma = text.slice(prop.getEnd()).match(/^\s*,/);
+  return {
+    start: prop.getFullStart(),
+    end: prop.getEnd() + (comma ? comma[0].length : 0),
+    text: '',
+  };
+};
+const applyEdits = (text, edits) =>
+  [...edits]
+    .sort((a, b) => b.start - a.start)
+    .reduce(
+      (result, edit) => result.slice(0, edit.start) + edit.text + result.slice(edit.end),
+      text,
+    );
+// When the derived copy drops the locale that `src/site.ts` imports for `Messages` (for example,
+// an `es, en` bilingual site keeping the default `en` type import), point the copy at a kept locale.
+const rewriteRemovedLocaleImports = (filePath, removedLocale, fallbackLocale) => {
+  if (!existsSync(filePath)) return;
+  const text = readFileSync(filePath, 'utf8');
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const removedSpecifier = `./content/${removedLocale}/messages.json`;
+  const replacementSpecifier = `./content/${fallbackLocale}/messages.json`;
+  const edits = [];
+  for (const statement of sourceFile.statements) {
+    if (
+      (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) &&
+      statement.moduleSpecifier &&
+      ts.isStringLiteral(statement.moduleSpecifier) &&
+      statement.moduleSpecifier.text === removedSpecifier
+    ) {
+      const start = statement.moduleSpecifier.getStart(sourceFile);
+      const end = statement.moduleSpecifier.getEnd();
+      const quote = text[start] === '"' ? '"' : "'";
+      edits.push({ start, end, text: `${quote}${replacementSpecifier}${quote}` });
+    }
+  }
+  if (edits.length > 0) writeFileSync(filePath, applyEdits(text, edits));
+};
+const normalizePagePath = (path) => (path.length > 1 ? path.replace(/\/+$/, '') : path);
+const pickMenuKey = (existingKeys, preferred) => {
+  if (!existingKeys.has(preferred)) return preferred;
+  const base = `fixture-${preferred}`;
+  if (!existingKeys.has(base)) return base;
+  let suffix = 2;
+  while (existingKeys.has(`${base}-${suffix}`)) suffix += 1;
+  return `${base}-${suffix}`;
 };
 // One header submenu with two groups: registered pages and an external catalogue link.
 export const derivedMenu = {
@@ -159,8 +262,85 @@ const markdownPage = (metadata, content) =>
 // Recreates the fixture source tree from the current checkout; its build lands in
 // `${derivedRoot}/dist`.
 export function writeDerivedSite(repo = '.') {
+  const sourceRoutes = resolve(repo, 'src/site-routes.ts');
+  const registry = readFileSync(sourceRoutes, 'utf8');
+  const sourceFile = ts.createSourceFile(
+    sourceRoutes,
+    registry,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const localeTableNode = findExportedInitializer(sourceFile, 'localeTable');
+  if (!ts.isObjectLiteralExpression(localeTableNode))
+    throw new Error('Derived fixture expects localeTable in site-routes to be an object literal');
+  const localeEntries = localeTableNode.properties
+    .filter(ts.isPropertyAssignment)
+    .map((node) => ({ key: propertyNameText(node.name), node }))
+    .filter((entry) => entry.key !== null);
+  if (localeEntries.length === 0)
+    throw new Error('Derived fixture expects at least one locale in site-routes localeTable');
+  const pagesNode = findExportedInitializer(sourceFile, 'pages');
+  if (!ts.isArrayLiteralExpression(pagesNode))
+    throw new Error('Derived fixture expects pages in site-routes to be an array literal');
+  const navMenusNode = findExportedInitializer(sourceFile, 'navMenus');
+  if (!ts.isArrayLiteralExpression(navMenusNode))
+    throw new Error('Derived fixture expects navMenus in site-routes to be an array literal');
+
+  // Drop the last non-default locale when multiple languages are configured; keep the sole
+  // language untouched on single-language derived sites.
+  const removedEntry = localeEntries.length > 1 ? localeEntries.at(-1) : null;
+  const removedLocale = removedEntry?.key ?? null;
+  const keptLocales = (removedEntry ? localeEntries.slice(0, -1) : localeEntries).map(
+    ({ key }) => key,
+  );
+  const existingPages = pagesNode.elements
+    .filter(ts.isObjectLiteralExpression)
+    .map((element) => ({
+      key: objectStringProperty(element, 'key'),
+      path: objectStringProperty(element, 'path'),
+    }))
+    .filter((entry) => entry.key !== null || entry.path !== null);
+  const existingAboutPage =
+    existingPages.find((page) => page.key === 'about') ??
+    existingPages.find((page) => page.path !== null && normalizePagePath(page.path) === '/about');
+  const aboutPageKey = existingAboutPage?.key ?? 'about';
+  const existingMenuKeys = new Set(
+    navMenusNode.elements
+      .filter(ts.isObjectLiteralExpression)
+      .map((element) => objectStringProperty(element, 'key'))
+      .filter((key) => key !== null),
+  );
+  const fixtureMenu = {
+    ...derivedMenu,
+    key: pickMenuKey(existingMenuKeys, derivedMenu.key),
+    groups: derivedMenu.groups.map((group) => ({
+      ...group,
+      links: group.links.map((link) =>
+        'page' in link && link.page === 'about' ? { ...link, page: aboutPageKey } : link,
+      ),
+    })),
+  };
+
+  const edits = [];
+  if (removedEntry) edits.push(removeObjectProperty(registry, removedEntry.node));
+  if (!existingAboutPage)
+    edits.push(
+      appendArrayElement(
+        sourceFile,
+        pagesNode,
+        "{ key: 'about', path: '/about', kind: 'content', nav: 'main', sitemap: true }",
+      ),
+    );
+  edits.push(appendArrayElement(sourceFile, navMenusNode, JSON.stringify(fixtureMenu)));
+
   const root = resolve(repo, derivedRoot);
   rmSync(root, { recursive: true, force: true });
+  const removedContentDir = removedLocale ? resolve(repo, 'src/content', removedLocale) : null;
+  const removedPagesDir = removedLocale ? resolve(repo, 'src/content/pages', removedLocale) : null;
+  const removedArticlesDir = removedLocale
+    ? resolve(repo, 'src/content/articles', removedLocale)
+    : null;
   for (const name of [
     'src',
     'public',
@@ -172,36 +352,26 @@ export function writeDerivedSite(repo = '.') {
     cpSync(resolve(repo, name), join(root, name), {
       recursive: true,
       filter: (source) =>
-        source !== resolve(repo, 'src/content', removedLocale) &&
-        source !== resolve(repo, 'src/content/pages', removedLocale) &&
-        source !== resolve(repo, 'src/content/articles', removedLocale) &&
+        source !== removedContentDir &&
+        source !== removedPagesDir &&
+        source !== removedArticlesDir &&
         (name !== 'public' ||
           !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
     });
-  const routes = join(root, 'src/site-routes.ts');
-  let registry = readFileSync(routes, 'utf8');
-  if (removedLocale in localeTable)
-    registry = replaceOnce(registry, new RegExp(`^ *${removedLocale}: \\{.*\\},\\n`, 'm'), '');
-  if (!pages.some(({ key }) => key === 'about'))
-    registry = replaceOnce(
-      registry,
-      /^( *\{ key: 'contact'.*\n)/m,
-      `$1  { key: 'about', path: '/about', kind: 'content', nav: 'main', sitemap: true },\n`,
-    );
-  registry = replaceOnce(
-    registry,
-    /^export const navMenus: readonly NavMenu\[\] = \[\];$/m,
-    `export const navMenus: readonly NavMenu[] = [${JSON.stringify(derivedMenu)}];`,
-  );
-  writeFileSync(routes, registry);
-  for (const locale of keptLocales) {
-    const file = join(root, `src/content/pages/${locale}/about.md`);
-    const mdxFile = join(root, `src/content/pages/${locale}/about.mdx`);
-    if (!existsSync(file) && !existsSync(mdxFile)) {
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, markdownPage(aboutPage.metadata, aboutPage.content));
+  writeFileSync(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
+  if (removedLocale)
+    rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
+  if (!existingAboutPage) {
+    for (const locale of keptLocales) {
+      const file = join(root, `src/content/pages/${locale}/${aboutPageKey}.md`);
+      const mdxFile = join(root, `src/content/pages/${locale}/${aboutPageKey}.mdx`);
+      if (!existsSync(file) && !existsSync(mdxFile)) {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, markdownPage(aboutPage.metadata, aboutPage.content));
+      }
     }
   }
+  const identity = createIdentity(keptLocales);
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
   symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
   writeFileSync(join(root, 'src/site-data.json'), JSON.stringify(identity, null, 2));
@@ -214,29 +384,39 @@ export function writeDerivedSite(repo = '.') {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, bytes);
   }
-  for (const locale of readdirSync(join(root, 'src/content')).filter((name) => name in copy)) {
+  for (const locale of keptLocales) {
     const file = join(root, `src/content/${locale}/messages.json`);
     const messages = JSON.parse(readFileSync(file, 'utf8'));
-    for (const [path, value] of Object.entries(copy[locale].messages))
-      setPath(messages, path, value);
-    messages.navigation.menus = { [derivedMenu.key]: menuLabels };
+    if (locale in copy) {
+      for (const [path, value] of Object.entries(copy[locale].messages))
+        setPath(messages, path, value);
+    }
+    const existingMenus =
+      messages.navigation.menus && typeof messages.navigation.menus === 'object'
+        ? messages.navigation.menus
+        : {};
+    messages.navigation.menus = { ...existingMenus, [fixtureMenu.key]: menuLabels };
     writeFileSync(file, JSON.stringify(messages, null, 2));
-    for (const [page, title] of Object.entries(copy[locale].pages)) {
-      for (const ext of ['md', 'mdx']) {
-        rmSync(join(root, `src/content/pages/${locale}/${page}.${ext}`), { force: true });
+    if (locale in copy) {
+      for (const [page, title] of Object.entries(copy[locale].pages)) {
+        for (const ext of ['md', 'mdx']) {
+          rmSync(join(root, `src/content/pages/${locale}/${page}.${ext}`), { force: true });
+        }
+        const pageFile = join(root, `src/content/pages/${locale}/${page}.md`);
+        mkdirSync(dirname(pageFile), { recursive: true });
+        writeFileSync(
+          pageFile,
+          markdownPage(
+            {
+              title,
+              description: `${identity.name} ${page} page.`,
+              updatedAt: '2026-10-01',
+              seo: { title, description: `${title} — ${identity.name}` },
+            },
+            `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
+          ),
+        );
       }
-      writeFileSync(
-        join(root, `src/content/pages/${locale}/${page}.md`),
-        markdownPage(
-          {
-            title,
-            description: `${identity.name} ${page} page.`,
-            updatedAt: '2026-10-01',
-            seo: { title, description: `${title} — ${identity.name}` },
-          },
-          `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
-        ),
-      );
     }
   }
   // Publish a frozen derived-site article with a custom slug while template drafts stay unpublished.
