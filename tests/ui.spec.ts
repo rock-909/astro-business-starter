@@ -871,22 +871,27 @@ test('current-page navigation indicators use non-color cues across themes, hover
     const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
     await trigger.click();
     await expect(panel).toBeVisible();
-    const activeSubLink = panel
+    const activeSubLinks = await panel
       .locator(`.nav-sub-link[aria-current="page"][href="${expectedHref}"]`)
-      .first();
-    const activeSubText = activeSubLink.locator('> span:first-child');
-    await expect(activeSubLink).toBeVisible();
-    const subResting = await desktopStyle(activeSubText);
-    expect(subResting.decorationLine, 'desktop submenu active underline').toBe('underline');
-    expect(subResting.decorationThickness, 'desktop submenu active thickness').toBe('2px');
-    expect(await activeSubLink.evaluate((el) => Number(getComputedStyle(el).fontWeight))).toBe(600);
-    await activeSubLink.hover();
-    await settled(page);
-    const subHovered = await desktopStyle(activeSubText);
-    expect(subHovered.decorationLine, 'desktop submenu active underline on hover').toBe(
-      'underline',
-    );
-    expect(subHovered.decorationThickness).toBe('2px');
+      .all();
+    expect(activeSubLinks.length, 'desktop submenu active link count').toBeGreaterThan(0);
+    for (const activeSubLink of activeSubLinks) {
+      const activeSubText = activeSubLink.locator('> span:first-child');
+      await expect(activeSubLink).toBeVisible();
+      const subResting = await desktopStyle(activeSubText);
+      expect(subResting.decorationLine, 'desktop submenu active underline').toBe('underline');
+      expect(subResting.decorationThickness, 'desktop submenu active thickness').toBe('2px');
+      expect(await activeSubLink.evaluate((el) => Number(getComputedStyle(el).fontWeight))).toBe(
+        600,
+      );
+      await activeSubLink.hover();
+      await settled(page);
+      const subHovered = await desktopStyle(activeSubText);
+      expect(subHovered.decorationLine, 'desktop submenu active underline on hover').toBe(
+        'underline',
+      );
+      expect(subHovered.decorationThickness).toBe('2px');
+    }
   }
 
   // Mobile drawer (light & dark themes) and touch target height.
@@ -947,15 +952,18 @@ test('current-page navigation indicators use non-color cues across themes, hover
       has: page.getByText(labels.label, { exact: true }),
     });
     await section.locator(':scope > summary').click();
-    const activeMobileSub = section
+    const activeMobileSubs = await section
       .locator(`.mobile-sub-link[aria-current="page"][href="${expectedHref}"]`)
-      .first();
-    await expect(activeMobileSub).toBeVisible();
-    const subMobileStyle = await mobileStyle(activeMobileSub);
-    expect(subMobileStyle.borderLeftStyle, 'mobile submenu active border style').toBe('solid');
-    expect(subMobileStyle.borderLeftWidth, 'mobile submenu active border width').toBe('3px');
-    expect(subMobileStyle.fontWeight, 'mobile submenu active weight').toBe(600);
-    expect((await activeMobileSub.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      .all();
+    expect(activeMobileSubs.length, 'mobile submenu active link count').toBeGreaterThan(0);
+    for (const activeMobileSub of activeMobileSubs) {
+      await expect(activeMobileSub).toBeVisible();
+      const subMobileStyle = await mobileStyle(activeMobileSub);
+      expect(subMobileStyle.borderLeftStyle, 'mobile submenu active border style').toBe('solid');
+      expect(subMobileStyle.borderLeftWidth, 'mobile submenu active border width').toBe('3px');
+      expect(subMobileStyle.fontWeight, 'mobile submenu active weight').toBe(600);
+      expect((await activeMobileSub.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
     await page.keyboard.press('Escape');
   }
 
