@@ -983,29 +983,42 @@ test('browser tests refuse a server already on their port instead of testing it'
 });
 
 test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es locales, and single-language sites', async (suite) => {
-  const frozenMessages = (menus = {}) => ({
-    cookie: { rejectAll: 'Reject all' },
-    'structured-data': { website: { description: 'Frozen site' } },
-    navigation: {
+  // Deep-clone the active default locale's dictionary only for untested required message fields
+  // (keeping compatibility with full-schema message validation), while overriding all tested
+  // navigation, home, cookie, structured-data, and inquiry fields with independent frozen values.
+  const baseMessages = JSON.parse(
+    readFileSync(new URL(`../src/content/${locales[0]}/messages.json`, import.meta.url), 'utf8'),
+  );
+  const frozenMessages = (menus = {}) => {
+    const copy = structuredClone(baseMessages);
+    delete copy.navigation.menus;
+    copy.cookie = { ...copy.cookie, rejectAll: 'Reject all' };
+    copy['structured-data'] = { website: { description: 'Frozen site' } };
+    copy.navigation = {
+      ...copy.navigation,
       home: 'Home',
       contactSales: 'Start an inquiry',
       language: 'Languages',
       siteDescription: 'Frozen site',
       ...(Object.keys(menus).length > 0 ? { menus } : {}),
-    },
-    home: {
+    };
+    copy.home = {
+      ...copy.home,
       metadata: { title: 'Frozen home', description: 'Frozen home description' },
       title: 'Frozen home',
       description: 'Frozen home description',
-    },
-    inquiry: {
+    };
+    copy.inquiry = {
+      ...copy.inquiry,
       form: {
+        ...copy.inquiry.form,
         fullName: 'Full name',
         submit: 'Send inquiry',
         statusPrefix: { success: 'Done:', error: 'Error:' },
       },
-    },
-  });
+    };
+    return copy;
+  };
 
   const frozenSiteRoutes = ({
     localeTableCode,
@@ -1110,15 +1123,23 @@ export function unlocalizedPath(pathname: string): string {
     exportNavMenus = true,
     menusByLocale = {},
     typeSourceLocale = siteLocales[0] ?? 'en',
+    ensureTypeSourceImport = false,
   }) => {
     const dir = mkdtempSync(join(tmpdir(), 'astro-derived-unit-'));
     mkdirSync(join(dir, 'src'), { recursive: true });
     mkdirSync(join(dir, 'public'), { recursive: true });
     mkdirSync(join(dir, 'scripts'), { recursive: true });
-    const siteTs = readFileSync(resolve('src/site.ts'), 'utf8').replace(
-      /^import type defaultMessages from '\.\/content\/[^']+\/messages\.json';$/m,
-      `import type defaultMessages from './content/${typeSourceLocale}/messages.json';`,
-    );
+    const sourceSiteTs = readFileSync(resolve('src/site.ts'), 'utf8');
+    const typeImportPattern =
+      /^import type defaultMessages from ['"]\.\/content\/[^'"]+\/messages\.json['"];$/m;
+    const siteTs = typeImportPattern.test(sourceSiteTs)
+      ? sourceSiteTs.replace(
+          typeImportPattern,
+          `import type defaultMessages from './content/${typeSourceLocale}/messages.json';`,
+        )
+      : ensureTypeSourceImport
+        ? `import type _fixtureMessagesType from './content/${typeSourceLocale}/messages.json';\n${sourceSiteTs}`
+        : sourceSiteTs;
     writeFileSync(join(dir, 'src/site.ts'), siteTs);
     cpSync(resolve('src/site-schema.ts'), join(dir, 'src/site-schema.ts'));
     writeFileSync(
@@ -1266,6 +1287,7 @@ export function unlocalizedPath(pathname: string): string {
   en: { name: 'English', ogLocale: 'en_US' },
 }`,
         typeSourceLocale: 'en',
+        ensureTypeSourceImport: true,
       });
       try {
         const derived = writeDerivedSite(dir);
