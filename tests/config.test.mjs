@@ -30,6 +30,7 @@ import { startHarness } from './harness.mjs';
 import {
   appendSiteRoutePages,
   derivedRoot,
+  listSiteRoutePages,
   minimalPng,
   writeDerivedSite,
 } from './derived-site.mjs';
@@ -2210,12 +2211,58 @@ test('custom footer navigation and support labels are preserved, fall back when 
 
     const routesPath = join(fixture, 'src/site-routes.ts');
     const routesSource = readFileSync(routesPath, 'utf8');
+    const existingPages = listSiteRoutePages(routesSource, routesPath);
+    const existingKeys = new Set(existingPages.map((page) => page.key).filter(Boolean));
+    const normalizeRoutePath = (path) =>
+      (path.length > 1 ? path.replace(/\/+$/, '') : path).toLowerCase();
+    const existingPaths = new Set(
+      existingPages
+        .map((page) => (page.path ? normalizeRoutePath(page.path) : null))
+        .filter(Boolean),
+    );
+    const pickUniqueKey = (preferred) => {
+      let candidate = preferred;
+      let suffix = 2;
+      while (existingKeys.has(candidate)) {
+        candidate = `${preferred}-${suffix}`;
+        suffix += 1;
+      }
+      existingKeys.add(candidate);
+      return candidate;
+    };
+    const pickUniquePath = (preferred) => {
+      let candidate = preferred;
+      let suffix = 2;
+      while (existingPaths.has(normalizeRoutePath(candidate))) {
+        candidate = `${preferred}-${suffix}`;
+        suffix += 1;
+      }
+      existingPaths.add(normalizeRoutePath(candidate));
+      return candidate;
+    };
+    const prototypeKeyCandidates = [
+      'constructor',
+      'toString',
+      'valueOf',
+      'hasOwnProperty',
+      'isPrototypeOf',
+      'propertyIsEnumerable',
+      'toLocaleString',
+    ];
+    const mainKey = pickUniqueKey('fixture-main');
+    const mainPath = pickUniquePath('/fixture-main');
+    const protoKey = prototypeKeyCandidates.find((key) => !existingKeys.has(key));
+    assert.ok(protoKey, 'at least one Object.prototype key is available for footer fixture');
+    existingKeys.add(protoKey);
+    const protoPath = pickUniquePath(`/fixture-${protoKey.toLowerCase()}`);
+    const supportKey = pickUniqueKey('fixture-support');
+    const supportPath = pickUniquePath('/fixture-support');
     const updatedRoutes = appendSiteRoutePages(
       routesSource,
       [
-        "{ key: 'fixture-main', path: '/fixture-main', kind: 'content', nav: 'main', sitemap: true }",
-        "{ key: 'constructor', path: '/constructor', kind: 'content', nav: 'main', sitemap: true }",
-        "{ key: 'fixture-support', path: '/fixture-support', kind: 'content', nav: 'support', sitemap: false }",
+        `{ key: ${JSON.stringify(mainKey)}, path: ${JSON.stringify(mainPath)}, kind: 'content', nav: 'main', sitemap: true }`,
+        `{ key: ${JSON.stringify(protoKey)}, path: ${JSON.stringify(protoPath)}, kind: 'content', nav: 'main', sitemap: true }`,
+        `{ key: ${JSON.stringify(supportKey)}, path: ${JSON.stringify(supportPath)}, kind: 'content', nav: 'support', sitemap: false }`,
       ],
       routesPath,
     );
@@ -2223,9 +2270,9 @@ test('custom footer navigation and support labels are preserved, fall back when 
 
     const fixtureLocales = contentLocales(fixture);
     const customPages = {
-      'fixture-main': { title: 'Our workshop', label: 'About us' },
-      constructor: { title: 'Construction Services', label: 'Builders' },
-      'fixture-support': { title: 'Shipping & Delivery', label: 'Shipping' },
+      [mainKey]: { title: 'Our workshop', label: 'About us' },
+      [protoKey]: { title: 'Construction Services', label: 'Builders' },
+      [supportKey]: { title: 'Shipping & Delivery', label: 'Shipping' },
     };
     const localeTitle = (locale, key) => `${customPages[key].title} (${locale})`;
     for (const locale of fixtureLocales) {
@@ -2279,9 +2326,9 @@ test('custom footer navigation and support labels are preserved, fall back when 
     for (const locale of fixtureLocales) {
       const msgFile = join(fixture, `src/content/${locale}/messages.json`);
       const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-      msgs.footer.sections.navigation['fixture-main'] = customPages['fixture-main'].label;
-      msgs.footer.sections.navigation.constructor = customPages.constructor.label;
-      msgs.footer.sections.support['fixture-support'] = customPages['fixture-support'].label;
+      msgs.footer.sections.navigation[mainKey] = customPages[mainKey].label;
+      msgs.footer.sections.navigation[protoKey] = customPages[protoKey].label;
+      msgs.footer.sections.support[supportKey] = customPages[supportKey].label;
       writeFileSync(msgFile, JSON.stringify(msgs));
     }
     buildFixture();
@@ -2290,18 +2337,18 @@ test('custom footer navigation and support labels are preserved, fall back when 
       const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
       const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
-        customPages['fixture-main'].label,
+        footerLinkLabel(html, pathFor(locale, mainKey)),
+        customPages[mainKey].label,
         `${locale} main custom footer label`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, 'constructor')),
-        customPages.constructor.label,
+        footerLinkLabel(html, pathFor(locale, protoKey)),
+        customPages[protoKey].label,
         `${locale} inherited-name custom footer label`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
-        customPages['fixture-support'].label,
+        footerLinkLabel(html, pathFor(locale, supportKey)),
+        customPages[supportKey].label,
         `${locale} support custom footer label`,
       );
     }
@@ -2311,9 +2358,9 @@ test('custom footer navigation and support labels are preserved, fall back when 
     for (const locale of fixtureLocales) {
       const msgFile = join(fixture, `src/content/${locale}/messages.json`);
       const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-      delete msgs.footer.sections.navigation['fixture-main'];
-      delete msgs.footer.sections.navigation.constructor;
-      delete msgs.footer.sections.support['fixture-support'];
+      delete msgs.footer.sections.navigation[mainKey];
+      delete msgs.footer.sections.navigation[protoKey];
+      delete msgs.footer.sections.support[supportKey];
       writeFileSync(msgFile, JSON.stringify(msgs));
     }
     buildFixture();
@@ -2321,18 +2368,18 @@ test('custom footer navigation and support labels are preserved, fall back when 
       const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
       const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, 'fixture-main')),
-        localeTitle(locale, 'fixture-main'),
+        footerLinkLabel(html, pathFor(locale, mainKey)),
+        localeTitle(locale, mainKey),
         `${locale} main fallback to metadata.title`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, 'constructor')),
-        localeTitle(locale, 'constructor'),
+        footerLinkLabel(html, pathFor(locale, protoKey)),
+        localeTitle(locale, protoKey),
         `${locale} inherited-name fallback to metadata.title`,
       );
       assert.equal(
-        footerLinkLabel(html, pathFor(locale, 'fixture-support')),
-        localeTitle(locale, 'fixture-support'),
+        footerLinkLabel(html, pathFor(locale, supportKey)),
+        localeTitle(locale, supportKey),
         `${locale} support fallback to metadata.title`,
       );
     }
@@ -2346,8 +2393,9 @@ test('custom footer navigation and support labels are preserved, fall back when 
       for (const locale of fixtureLocales) {
         const msgFile = join(fixture, `src/content/${locale}/messages.json`);
         const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-        msgs.footer.sections.navigation['fixture-main'] = blankValue;
-        msgs.footer.sections.support['fixture-support'] = blankValue;
+        msgs.footer.sections.navigation[mainKey] = blankValue;
+        msgs.footer.sections.navigation[protoKey] = blankValue;
+        msgs.footer.sections.support[supportKey] = blankValue;
         writeFileSync(msgFile, JSON.stringify(msgs));
       }
       buildFixture();
@@ -2355,13 +2403,18 @@ test('custom footer navigation and support labels are preserved, fall back when 
         const indexFile = join(pathFor(locale, 'home'), 'index.html').slice(1);
         const html = readFileSync(join(fixture, 'dist/client', indexFile), 'utf8');
         assert.equal(
-          footerLinkLabel(html, pathFor(locale, 'fixture-main')),
-          localeTitle(locale, 'fixture-main'),
+          footerLinkLabel(html, pathFor(locale, mainKey)),
+          localeTitle(locale, mainKey),
           `${locale} main ${kind} label falls back to metadata.title`,
         );
         assert.equal(
-          footerLinkLabel(html, pathFor(locale, 'fixture-support')),
-          localeTitle(locale, 'fixture-support'),
+          footerLinkLabel(html, pathFor(locale, protoKey)),
+          localeTitle(locale, protoKey),
+          `${locale} inherited-name ${kind} label falls back to metadata.title`,
+        );
+        assert.equal(
+          footerLinkLabel(html, pathFor(locale, supportKey)),
+          localeTitle(locale, supportKey),
           `${locale} support ${kind} label falls back to metadata.title`,
         );
       }
@@ -2369,14 +2422,15 @@ test('custom footer navigation and support labels are preserved, fall back when 
 
     // 4. Non-string custom footer labels are rejected by src/site.ts loading.
     for (const [section, key] of [
-      ['navigation', 'fixture-main'],
-      ['support', 'fixture-support'],
+      ['navigation', mainKey],
+      ['support', supportKey],
     ]) {
       for (const locale of fixtureLocales) {
         const msgFile = join(fixture, `src/content/${locale}/messages.json`);
         const msgs = JSON.parse(readFileSync(msgFile, 'utf8'));
-        delete msgs.footer.sections.navigation['fixture-main'];
-        delete msgs.footer.sections.support['fixture-support'];
+        delete msgs.footer.sections.navigation[mainKey];
+        delete msgs.footer.sections.navigation[protoKey];
+        delete msgs.footer.sections.support[supportKey];
         msgs.footer.sections[section][key] = 42;
         writeFileSync(msgFile, JSON.stringify(msgs));
       }
