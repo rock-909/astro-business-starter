@@ -2344,6 +2344,40 @@ test('server canonical validation maps an email rejection to localized field and
   await expect(email).toHaveValue('+buyer@example.test');
 });
 
+test('server-rejected email keeps its error on unedited blur and recovers when edited', async ({
+  page,
+  site,
+}) => {
+  const locale = secondLocale(site) ?? homeLocale(site);
+  const f = form(site, locale);
+  const email = page.getByLabel(f.email, { exact: true });
+  const emailError = page.locator('#email-error');
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Valid Buyer');
+  await email.fill('+buyer@example.test');
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
+  await expect(email).toBeFocused();
+
+  // Tabbing away without editing preserves the server-rejected field error.
+  await email.press('Tab');
+  await expect(email).not.toBeFocused();
+  await expect(email).toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeVisible();
+  await expect(emailError).toHaveText(f.errors.email.invalid);
+
+  // Editing to a valid address clears the field error immediately and allows submission.
+  await email.fill('buyer@example.test');
+  await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(emailError).toBeHidden();
+  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  await expect(page.locator('[data-form-status]')).toContainText('INQ-');
+});
+
 test('rate-limit cooldown blocks repeat submit until elapsed and still needs fresh token', async ({
   page,
   request,

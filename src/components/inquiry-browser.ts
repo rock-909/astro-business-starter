@@ -31,6 +31,10 @@ let widget: string | undefined;
 let pending = false;
 let cooldownUntil = 0;
 let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
+const rejectedValues: Partial<Record<FieldName, string>> = {};
+function clearRejectedValues() {
+  for (const name of fieldNames) delete rejectedValues[name];
+}
 function fieldControl(name: FieldName): HTMLInputElement | HTMLTextAreaElement {
   return form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
 }
@@ -116,15 +120,15 @@ function validateField(name: FieldName): string | null {
   if (name === 'fullName') {
     if (!value) return copy.errors.fullName.required;
     if (value.length > inquiryLimits.fullName) return copy.errors.fullName.tooLong;
-    return null;
-  }
-  if (name === 'email') {
+  } else if (name === 'email') {
     if (!value) return copy.errors.email.required;
     if (value.length > inquiryLimits.email) return copy.errors.email.tooLong;
     if (!field.validity.valid) return copy.errors.email.invalid;
-    return null;
+  } else if (value.length > inquiryLimits.message) {
+    return copy.errors.message.tooLong;
   }
-  if (value.length > inquiryLimits.message) return copy.errors.message.tooLong;
+  if (rejectedValues[name] !== undefined && value === rejectedValues[name])
+    return copy.errors[name].invalid;
   return null;
 }
 function applyFieldValidation(name: FieldName): boolean {
@@ -155,7 +159,10 @@ form.addEventListener('input', (event) => {
   }
   updateMessageCounter();
 });
-form.addEventListener('reset', () => queueMicrotask(updateMessageCounter));
+form.addEventListener('reset', () => {
+  clearRejectedValues();
+  queueMicrotask(updateMessageCounter);
+});
 for (const link of document.querySelectorAll<HTMLAnchorElement>('[data-locale-link]')) {
   link.addEventListener('click', (event) => {
     if (link.dataset.localeLink === form.dataset.locale) return;
@@ -247,6 +254,7 @@ form.addEventListener('submit', async (event) => {
   const fullName = String(data.get('fullName') || '').trim();
   const email = String(data.get('email') || '').trim();
   const message = String(data.get('message') || '').trim();
+  const submittedValues: Record<FieldName, string> = { fullName, email, message };
   let invalid = false;
   for (const name of fieldNames) {
     if (!applyFieldValidation(name)) invalid = true;
@@ -260,6 +268,7 @@ form.addEventListener('submit', async (event) => {
     report(copy.errors.securitySummary, 'error');
     return;
   }
+  clearRejectedValues();
   pending = true;
   // Announce the wait and keep focus off <body> while the button and fields are disabled.
   inform(copy.submitting);
@@ -283,8 +292,12 @@ form.addEventListener('submit', async (event) => {
     ]);
     if (result.error) {
       if (isInputError(result.error)) {
-        for (const name of ['fullName', 'email', 'message'] as const)
-          if (result.error.fields[name]) fieldError(name, copy.errors[name].invalid);
+        for (const name of fieldNames) {
+          if (result.error.fields[name]) {
+            rejectedValues[name] = submittedValues[name];
+            fieldError(name, copy.errors[name].invalid);
+          }
+        }
         report(copy.errors.fieldSummary, 'error');
       } else if (result.error.message.startsWith('{')) {
         let recognized = false;
@@ -298,8 +311,12 @@ form.addEventListener('submit', async (event) => {
             'fields' in details &&
             Array.isArray(details.fields)
           ) {
-            for (const name of ['fullName', 'email', 'message'] as const)
-              if (details.fields.includes(name)) fieldError(name, copy.errors[name].invalid);
+            for (const name of fieldNames) {
+              if (details.fields.includes(name)) {
+                rejectedValues[name] = submittedValues[name];
+                fieldError(name, copy.errors[name].invalid);
+              }
+            }
             report(copy.errors.fieldSummary, 'error');
             recognized = true;
           }
