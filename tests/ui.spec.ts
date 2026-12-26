@@ -1549,6 +1549,55 @@ test('dismissing the cookie card on a first visit moves focus to main content wi
   await expect(main).toBeFocused();
 });
 
+test('cross-tab cookie dismissal clears a stale footer opener while preserving external focus', async ({
+  page,
+  context,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const { cookie } = site.messages(locale);
+  const banner = page.locator('[data-cookie-banner]');
+  const main = page.locator('#main-content');
+  const footerTrigger = page.getByRole('button', { name: cookie.settings, exact: true });
+
+  await page.goto(site.pathFor(locale, 'privacy'));
+  await dismissConsent(page, site);
+  await expect(banner).toBeHidden();
+
+  const sibling = await context.newPage();
+  await mockWidget(sibling);
+  await sibling.goto(site.pathFor(locale, 'home'));
+  const siblingBanner = sibling.locator('[data-cookie-banner]');
+  await expect(siblingBanner).toBeHidden();
+
+  // Tab A reopens the cookie card from the footer (recording opener), then moves focus outside.
+  await footerTrigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeVisible();
+  await expect(siblingBanner).toBeVisible();
+  const externalControl = page.locator('[data-site-header] a[href]').first();
+  await externalControl.focus();
+  await expect(externalControl).toBeFocused();
+
+  // Tab B consents, hiding Tab A's card via storage sync without stealing external focus.
+  await siblingBanner.getByRole('button', { name: cookie.rejectAll, exact: true }).click();
+  await expect(siblingBanner).toBeHidden();
+  await expect(banner).toBeHidden();
+  await expect(externalControl).toBeFocused();
+
+  // Tab B reopens and withdraws consent, making Tab A's card reappear unprompted.
+  await sibling.getByRole('button', { name: cookie.settings, exact: true }).click();
+  await expect(siblingBanner).toBeVisible();
+  await expect(banner).toBeVisible();
+
+  // Choosing in Tab A must move focus to #main-content rather than the stale footer trigger.
+  await banner.getByRole('button', { name: cookie.rejectAll, exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(banner).toBeHidden();
+  await expect(main).toBeFocused();
+  await sibling.close();
+});
+
 test('dismissing the language suggestion bar moves focus to the header without stealing external focus', async ({
   browser,
   baseURL,

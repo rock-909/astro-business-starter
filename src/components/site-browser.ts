@@ -119,8 +119,8 @@ function syncConsent() {
   if (hadFocus) {
     if (opener?.isConnected) opener.focus();
     else focusContinuation();
-    opener = null;
   }
+  if (willHide) opener = null;
 }
 function choose(consent: Consent) {
   try {
