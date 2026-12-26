@@ -2822,3 +2822,123 @@ test('click-only campaigns keep landing context only with analytics consent', as
     });
   }
 });
+
+test('typography scales with browser default font size without overflow or overlap', async ({
+  page,
+  context,
+  site,
+}) => {
+  await mockWidget(page);
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  const cdp = await context.newCDPSession(page);
+  const readFontSize = async (selector: string) =>
+    parseFloat(
+      await page
+        .locator(selector)
+        .first()
+        .evaluate((el) => getComputedStyle(el).fontSize),
+    );
+
+  for (const viewport of [
+    { name: 'desktop', width: 1280, height: 800 },
+    { name: 'mobile', width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    for (const defaultPx of [16, 20, 24]) {
+      const scale = defaultPx / 16;
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: defaultPx } });
+
+      await page.goto(site.pathFor(locale, 'home'));
+      await dismissConsent(page, site);
+
+      expect(await readFontSize('html'), `${viewport.name} ${defaultPx}px root`).toBeCloseTo(
+        16 * scale,
+        2,
+      );
+      expect(await readFontSize('body'), `${viewport.name} ${defaultPx}px body`).toBeCloseTo(
+        16 * scale,
+        2,
+      );
+      expect(
+        await readFontSize('.header-cta'),
+        `${viewport.name} ${defaultPx}px header CTA`,
+      ).toBeCloseTo(14 * scale, 2);
+
+      if (viewport.name === 'desktop') {
+        expect(
+          await readFontSize('.header-nav-item'),
+          `${viewport.name} ${defaultPx}px nav item`,
+        ).toBeCloseTo(14 * scale, 2);
+      } else {
+        await page.getByRole('button', { name: t.accessibility.openMenu, exact: true }).click();
+        const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+        await expect(drawer).toBeVisible();
+        expect(
+          await readFontSize('.mobile-nav-item'),
+          `${viewport.name} ${defaultPx}px drawer nav item`,
+        ).toBeCloseTo(16 * scale, 2);
+        await page.keyboard.press('Escape');
+        await expect(drawer).toBeHidden();
+      }
+
+      const homeOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(homeOverflow, `${viewport.name} ${defaultPx}px home horizontal overflow`).toBe(false);
+
+      await page.goto(contactPath(site, locale));
+      await dismissConsent(page, site);
+
+      expect(
+        await readFontSize('html'),
+        `${viewport.name} ${defaultPx}px contact root`,
+      ).toBeCloseTo(16 * scale, 2);
+      expect(
+        await readFontSize('.field label'),
+        `${viewport.name} ${defaultPx}px form label`,
+      ).toBeCloseTo(14 * scale, 2);
+      expect(
+        await readFontSize('input:not([type="checkbox"])'),
+        `${viewport.name} ${defaultPx}px form input`,
+      ).toBeCloseTo(14 * scale, 2);
+      expect(
+        await readFontSize('[data-inquiry-form] button[type="submit"]'),
+        `${viewport.name} ${defaultPx}px submit button`,
+      ).toBeCloseTo(14 * scale, 2);
+
+      const contactLayout = await page.evaluate(() => {
+        const els = [
+          ...document.querySelectorAll(
+            '.field label, .field input, .field textarea, [data-inquiry-form] button[type="submit"]',
+          ),
+        ];
+        const rects = els.map((el) => el.getBoundingClientRect());
+        let overlaps = 0;
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i];
+            const b = rects[j];
+            if (a.width === 0 || b.width === 0) continue;
+            if (
+              a.left < b.right - 1 &&
+              a.right > b.left + 1 &&
+              a.top < b.bottom - 1 &&
+              a.bottom > b.top + 1
+            )
+              overlaps++;
+          }
+        }
+        return {
+          overflowX: document.documentElement.scrollWidth > window.innerWidth,
+          overlaps,
+        };
+      });
+      expect(
+        contactLayout.overflowX,
+        `${viewport.name} ${defaultPx}px contact horizontal overflow`,
+      ).toBe(false);
+      expect(contactLayout.overlaps, `${viewport.name} ${defaultPx}px form overlaps`).toBe(0);
+    }
+  }
+});
