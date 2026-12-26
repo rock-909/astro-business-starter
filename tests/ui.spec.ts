@@ -266,10 +266,17 @@ test('configured contact methods, logo and social links render; unconfigured one
     }
 
     const footer = page.getByRole('contentinfo');
-    const newTab = site.messages(locale).accessibility.opensInNewTab;
-    for (const [network, href] of Object.entries(social)) {
-      if (!href) continue;
-      const link = footer.locator(`a[href="${href}"]`);
+    const t = site.messages(locale);
+    const footerNav = footer.getByRole('navigation', {
+      name: t.accessibility.footerNavigation,
+    });
+    const socialColumn = footerNav.locator(':scope > div', {
+      has: page.getByRole('heading', { level: 2, name: t.footer.columns.social, exact: true }),
+    });
+    const configuredSocial = Object.entries(social).filter(([, href]) => Boolean(href));
+    const newTab = t.accessibility.opensInNewTab;
+    for (const [network, href] of configuredSocial) {
+      const link = socialColumn.locator(`a[href="${href}"]`);
       await expect(link).toHaveCount(1);
       await expect(link).toHaveAttribute('rel', /noopener/);
       // Read as the network's name; the arrow is decorative and the new tab is announced.
@@ -277,10 +284,9 @@ test('configured contact methods, logo and social links render; unconfigured one
         `${socialNames[network as keyof typeof socialNames]} (${newTab})`,
       );
     }
-    // Social networks are the only external pages; WhatsApp is a contact method.
-    await expect(footer.locator('a[href^="http"]:not([href^="https://wa.me/"])')).toHaveCount(
-      Object.values(social).filter(Boolean).length,
-    );
+    // Scope external link count to the social column so compliance or brand external links elsewhere in the footer are allowed.
+    await expect(socialColumn).toHaveCount(configuredSocial.length > 0 ? 1 : 0);
+    await expect(socialColumn.locator('a[href^="http"]')).toHaveCount(configuredSocial.length);
     // The footer names the company and lists each configured way to reach it, like the
     // reference site; the Social column exists only when a network is configured.
     const company = site.site.company;
@@ -614,9 +620,9 @@ test('contact pages reflow on phones without horizontal scrolling', async ({ pag
   );
   const legalLinks = { '{privacy}': privacy, '{terms}': terms };
   await expect(page.locator('.privacy-notice a')).toHaveText(
-    t.inquiry.form.privacyNotice
-      .match(/\{privacy\}|\{terms\}/g)!
-      .map((placeholder) => legalLinks[placeholder as keyof typeof legalLinks]),
+    (t.inquiry.form.privacyNotice.match(/\{privacy\}|\{terms\}/g) ?? []).map(
+      (placeholder) => legalLinks[placeholder as keyof typeof legalLinks],
+    ),
   );
   // In-site links and buttons carry no external-link arrow; only new-tab social links do.
   await expect(page.locator('[data-submit]')).toHaveText(t.inquiry.form.submit);
@@ -714,6 +720,12 @@ test('the sticky header marks the current page, offers contact as a button, and 
   const otherItems = await nav
     .locator(':scope > ul > li > :is(a, button):not([aria-current])')
     .all();
+  if (test.info().project.name === 'derived') {
+    expect(
+      otherItems.length,
+      'derived project must exercise inactive main nav items',
+    ).toBeGreaterThan(0);
+  }
   for (const item of otherItems) {
     const name = (await item.textContent())!.trim();
     expect(await look(item), name).toEqual(other);
@@ -1423,6 +1435,23 @@ test('security check reads as loading, then stays quiet while the challenge wait
   }
 });
 
+const MAX_TAB_STEPS_CAP = 500;
+async function focusableTabBudget(page: Page) {
+  const focusableCount = await page.evaluate(() => {
+    const selector =
+      'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"])';
+    return [...document.querySelectorAll<HTMLElement>(selector)].filter((el) => {
+      if (el.closest('[data-cookie-banner]')) return false;
+      if (el.closest('[hidden], [inert]')) return false;
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 || rect.height > 0;
+    }).length;
+  });
+  return Math.min(Math.max(focusableCount + 16, 80), MAX_TAB_STEPS_CAP);
+}
+
 test('on a phone, every Tab stop up to the footer stays clear of the open cookie card', async ({
   page,
   site,
@@ -1442,9 +1471,10 @@ test('on a phone, every Tab stop up to the footer stays clear of the open cookie
     await page.evaluate(
       () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
     );
+    const maxSteps = await focusableTabBudget(page);
     const stops: string[] = [];
     let reachedFooterEnd = false;
-    for (let step = 0; step < 80; step++) {
+    for (let step = 0; step < maxSteps; step++) {
       await page.keyboard.press('Tab');
       // SC 2.4.11 Minimum: no control may be entirely hidden. Single-line controls must be fully
       // clear; the tall message box only scrolls far enough to show part of itself.
@@ -1564,10 +1594,11 @@ test('on short viewports, header and cookie card unstick so Tab focus and Custom
       await page.evaluate(
         () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
       );
+      const maxSteps = await focusableTabBudget(page);
       const obscured: string[] = [];
       let reachedMain = false;
       let reachedFooterEnd = false;
-      for (let step = 0; step < 80; step++) {
+      for (let step = 0; step < maxSteps; step++) {
         await page.keyboard.press('Tab');
         const stop = await page.evaluate(() => {
           const focused = document.activeElement as HTMLElement | null;
@@ -2844,6 +2875,23 @@ test('every registered page is linked from its navigation, and content pages get
     await page.goto(site.pathFor(locale, 'home'));
     const main = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
     const footer = page.getByRole('contentinfo');
+    const footerNav = footer.getByRole('navigation', {
+      name: t.accessibility.footerNavigation,
+    });
+    const footerNavigationColumn = footerNav.locator(':scope > div', {
+      has: page.getByRole('heading', {
+        level: 2,
+        name: t.footer.columns.navigation,
+        exact: true,
+      }),
+    });
+    const footerSupportColumn = footerNav.locator(':scope > div', {
+      has: page.getByRole('heading', {
+        level: 2,
+        name: t.footer.columns.support,
+        exact: true,
+      }),
+    });
     await expect(
       page.getByRole('banner').getByRole('link', { name: t.navigation.contactSales, exact: true }),
     ).toHaveAttribute('href', site.pathFor(locale, 'contact'));
@@ -2856,7 +2904,17 @@ test('every registered page is linked from its navigation, and content pages get
       await expect(main.locator(`:scope > ul > li > a[href="${href}"]`), where).toHaveCount(
         nav === 'main' && key !== 'contact' ? 1 : 0,
       );
-      await expect(footer.locator(`a[href="${href}"]`), where).toHaveCount(nav ? 1 : 0);
+      // Scope footer route counts to semantic columns under nav.footer-columns so cross-region
+      // repeats (such as a .footer-brand CTA) are allowed while missing or same-column duplicates fail.
+      if (nav === 'main') {
+        await expect(footerNavigationColumn.locator(`a[href="${href}"]`), where).toHaveCount(1);
+        await expect(footerSupportColumn.locator(`a[href="${href}"]`), where).toHaveCount(0);
+      } else if (nav === 'support') {
+        await expect(footerSupportColumn.locator(`a[href="${href}"]`), where).toHaveCount(1);
+        await expect(footerNavigationColumn.locator(`a[href="${href}"]`), where).toHaveCount(0);
+      } else {
+        await expect(footerNav.locator(`a[href="${href}"]`), where).toHaveCount(0);
+      }
     }
   }
   // Owner pages that are not legal text: a contents card when they have sections, no
@@ -2876,6 +2934,11 @@ test('every registered page is linked from its navigation, and content pages get
     }
   // The template ships legal pages only; the derived fixture adds a content page.
   test.info().annotations.push({ type: 'content pages', description: String(contentPages.length) });
+  if (test.info().project.name === 'derived') {
+    expect(contentPages.length, 'derived project must exercise content page TOC').toBeGreaterThan(
+      0,
+    );
+  }
 });
 
 test('dark tokens match for the system preference and the explicit choice; main text pairs reach 4.5:1', async ({
@@ -3332,6 +3395,11 @@ test('a page FAQ renders every answer as plain HTML and as FAQPage structured da
     }
   // The template ships no FAQ; the derived fixture adds one to its About page.
   test.info().annotations.push({ type: 'pages with FAQ', description: String(pagesWithFaq) });
+  if (test.info().project.name === 'derived') {
+    expect(pagesWithFaq, 'derived project must exercise FAQ and FAQPage JSON-LD').toBeGreaterThan(
+      0,
+    );
+  }
 });
 
 test('the home page is one 720px column with a 36px title and an underlined contact link', async ({
