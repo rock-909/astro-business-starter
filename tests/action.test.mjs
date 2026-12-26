@@ -860,7 +860,7 @@ function parseHeadersBlocks(content) {
       blocks.get(currentRoute).push([name, value]);
       continue;
     }
-    if (!/^(?:\/|https?:\/\/)\S+$/.test(trimmed))
+    if (!/^(?:\/\S*|https?:\/\/\S+)$/.test(trimmed))
       throw new Error(`_headers line ${index + 1}: malformed route line`);
     currentRoute = trimmed;
     if (!blocks.has(currentRoute)) blocks.set(currentRoute, []);
@@ -869,7 +869,8 @@ function parseHeadersBlocks(content) {
 }
 
 function assertGlobalSecurityHeaders(content, expected = securityHeaders) {
-  const globalEntries = parseHeadersBlocks(content).get('/*');
+  const blocks = parseHeadersBlocks(content);
+  const globalEntries = blocks.get('/*');
   assert.ok(globalEntries, '_headers must define a /* route block');
   const seen = new Set();
   for (const [name] of globalEntries) {
@@ -878,6 +879,17 @@ function assertGlobalSecurityHeaders(content, expected = securityHeaders) {
     seen.add(key);
   }
   assert.deepEqual(Object.fromEntries(globalEntries), expected);
+  const canonicalNames = new Set(Object.keys(expected).map((name) => name.toLowerCase()));
+  for (const [route, entries] of blocks) {
+    if (route === '/*') continue;
+    for (const [name] of entries) {
+      if (canonicalNames.has(name.toLowerCase())) {
+        throw new Error(
+          `_headers route "${route}" must not declare canonical security header: ${name}`,
+        );
+      }
+    }
+  }
 }
 
 test('static hosting and dynamic Worker security headers remain identical', () => {
@@ -885,12 +897,12 @@ test('static hosting and dynamic Worker security headers remain identical', () =
   assertGlobalSecurityHeaders(content, securityHeaders);
 });
 
-test('static _headers parser handles valid blocks and rejects missing, wrong, or malformed /* headers', () => {
+test('static _headers parser handles valid blocks and rejects missing, wrong, conflicting, or malformed headers', () => {
   const formatHeaders = (entries) =>
     entries.map(([name, value]) => `  ${name}: ${value}`).join('\n');
   const expectedEntries = Object.entries(securityHeaders);
 
-  // Positive: comments, blank lines, CRLF, and independent route blocks (including before /_astro/* and before /*).
+  // Positive: comments, blank lines, CRLF, standalone root route /, and independent cache blocks.
   assertGlobalSecurityHeaders(
     [
       '# Top-level comment',
@@ -915,12 +927,36 @@ test('static _headers parser handles valid blocks and rejects missing, wrong, or
       '/fonts/*',
       '  Cache-Control: public, max-age=31536000, immutable',
       '',
+      '/',
+      '  Cache-Control: no-cache',
+      '',
       '/*',
       formatHeaders(expectedEntries),
       '/_astro/*',
       '  Cache-Control: public, max-age=31536000, immutable',
     ].join('\n'),
   );
+
+  // Negative: non-global route blocks declaring canonical security headers (any casing) fail even when /* is intact.
+  for (const [route, headerName, headerValue] of [
+    ['/fonts/*', 'Referrer-Policy', 'unsafe-url'],
+    ['/_astro/*', 'X-Frame-Options', 'SAMEORIGIN'],
+    ['/', 'Permissions-Policy', 'camera=(self)'],
+    ['/fonts/*', 'referrer-policy', 'no-referrer'],
+    ['/', 'X-Frame-Options', securityHeaders['X-Frame-Options']],
+  ]) {
+    assert.throws(
+      () =>
+        assertGlobalSecurityHeaders(
+          ['/*', formatHeaders(expectedEntries), route, `  ${headerName}: ${headerValue}`].join(
+            '\n',
+          ),
+        ),
+      new RegExp(
+        `_headers route "${route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" must not declare canonical security header: ${headerName}`,
+      ),
+    );
+  }
 
   // Negative: missing required security header in /*, even when another route block defines it.
   const [missingName, missingValue] = expectedEntries[0];
