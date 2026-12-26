@@ -1868,3 +1868,109 @@ textarea[aria-invalid='true'] {
     opacity: 0;
   }
 }
+@media print {
+  :root,
+  :root[data-theme='dark'],
+  :root:not([data-theme='light']):not([data-theme='dark']) {
+    color-scheme: light;
+    --brand-3: oklch(0.9392 0.0166 250.8453);
+    --brand-7: oklch(0.75 0.12 245);
+    --brand-11: oklch(0.45 0.12 245);
+    --brand-12: oklch(0.3 0.08 245);
+    --neutral-1: #ffffff;
+    --neutral-2: #ffffff;
+    --neutral-4: oklch(0.955 0 0);
+    --neutral-6: oklch(0.85 0.004 248);
+    --neutral-7: oklch(0.78 0.004 248);
+    --neutral-11: oklch(0.446 0.012 250);
+    --neutral-12: oklch(0.1884 0.0128 248.5103);
+    --background: #ffffff;
+    --foreground: var(--neutral-12);
+    --card: #ffffff;
+    --card-foreground: var(--neutral-12);
+    --popover: #ffffff;
+    --popover-foreground: var(--neutral-12);
+    --primary-text: var(--brand-11);
+    --accent: var(--brand-3);
+    --accent-foreground: var(--brand-12);
+    --muted: var(--neutral-4);
+    --muted-foreground: var(--neutral-11);
+    --border: var(--neutral-6);
+    --control-border: oklch(0.6 0.007 248);
+    --input: oklch(0.65 0.006 248);
+    --link-underline: color-mix(in oklab, var(--muted-foreground) 70%, transparent);
+    --nav-link-underline: var(--neutral-7);
+    --success-muted: #ffffff;
+    --success-border: oklch(0.86 0.06 155);
+    --success-foreground: oklch(0.3 0.075 155);
+    --warning-muted: #ffffff;
+    --warning-border: oklch(0.86 0.075 72);
+    --warning-foreground: oklch(0.34 0.075 72);
+    --error-muted: #ffffff;
+    --error-border: oklch(0.86 0.065 27);
+    --error-foreground: oklch(0.35 0.13 27);
+    --info-muted: #ffffff;
+    --info-border: var(--brand-7);
+    --info-foreground: var(--brand-12);
+    --shadow: none;
+    --shadow-xs: none;
+    --logo-filter: none;
+  }
+  html,
+  body {
+    background: var(--background);
+    color: var(--foreground);
+  }
+  body {
+    min-height: auto;
+  }
+  .site-header {
+    position: static;
+    background: var(--background);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+  *,
+  *::before,
+  *::after {
+    box-shadow: none !important;
+    transition: none !important;
+    animation: none !important;
+  }
+  html[data-consent-pending] .cookie-banner[hidden],
+  [data-cookie-banner],
+  html[data-language-suggest] body [data-language-suggestion][hidden],
+  [data-language-suggestion],
+  .theme-switcher,
+  [data-open-consent-item],
+  .skip-link,
+  .experiment-strip,
+  .mobile-menu,
+  .header-nav,
+  .header-right,
+  .drawer,
+  .content-toc {
+    display: none !important;
+  }
+  .static-content.has-toc {
+    display: block;
+  }
+  h1,
+  h2,
+  h3 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  table,
+  tr,
+  .content-table,
+  .fallback,
+  .form-status {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .content-table {
+    overflow-x: visible;
+  }
+}
