@@ -6160,6 +6160,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
       { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
       { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
       { fontSize: 32, width: 1681, height: 800, expectDesktop: true },
+      { fontSize: 32, width: 1920, height: 800, expectDesktop: true },
     ];
 
     for (const scenario of breakpointScenarios) {
@@ -6211,6 +6212,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
         { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
         { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
         { fontSize: 32, width: 1681, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1920, height: 800, expectDesktop: true },
       ]) {
         const label = `JS-off ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
         await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
