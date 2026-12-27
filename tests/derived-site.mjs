@@ -131,6 +131,84 @@ const resolveSafePublicFileSymlink = (source, repoPublic, realPublicRoot) => {
   }
 };
 
+const stagedImportRoots = new Set(['src', 'public', 'scripts']);
+
+const ensureWritableOwnedTree = (entryPath) => {
+  const stat = lstatSync(entryPath);
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    if ((stat.mode & 0o700) !== 0o700) chmodSync(entryPath, stat.mode | 0o700);
+    for (const child of readdirSync(entryPath)) ensureWritableOwnedTree(join(entryPath, child));
+    return;
+  }
+  if (stat.isFile() && (stat.mode & 0o600) !== 0o600) chmodSync(entryPath, stat.mode | 0o600);
+};
+
+const isSafeImportTarget = (value) => {
+  if (typeof value !== 'string' || !value.startsWith('./') || value.includes('\\')) return false;
+  const segments = value.slice(2).split('/');
+  if (segments.length < 2 || !stagedImportRoots.has(segments[0])) return false;
+  return segments.every(
+    (segment) =>
+      segment.length > 0 && segment !== '.' && segment !== '..' && !isPrivateEntry(segment),
+  );
+};
+
+const sanitizeImportValue = (value) => {
+  if (value === null) return null;
+  if (typeof value === 'string') return isSafeImportTarget(value) ? value : undefined;
+  if (Array.isArray(value)) {
+    const items = value
+      .map((item) => sanitizeImportValue(item))
+      .filter((item) => item !== undefined);
+    return items.length > 0 ? items : undefined;
+  }
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const entries = [];
+    for (const [key, nested] of Object.entries(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      const sanitized = sanitizeImportValue(nested);
+      if (sanitized !== undefined) entries.push([key, sanitized]);
+    }
+    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  }
+  return undefined;
+};
+
+const readSafePackageImports = (repo) => {
+  const pkgPath = resolve(repo, 'package.json');
+  let stat;
+  try {
+    stat = lstatSync(pkgPath);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')
+      return undefined;
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  } catch {
+    return undefined;
+  }
+  const rawImports = parsed?.imports;
+  if (
+    !rawImports ||
+    typeof rawImports !== 'object' ||
+    Array.isArray(rawImports) ||
+    Object.getPrototypeOf(rawImports) !== Object.prototype
+  )
+    return undefined;
+  const safeEntries = [];
+  for (const [key, value] of Object.entries(rawImports)) {
+    if (!key.startsWith('#') || key === '#' || key === '#/') continue;
+    const sanitized = sanitizeImportValue(value);
+    if (sanitized !== undefined) safeEntries.push([key, sanitized]);
+  }
+  return safeEntries.length > 0 ? Object.fromEntries(safeEntries) : undefined;
+};
+
 function stageSite(repo, targetRoot, { filter, assertTestBuildDir = true } = {}) {
   if (assertTestBuildDir) assertOwnedTestBuildDir(repo);
   const root = resolve(repo, targetRoot);
@@ -144,7 +222,8 @@ function stageSite(repo, targetRoot, { filter, assertTestBuildDir = true } = {})
       throw new Error(`Refusing to stage symlinked entry "${name}": ${sourceEntry}`);
     const realPublicRoot =
       name === 'public' && entryStat.isDirectory() ? realpathSync(sourceEntry) : null;
-    cpSync(sourceEntry, join(root, name), {
+    const stagedEntry = join(root, name);
+    cpSync(sourceEntry, stagedEntry, {
       recursive: true,
       filter: (source, destination) => {
         if (isPrivateEntry(source) || (filter && !filter(name, source))) return false;
@@ -158,13 +237,19 @@ function stageSite(repo, targetRoot, { filter, assertTestBuildDir = true } = {})
         return true;
       },
     });
+    if (existsSync(stagedEntry)) ensureWritableOwnedTree(stagedEntry);
   }
   for (const { destination, realTarget } of materializedPublicFiles)
     writeOwnedFile(root, destination, readFileSync(realTarget));
+  const safeImports = readSafePackageImports(repo);
   writeOwnedFile(
     root,
     join(root, 'package.json'),
-    JSON.stringify({ type: 'module', private: true }),
+    JSON.stringify({
+      type: 'module',
+      private: true,
+      ...(safeImports ? { imports: safeImports } : {}),
+    }),
   );
   symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
   return root;
@@ -403,7 +488,7 @@ const pickMenuKey = (existingKeys, preferred) => {
   while (existingKeys.has(`${base}-${suffix}`)) suffix += 1;
   return `${base}-${suffix}`;
 };
-const pickFixturePage = (existingPages, keptLocales, repo) => {
+const pickFixturePage = (existingPages, keptLocales, root) => {
   const existingKeys = new Set(existingPages.map((page) => page.key).filter(Boolean));
   const existingPaths = new Set(
     existingPages
@@ -412,7 +497,7 @@ const pickFixturePage = (existingPages, keptLocales, repo) => {
   );
   const existingContentStems = new Set();
   for (const locale of keptLocales) {
-    const dir = resolve(repo, 'src/content', locale);
+    const dir = join(root, 'src/content', locale);
     if (!existsSync(dir)) continue;
     for (const entry of readdirSync(dir)) {
       const dot = entry.indexOf('.');
@@ -476,10 +561,15 @@ const setPath = (object, path, value) => {
 // `${derivedRoot}/dist`.
 export function writeDerivedSite(repo = '.') {
   assertOwnedTestBuildDir(repo);
-  const sourceRoutes = resolve(repo, 'src/site-routes.ts');
-  const registry = readFileSync(sourceRoutes, 'utf8');
+  const root = stageSite(repo, derivedRoot, {
+    filter: (name, source) =>
+      name !== 'public' ||
+      !templateBrandFiles.some((file) => source === resolve(repo, 'public', file)),
+  });
+  const stagedRoutes = join(root, 'src/site-routes.ts');
+  const registry = readFileSync(stagedRoutes, 'utf8');
   const sourceFile = ts.createSourceFile(
-    sourceRoutes,
+    stagedRoutes,
     registry,
     ts.ScriptTarget.Latest,
     true,
@@ -520,7 +610,7 @@ export function writeDerivedSite(repo = '.') {
     existingPages.find((page) => page.path !== null && normalizePagePath(page.path) === '/about');
   // Choose one collision-free synthetic page across registered keys, normalized paths, and
   // existing content files (including unregistered drafts) in every kept locale.
-  const fixturePage = pickFixturePage(existingPages, keptLocales, repo);
+  const fixturePage = pickFixturePage(existingPages, keptLocales, root);
   const menuAboutKey = existingAboutPage?.key ?? fixturePage.key;
   const existingMenuKeys = new Set(
     navMenusNode.elements
@@ -551,14 +641,9 @@ export function writeDerivedSite(repo = '.') {
   );
   edits.push(appendArrayElement(sourceFile, navMenusNode, JSON.stringify(fixtureMenu)));
 
-  const removedContentDir = removedLocale ? resolve(repo, 'src/content', removedLocale) : null;
-  const root = stageSite(repo, derivedRoot, {
-    filter: (name, source) =>
-      source !== removedContentDir &&
-      (name !== 'public' ||
-        !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
-  });
-  writeOwnedFile(root, join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
+  if (removedLocale)
+    rmSync(join(root, 'src/content', removedLocale), { recursive: true, force: true });
+  writeOwnedFile(root, stagedRoutes, applyEdits(registry, edits));
   if (removedLocale)
     rewriteRemovedLocaleImports(root, join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
   for (const locale of keptLocales) {

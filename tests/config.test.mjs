@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { createServer } from 'vite';
@@ -2797,6 +2797,11 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
   const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-invert-'));
   try {
     stageFixtureSite(fixture);
+    const fixtureIdentity = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
+    const withFixtureLogo = (logo) => ({
+      ...fixtureIdentity,
+      brandAssets: { ...fixtureIdentity.brandAssets, logo },
+    });
     writeOwnedFile(
       fixture,
       join(fixture, 'public/brand/logo.svg'),
@@ -2828,18 +2833,18 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
     };
 
     // 1. Fixed no-logo fixture renders no brand link.
-    const { logo: _omitted, ...brandAssetsWithoutLogo } = identity.brandAssets;
-    const noLogoHtml = buildFixture({ ...identity, brandAssets: brandAssetsWithoutLogo });
+    const { logo: _omitted, ...brandAssetsWithoutLogo } = fixtureIdentity.brandAssets;
+    const noLogoHtml = buildFixture({ ...fixtureIdentity, brandAssets: brandAssetsWithoutLogo });
     assert.doesNotMatch(noLogoHtml, /<a class="brand"/);
 
     // 2. Fixed default (invertInDark omitted) ready logo omits data-invert-in-dark.
-    const defaultLogoHtml = buildFixture(withLogo(baseLogo));
+    const defaultLogoHtml = buildFixture(withFixtureLogo(baseLogo));
     const defaultBrand = defaultLogoHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
     assert.match(defaultBrand, /<img[^>]*src="\/brand\/logo\.svg"/);
     assert.doesNotMatch(defaultBrand, /data-invert-in-dark/);
 
     // 3. Fixed invertInDark: false ready logo emits data-invert-in-dark="false".
-    const noInvertHtml = buildFixture(withLogo({ ...baseLogo, invertInDark: false }));
+    const noInvertHtml = buildFixture(withFixtureLogo({ ...baseLogo, invertInDark: false }));
     const noInvertBrand = noInvertHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
     assert.match(
       noInvertBrand,
@@ -3723,39 +3728,11 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
   const externalDir = mkdtempSync(join(tmpdir(), 'astro-brand-alias-ext-'));
   let harness;
   try {
-    for (const entry of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-    ])
-      cpSync(resolve(entry), join(tempRepo, entry), {
-        recursive: true,
-        filter: (source) => {
-          const name = basename(source);
-          return (
-            name !== '.git' &&
-            name !== '.wrangler' &&
-            name !== '.astro' &&
-            name !== '.DS_Store' &&
-            !name.startsWith('.env') &&
-            !name.startsWith('.dev.vars') &&
-            !lstatSync(source).isSymbolicLink()
-          );
-        },
-      });
-    writeFileSync(
-      join(tempRepo, 'package.json'),
-      JSON.stringify({ type: 'module', private: true }),
-    );
-    symlinkSync(resolve('node_modules'), join(tempRepo, 'node_modules'), 'dir');
+    stageFixtureSite(tempRepo);
 
     const logoV2Bytes =
       '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" fill="#0f4c81"/><text x="14" y="25" fill="#fff">AliasV2</text></svg>\n';
-    mkdirSync(join(tempRepo, 'public/brand'), { recursive: true });
-    writeFileSync(join(tempRepo, 'public/brand/logo-v2.svg'), logoV2Bytes);
+    writeOwnedFile(tempRepo, join(tempRepo, 'public/brand/logo-v2.svg'), logoV2Bytes);
     rmSync(join(tempRepo, 'public/brand/logo.svg'), { force: true });
     symlinkSync('logo-v2.svg', join(tempRepo, 'public/brand/logo.svg'), 'file');
 
@@ -3773,7 +3750,11 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
       width: 160,
       height: 40,
     };
-    writeFileSync(join(tempRepo, 'src/site-data.json'), JSON.stringify(siteData, null, 2));
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'src/site-data.json'),
+      JSON.stringify(siteData, null, 2),
+    );
 
     const staged = writeTemplateSite(tempRepo);
     assert.equal(lstatSync(join(staged, 'public/brand/logo.svg')).isSymbolicLink(), false);
@@ -3803,6 +3784,140 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
     if (harness) await harness.close();
     rmSync(tempRepo, { recursive: true, force: true });
     rmSync(externalDir, { recursive: true, force: true });
+  }
+});
+
+test('staged-tree reads fail cleanly when source files are skipped by staging filter and preserve safe package imports only', async () => {
+  const baseRepo = mkdtempSync(join(tmpdir(), 'astro-staged-reads-ok-'));
+  const symRoutesRepo = mkdtempSync(join(tmpdir(), 'astro-staged-reads-routes-'));
+  const symMessagesRepo = mkdtempSync(join(tmpdir(), 'astro-staged-reads-msgs-'));
+  const symDataRepo = mkdtempSync(join(tmpdir(), 'astro-staged-reads-data-'));
+  const symPkgRepo = mkdtempSync(join(tmpdir(), 'astro-staged-reads-pkg-'));
+  const externalDir = mkdtempSync(join(tmpdir(), 'astro-staged-reads-ext-'));
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'astro-staged-reads-fix-'));
+  const seedRepo = (repo) => {
+    mkdirSync(join(repo, 'src/content/fr'), { recursive: true });
+    mkdirSync(join(repo, 'src/lib'), { recursive: true });
+    mkdirSync(join(repo, 'public'), { recursive: true });
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    mkdirSync(join(repo, 'node_modules'), { recursive: true });
+    writeFileSync(
+      join(repo, 'src/site-routes.ts'),
+      "export const localeTable = { fr: { label: 'Français' } } as const;\nexport const pages = [] as const;\nexport const navMenus = [] as const;\n",
+    );
+    writeFileSync(
+      join(repo, 'src/content/fr/messages.json'),
+      JSON.stringify({ navigation: { menus: {} } }),
+    );
+    writeFileSync(join(repo, 'src/site-data.json'), JSON.stringify({ name: 'Synthetic Co' }));
+    writeFileSync(join(repo, 'src/lib/banner.mjs'), "export const label = 'synthetic-alias-ok';\n");
+    writeFileSync(join(repo, 'astro.config.mjs'), 'export default {};\n');
+    writeFileSync(join(repo, 'wrangler.jsonc'), '{"name":"synthetic-staged-reads"}\n');
+    writeFileSync(join(repo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
+  };
+  try {
+    // 1. True inputs present in staged tree succeed, and safe package.json `imports` are preserved
+    // while unsafe targets and unrelated manifest fields are dropped.
+    seedRepo(baseRepo);
+    writeFileSync(
+      join(baseRepo, 'package.json'),
+      JSON.stringify({
+        name: 'derived-synthetic',
+        private: true,
+        type: 'module',
+        scripts: { build: 'evil' },
+        dependencies: { astro: '7.5.2' },
+        imports: {
+          '#lib/*': './src/lib/*',
+          '#site-data': { default: './src/site-data.json', invalid: '../outside.json' },
+          '#blocked': null,
+          '#escape/*': '../external/*',
+          '#traversal': './src/../.env',
+          '#secret': './src/.env.local',
+          '#unstaged': './docs/notes.md',
+          '#external-pkg': 'astro',
+          notAHash: './src/lib/banner.mjs',
+        },
+      }),
+    );
+    const derivedOk = writeDerivedSite(baseRepo);
+    assert.ok(existsSync(join(derivedOk, 'src/site-routes.ts')));
+    assert.ok(existsSync(join(derivedOk, 'src/content/fr/messages.json')));
+
+    const stagedTemplate = writeTemplateSite(baseRepo);
+    const stagedPkg = JSON.parse(readFileSync(join(stagedTemplate, 'package.json'), 'utf8'));
+    assert.deepEqual(stagedPkg, {
+      type: 'module',
+      private: true,
+      imports: {
+        '#lib/*': './src/lib/*',
+        '#site-data': { default: './src/site-data.json' },
+        '#blocked': null,
+      },
+    });
+    const resolvedAlias = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', "import { label } from '#lib/banner.mjs'; console.log(label);"],
+      { cwd: stagedTemplate, encoding: 'utf8' },
+    );
+    assert.equal(resolvedAlias.status, 0, resolvedAlias.stderr);
+    assert.equal(resolvedAlias.stdout.trim(), 'synthetic-alias-ok');
+
+    // 2. Symlinked src/site-routes.ts is skipped by staging, so writeDerivedSite fails with ENOENT
+    // instead of silently reading the un-staged source path.
+    seedRepo(symRoutesRepo);
+    writeFileSync(
+      join(externalDir, 'site-routes.ts'),
+      "export const localeTable = { fr: { label: 'Français' } } as const;\nexport const pages = [] as const;\nexport const navMenus = [] as const;\n",
+    );
+    rmSync(join(symRoutesRepo, 'src/site-routes.ts'));
+    symlinkSync(join(externalDir, 'site-routes.ts'), join(symRoutesRepo, 'src/site-routes.ts'));
+    assert.throws(() => writeDerivedSite(symRoutesRepo), { code: 'ENOENT' });
+
+    // 3. Symlinked src/content/<locale>/messages.json is skipped by staging, failing with ENOENT.
+    seedRepo(symMessagesRepo);
+    writeFileSync(
+      join(externalDir, 'messages.json'),
+      JSON.stringify({ navigation: { menus: {} } }),
+    );
+    rmSync(join(symMessagesRepo, 'src/content/fr/messages.json'));
+    symlinkSync(
+      join(externalDir, 'messages.json'),
+      join(symMessagesRepo, 'src/content/fr/messages.json'),
+    );
+    assert.throws(() => writeDerivedSite(symMessagesRepo), { code: 'ENOENT' });
+
+    // 4. Symlinked src/site-data.json is skipped by stageFixtureSite, so logo fixture staged reads
+    // fail cleanly with ENOENT instead of silently reopening the un-staged source.
+    seedRepo(symDataRepo);
+    writeFileSync(join(externalDir, 'site-data.json'), JSON.stringify({ name: 'External' }));
+    rmSync(join(symDataRepo, 'src/site-data.json'));
+    symlinkSync(join(externalDir, 'site-data.json'), join(symDataRepo, 'src/site-data.json'));
+    stageFixtureSite(fixtureDir, symDataRepo);
+    assert.throws(() => readFileSync(join(fixtureDir, 'src/site-data.json'), 'utf8'), {
+      code: 'ENOENT',
+    });
+
+    // 5. Symlinked package.json is never followed; staged manifest falls back to minimal defaults.
+    seedRepo(symPkgRepo);
+    writeFileSync(
+      join(externalDir, 'package.json'),
+      JSON.stringify({ imports: { '#lib/*': './src/lib/*' } }),
+    );
+    symlinkSync(join(externalDir, 'package.json'), join(symPkgRepo, 'package.json'));
+    const stagedSymPkg = writeTemplateSite(symPkgRepo);
+    assert.deepEqual(JSON.parse(readFileSync(join(stagedSymPkg, 'package.json'), 'utf8')), {
+      type: 'module',
+      private: true,
+    });
+  } finally {
+    rmSync(baseRepo, { recursive: true, force: true });
+    rmSync(symRoutesRepo, { recursive: true, force: true });
+    rmSync(symMessagesRepo, { recursive: true, force: true });
+    rmSync(symDataRepo, { recursive: true, force: true });
+    rmSync(symPkgRepo, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+    rmSync(fixtureDir, { recursive: true, force: true });
   }
 });
 

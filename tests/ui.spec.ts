@@ -3590,7 +3590,7 @@ async function withBuiltLogoFixture(
   try {
     stageFixtureSite(fixture);
     writeOwnedFile(fixture, join(fixture, 'public/brand/logo.svg'), options.svg);
-    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    const identity = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
     writeOwnedFile(
       fixture,
       join(fixture, 'src/site-data.json'),
