@@ -5655,7 +5655,8 @@ test('429 cooldown end does not leave stale ready status when token expires agai
     await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
     await page.clock.fastForward(60_000);
     await expect(submit).toBeEnabled();
-    await expect(status).not.toContainText(f.errors.rateLimitReady);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state');
 
     // Token expires again after cooldown ended: submit disables with truthful helper and no stale ready claim.
     await page.evaluate(() =>
@@ -5665,8 +5666,8 @@ test('429 cooldown end does not leave stale ready status when token expires agai
     );
     await expect(submit).toBeDisabled();
     await expect(submitHelper).toHaveText(f.submitHelper.verificationExpired);
-    await expect(status).not.toContainText(f.errors.rateLimitReady);
     await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state');
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
   }
 });
@@ -5701,9 +5702,8 @@ test('429 cooldown end does not claim ready to send when a required field was em
     await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
 
     await page.clock.fastForward(60_000);
-    await expect(status).not.toContainText(f.errors.rateLimitReady);
     await expect(status).toHaveText('');
-    await expect(status).not.toHaveAttribute('data-state', /.+/);
+    await expect(status).not.toHaveAttribute('data-state');
     await expect(fullName).toHaveAttribute('aria-invalid', 'true');
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
   }
