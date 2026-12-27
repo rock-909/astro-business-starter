@@ -6480,11 +6480,9 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
       await expect(discard).toBeFocused();
       await expect(draftError).toBeVisible();
       await expect(draftError).toHaveAttribute('role', 'alert');
-      await expect(draftError).toContainText(f.statusPrefix.error);
-      await expect(draftError).toContainText(f.draft.discardFailed ?? f.draft.discard);
-      if (!f.draft.discardFailed) {
-        await expect(draftError).not.toContainText('Could not clear the saved draft');
-      }
+      await expect(draftError).toHaveText(
+        `${f.statusPrefix.error} ${f.draft.discardFailed ?? f.draft.discard}`,
+      );
       await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
       await expect(fullNameInput).toHaveValue(seededDraft.fullName);
       await expect(emailInput).toHaveValue(seededDraft.email);
@@ -6583,10 +6581,7 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
         await expect(notice).toHaveAttribute('data-state', 'error');
         await expect(draftError).toBeVisible();
         await expect(draftError).toHaveAttribute('role', 'alert');
-        await expect(draftError).toContainText(f.statusPrefix.error);
-        await expect(draftError).toContainText(f.draft.discard);
-        await expect(draftError).not.toContainText(f.draft.discardFailed);
-        await expect(draftError).not.toContainText('Could not clear the saved draft');
+        await expect(draftError).toHaveText(`${f.statusPrefix.error} ${f.draft.discard}`);
         await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
         await expect(discard).toBeFocused();
 
@@ -6709,11 +6704,9 @@ test('post-restore QuotaExceededError on setItem during partial discard keeps in
       await expect(discard).toBeFocused();
       await expect(draftError).toBeVisible();
       await expect(draftError).toHaveAttribute('role', 'alert');
-      await expect(draftError).toContainText(f.statusPrefix.error);
-      await expect(draftError).toContainText(f.draft.discardFailed ?? f.draft.discard);
-      if (!f.draft.discardFailed) {
-        await expect(draftError).not.toContainText('Could not clear the saved draft');
-      }
+      await expect(draftError).toHaveText(
+        `${f.statusPrefix.error} ${f.draft.discardFailed ?? f.draft.discard}`,
+      );
       await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
       await expect(fullNameInput).toHaveValue(partialDraft.fullName);
       await expect(messageInput).toHaveValue(partialDraft.message);
