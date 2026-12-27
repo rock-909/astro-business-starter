@@ -1429,6 +1429,7 @@ input[type='checkbox'] {
 }
 /* Body copy: 16px grey paragraphs at 72ch, foreground headings and emphasis. */
 .prose {
+  min-width: 0;
   font-size: 1rem;
   line-height: 1.75rem;
   color: var(--muted-foreground);
@@ -1470,6 +1471,11 @@ input[type='checkbox'] {
   overflow-x: auto;
   margin-top: 16px;
 }
+@media screen {
+  .content-table {
+    overflow-wrap: break-word;
+  }
+}
 .content-table table {
   border-collapse: collapse;
   width: 100%;
@@ -1492,6 +1498,7 @@ input[type='checkbox'] {
 /* Legal contents card: above the text on narrow screens, beside it from 1024px. */
 .static-content.has-toc {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 40px;
 }
 .content-toc {

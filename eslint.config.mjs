@@ -45,7 +45,7 @@ export default tseslint.config(
     files: ['**/*.ts'],
     languageOptions: {
       parserOptions: {
-        projectService: { allowDefaultProject: ['tests/*.ts', 'playwright.config.ts'] },
+        projectService: true,
         tsconfigRootDir: import.meta.dirname,
       },
     },
@@ -57,6 +57,17 @@ export default tseslint.config(
         'error',
         { checksVoidReturn: { arguments: false } },
       ],
+    },
+  },
+  // Playwright config and browser tests belong to tsconfig.tests.json rather than the default project.
+  {
+    files: ['tests/**/*.ts', 'playwright.config.ts'],
+    languageOptions: {
+      parserOptions: {
+        projectService: false,
+        project: './tsconfig.tests.json',
+        tsconfigRootDir: import.meta.dirname,
+      },
     },
   },
   // Build scripts, tests and tool config run on Node.
