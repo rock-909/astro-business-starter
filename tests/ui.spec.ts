@@ -7737,6 +7737,14 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
         exact: true,
       });
 
+      const waitForBreakpointSync = () =>
+        page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        );
+
       await submenuTrigger.focus();
       await page.keyboard.press('ArrowDown');
       await expect(submenuPanel).toBeVisible();
@@ -7750,6 +7758,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
 
       // Resizing back to desktop keeps the submenu closed.
       await page.setViewportSize({ width: 1280, height: 800 });
+      await waitForBreakpointSync();
       await expect(submenuPanel).toBeHidden();
       await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
 
@@ -7765,6 +7774,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
 
       // At 32px desktop (1680x800), keyboard submenu open/Escape and 1680 -> 1679 transition work cleanly.
       await page.setViewportSize({ width: 1680, height: 800 });
+      await waitForBreakpointSync();
       await expect(submenuTrigger).toBeVisible();
       await submenuTrigger.focus();
       await page.keyboard.press('ArrowDown');
@@ -7783,6 +7793,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
       // Restore 16px for language menu & mobile drawer transitions.
       await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
       await page.setViewportSize({ width: 1280, height: 800 });
+      await waitForBreakpointSync();
 
       if (fixtureSite.locales.length > 1) {
         const langMenu = page.locator('[data-language-menu]');
@@ -7798,11 +7809,13 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
 
         // Resizing back to desktop keeps the language menu closed.
         await page.setViewportSize({ width: 1280, height: 800 });
+        await waitForBreakpointSync();
         await expect(langMenu).not.toHaveAttribute('open', '');
       }
 
       // Open mobile drawer -> resize above 52.5em -> closes drawer and returns focus to desktop header.
       await page.setViewportSize({ width: 800, height: 800 });
+      await waitForBreakpointSync();
       await mobileOpener.focus();
       await page.keyboard.press('Enter');
       const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
