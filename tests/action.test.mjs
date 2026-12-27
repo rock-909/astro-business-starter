@@ -778,16 +778,148 @@ function assertInlineScriptsAllowed(response, html, path) {
   }
 }
 
+const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
+const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];
+const ICO_SIGNATURE = [0x00, 0x00, 0x01, 0x00];
+
+function decodeHtmlEntities(value) {
+  return value.replace(/&(?:amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-fA-F]+));/g, (entity, dec, hex) => {
+    if (dec !== undefined) return String.fromCodePoint(Number.parseInt(dec, 10));
+    if (hex !== undefined) return String.fromCodePoint(Number.parseInt(hex, 16));
+    return { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" }[entity];
+  });
+}
+
+function xmlEscape(value) {
+  return value.replace(
+    /[<>&"']/g,
+    (char) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[char],
+  );
+}
+
+function parseHtmlTags(html, tagName) {
+  const tags = [];
+  const tagPattern = new RegExp(`<${tagName}\\b([^>]*)>`, 'gi');
+  const attrPattern = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  for (const [, rawAttrs] of html.matchAll(tagPattern)) {
+    const attrs = {};
+    for (const [, name, doubleQuoted, singleQuoted, unquoted] of rawAttrs.matchAll(attrPattern)) {
+      attrs[name.toLowerCase()] = decodeHtmlEntities(
+        doubleQuoted ?? singleQuoted ?? unquoted ?? '',
+      );
+    }
+    tags.push(attrs);
+  }
+  return tags;
+}
+
+function assertPageSeoAndBrandHead(
+  html,
+  { path, locale, key, locales, defaultLocale, localeTable, canonical, site },
+) {
+  const links = parseHtmlTags(html, 'link');
+  const metas = parseHtmlTags(html, 'meta');
+
+  const canonicals = links.filter((link) => link.rel === 'canonical');
+  assert.equal(canonicals.length, 1, `${path} canonical link count`);
+  assert.equal(canonicals[0].href, canonical(locale, key), `${path} canonical href`);
+
+  const actualAlternates = links
+    .filter((link) => link.rel === 'alternate' && link.hreflang !== undefined)
+    .map((link) => [link.hreflang, link.href])
+    .toSorted(([a], [b]) => a.localeCompare(b));
+  const expectedAlternates = [
+    ...locales.map((language) => [language, canonical(language, key)]),
+    ['x-default', canonical(defaultLocale, key)],
+  ].toSorted(([a], [b]) => a.localeCompare(b));
+  assert.deepEqual(actualAlternates, expectedAlternates, `${path} hreflang alternates`);
+
+  const ogLocales = metas
+    .filter((meta) => meta.property === 'og:locale')
+    .map((meta) => meta.content);
+  assert.deepEqual(ogLocales, [localeTable[locale].ogLocale], `${path} og:locale`);
+
+  const ogLocaleAlternates = metas
+    .filter((meta) => meta.property === 'og:locale:alternate')
+    .map((meta) => meta.content)
+    .toSorted();
+  const expectedOgAlternates = locales
+    .filter((other) => other !== locale)
+    .map((other) => localeTable[other].ogLocale)
+    .toSorted();
+  assert.deepEqual(ogLocaleAlternates, expectedOgAlternates, `${path} og:locale:alternate`);
+
+  const expectedOgImage = new URL(site.brandAssets.ogImage, site.baseUrl).href;
+  const ogImages = metas.filter((meta) => meta.property === 'og:image').map((meta) => meta.content);
+  assert.deepEqual(ogImages, [expectedOgImage], `${path} og:image`);
+
+  const twitterImages = metas
+    .filter((meta) => meta.name === 'twitter:image')
+    .map((meta) => meta.content);
+  assert.deepEqual(twitterImages, [expectedOgImage], `${path} twitter:image`);
+
+  const icons = links.filter((link) => link.rel === 'icon').map((link) => link.href);
+  assert.deepEqual(icons, [site.brandAssets.favicon], `${path} rel="icon"`);
+}
+
+function localBrandAssetPaths(brandAssets) {
+  return [
+    brandAssets.ogImage,
+    brandAssets.favicon,
+    brandAssets.logo?.status === 'ready' ? brandAssets.logo.horizontal : undefined,
+  ].filter((path) => path?.startsWith('/'));
+}
+
+function hasByteSignature(bytes, signature) {
+  return bytes.length >= signature.length && signature.every((byte, i) => bytes[i] === byte);
+}
+
+function hasAsciiAt(bytes, offset, text) {
+  if (bytes.length < offset + text.length) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function assertBrandAssetResponse(path, contentType, bytes, baseUrl) {
+  const pathname = new URL(path, baseUrl).pathname.toLowerCase();
+  assert.ok(bytes.length > 0, `${path} must not be empty`);
+  const header = contentType ?? '';
+  if (pathname.endsWith('.png')) {
+    assert.match(header, /^image\/png/, `${path} content-type`);
+    assert.ok(hasByteSignature(bytes, PNG_SIGNATURE), `${path} PNG signature`);
+  } else if (pathname.endsWith('.svg')) {
+    assert.match(header, /^image\/svg\+xml/, `${path} content-type`);
+    const markup = new TextDecoder('utf-8').decode(bytes);
+    assert.match(markup, /<svg\b/i, `${path} SVG markup`);
+  } else if (pathname.endsWith('.webp')) {
+    assert.match(header, /^image\/webp/, `${path} content-type`);
+    assert.ok(
+      bytes.length >= 12 && hasAsciiAt(bytes, 0, 'RIFF') && hasAsciiAt(bytes, 8, 'WEBP'),
+      `${path} WebP signature`,
+    );
+  } else if (pathname.endsWith('.jpg') || pathname.endsWith('.jpeg')) {
+    assert.match(header, /^image\/jpeg/, `${path} content-type`);
+    assert.ok(hasByteSignature(bytes, JPEG_SIGNATURE), `${path} JPEG signature`);
+  } else if (pathname.endsWith('.ico')) {
+    assert.match(header, /^image\/(?:x-icon|vnd\.microsoft\.icon)/, `${path} content-type`);
+    assert.ok(
+      hasByteSignature(bytes, ICO_SIGNATURE) || hasByteSignature(bytes, PNG_SIGNATURE),
+      `${path} ICO signature`,
+    );
+  }
+}
+
 // The template and a derived site (contact methods, logo, social links, company, own
 // copy) run the same Worker paths; expectations come from each build's own site config.
 for (const root of ['.', derivedRoot]) {
   test(`static assets, SEO endpoints, health, 404 and client secret boundary (${root})`, async () => {
-    const { site, locales, pages, pathFor, canonical } = await loadSite(root);
+    const { site, locales, defaultLocale, localeTable, pages, pathFor, canonical } =
+      await loadSite(root);
     const h = await startHarness({ root });
     const get = (path, init) => h.mf.dispatchFetch(`http://localhost${path}`, init);
     try {
-      // og:locale of each language version, and the alternates each version declares.
-      const ogLocales = new Map();
       for (const locale of locales) {
         for (const { key } of pages) {
           const path = pathFor(locale, key);
@@ -808,29 +940,18 @@ for (const root of ['.', derivedRoot]) {
           assertInlineScriptsAllowed(response, html, path);
           assert.match(html, /noindex,nofollow/);
           assert.equal((html.match(/<main\b/g) || []).length, 1);
-          assert.match(html, /rel="canonical"/);
-          const og = (property) =>
-            [...html.matchAll(new RegExp(`property="${property}" content="([^"]+)"`, 'g'))].map(
-              (match) => match[1],
-            );
-          assert.equal(og('og:locale').length, 1, path);
-          ogLocales.set(`${locale} ${key}`, {
-            own: og('og:locale')[0],
-            alternates: og('og:locale:alternate'),
+          assertPageSeoAndBrandHead(html, {
+            path,
+            locale,
+            key,
+            locales,
+            defaultLocale,
+            localeTable,
+            canonical,
+            site,
           });
         }
       }
-      // A page announces exactly its other language versions; a single-language site none.
-      for (const locale of locales)
-        for (const { key } of pages)
-          assert.deepEqual(
-            ogLocales.get(`${locale} ${key}`).alternates.toSorted(),
-            locales
-              .filter((other) => other !== locale)
-              .map((other) => ogLocales.get(`${other} ${key}`).own)
-              .toSorted(),
-            `${locale} ${key} og:locale:alternate`,
-          );
       // Every link and alternate a built page declares answers 200 itself, so a page that
       // is linked but not registered in src/site-routes.ts fails here instead of shipping
       // as a dead link.
@@ -858,19 +979,28 @@ for (const root of ['.', derivedRoot]) {
       assert.equal(entries.length, locales.length * listed.length);
       for (const locale of locales)
         for (const { key, sitemap: shown } of pages) {
-          const entry = entries.find((url) => url.includes(`<loc>${canonical(locale, key)}</loc>`));
+          const entry = entries.find((url) =>
+            url.includes(`<loc>${xmlEscape(canonical(locale, key))}</loc>`),
+          );
           if (!shown) {
             assert.equal(entry, undefined, `${key} stays out of the sitemap`);
             continue;
           }
           assert.ok(entry, `${locale} ${key} is listed`);
-          // Every listed URL names all of its language versions.
+          // Every listed URL names all of its language versions and x-default targets defaultLocale.
           for (const language of locales)
             assert.ok(
-              entry.includes(`hreflang="${language}" href="${canonical(language, key)}"`),
+              entry.includes(
+                `hreflang="${language}" href="${xmlEscape(canonical(language, key))}"`,
+              ),
               `${locale} ${key} alternate ${language}`,
             );
-          assert.match(entry, /hreflang="x-default"/);
+          assert.ok(
+            entry.includes(
+              `hreflang="x-default" href="${xmlEscape(canonical(defaultLocale, key))}"`,
+            ),
+            `${locale} ${key} alternate x-default`,
+          );
         }
       const llms = await (await get('/llms.txt')).text();
       assert.equal((llms.match(/^## /gm) || []).length, locales.length);
@@ -884,20 +1014,11 @@ for (const root of ['.', derivedRoot]) {
       const security = await get('/security-policy.txt');
       assert.equal(security.status, 404);
       assert.equal(await security.text(), '');
-      for (const path of [
-        site.brandAssets.ogImage,
-        site.brandAssets.favicon,
-        site.brandAssets.logo?.status === 'ready' ? site.brandAssets.logo.horizontal : undefined,
-      ].filter((path) => path?.startsWith('/'))) {
+      for (const path of localBrandAssetPaths(site.brandAssets)) {
         const asset = await get(path);
         assert.equal(asset.status, 200, path);
         const bytes = new Uint8Array(await asset.arrayBuffer());
-        if (path.endsWith('.png')) {
-          assert.match(asset.headers.get('content-type'), /^image\/png/);
-          assert.deepEqual([...bytes.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
-        }
-        if (path.endsWith('.svg'))
-          assert.match(asset.headers.get('content-type'), /^image\/svg\+xml/);
+        assertBrandAssetResponse(path, asset.headers.get('content-type'), bytes, site.baseUrl);
       }
       const prefixed = (locale) => (pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home'));
       for (const path of [
@@ -1086,10 +1207,16 @@ test('IP parsing retains strict segments, compression and embedded IPv4', () => 
   assert.equal(ipv4MappedEmbeddedAddress('::ffff:203.0.113.20'), ipv4ToInteger('203.0.113.20'));
   assert.equal(ipv4MappedEmbeddedAddress('::ffff:cb00:7114'), ipv4ToInteger('203.0.113.20'));
   assert.equal(ipv4MappedEmbeddedAddress('2001:db8::1'), null);
-  assert.equal(
+  assert.equal(ipv6NetworkPrefix64('2001:db8:1234:5678::1'), 0x20010db812345678n);
+  assert.equal(ipv6NetworkPrefix64('2001:db8:1234:5678:ffff::99'), 0x20010db812345678n);
+  assert.equal(ipv6NetworkPrefix64('2001:db8:1234:5679::1'), 0x20010db812345679n);
+  assert.notEqual(
     ipv6NetworkPrefix64('2001:db8:1234:5678::1'),
-    ipv6NetworkPrefix64('2001:db8:1234:5678:ffff::99'),
+    ipv6NetworkPrefix64('2001:db8:1234:5679::1'),
   );
+  assert.equal(ipv6NetworkPrefix64('::1'), 0n);
+  assert.equal(ipv6NetworkPrefix64('not-an-ip'), null);
+  assert.equal(ipv6NetworkPrefix64('1::2::3'), null);
 });
 
 function parseHeadersBlocks(content) {
@@ -1287,5 +1414,169 @@ test('shared buyer email predicate matches server canonical rules', () => {
     `${'x'.repeat(250)}@example.com`,
   ]) {
     assert.equal(isValidBuyerEmail(invalid), false, invalid);
+  }
+});
+
+test('SEO and brand head validator checks exact canonical, hreflang, og:locale and asset declarations', () => {
+  const baseUrl = 'https://supplier.example';
+  const localeTable = {
+    'es-419': { name: 'Español (LATAM)', ogLocale: 'es_419' },
+    zh: { name: '简体中文', ogLocale: 'zh_Hans_CN' },
+  };
+  const locales = Object.keys(localeTable);
+  const defaultLocale = 'es-419';
+  const canonical = (locale, key) =>
+    `${baseUrl}${locale === defaultLocale ? '' : `/${locale}`}${key === 'home' ? '/' : `/${key}`}`;
+  const site = {
+    baseUrl,
+    brandAssets: {
+      ogImage: 'https://cdn.supplier.example/og.webp?v=2&size=large',
+      favicon: 'https://cdn.supplier.example/favicon.ico?v=2&theme=dark',
+    },
+  };
+  const validHtml = [
+    '<head>',
+    '<link rel="canonical" href="https://supplier.example/contact" />',
+    '<link rel="alternate" hreflang="es-419" href="https://supplier.example/contact" />',
+    '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
+    '<link rel="alternate" hreflang="x-default" href="https://supplier.example/contact" />',
+    '<link rel="alternate" type="application/rss+xml" href="/rss.xml" />',
+    '<meta property="og:locale" content="es_419" />',
+    '<meta property="og:locale:alternate" content="zh_Hans_CN" />',
+    '<meta property="og:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
+    '<meta name="twitter:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
+    '<link rel="icon" href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark" />',
+    '</head>',
+  ].join('');
+  const ctx = {
+    path: '/contact',
+    locale: 'es-419',
+    key: 'contact',
+    locales,
+    defaultLocale,
+    localeTable,
+    canonical,
+    site,
+  };
+
+  // Positive: derived locales (es_419, zh_Hans_CN), HTML &amp; entity decoding, external https:// URLs without fetching.
+  assertPageSeoAndBrandHead(validHtml, ctx);
+  assert.deepEqual(localBrandAssetPaths(site.brandAssets), []);
+  assert.deepEqual(
+    localBrandAssetPaths({
+      ogImage: '/brand/og.webp?v=2',
+      favicon: '/favicon.ico',
+      logo: { status: 'pending', horizontal: '/brand/logo.svg' },
+    }),
+    ['/brand/og.webp?v=2', '/favicon.ico'],
+  );
+
+  // Negative: wrong or missing canonical, hreflang, x-default, og:locale, og:image, twitter:image, icon.
+  for (const [label, mutatedHtml] of [
+    [
+      'wrong canonical',
+      validHtml.replace('href="https://supplier.example/contact"', 'href="https://wrong.example/"'),
+    ],
+    [
+      'missing canonical',
+      validHtml.replace('<link rel="canonical" href="https://supplier.example/contact" />', ''),
+    ],
+    [
+      'missing hreflang language',
+      validHtml.replace(
+        '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
+        '',
+      ),
+    ],
+    [
+      'wrong x-default',
+      validHtml.replace(
+        'hreflang="x-default" href="https://supplier.example/contact"',
+        'hreflang="x-default" href="https://supplier.example/zh/contact"',
+      ),
+    ],
+    ['wrong og:locale', validHtml.replace('content="es_419"', 'content="en_US"')],
+    ['wrong og:locale:alternate', validHtml.replace('content="zh_Hans_CN"', 'content="es_419"')],
+    [
+      'missing og:image',
+      validHtml.replace(
+        '<meta property="og:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
+        '',
+      ),
+    ],
+    [
+      'wrong twitter:image',
+      validHtml.replace(
+        '<meta name="twitter:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
+        '<meta name="twitter:image" content="https://supplier.example/wrong.png" />',
+      ),
+    ],
+    [
+      'wrong icon',
+      validHtml.replace(
+        'href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark"',
+        'href="/wrong-icon.svg"',
+      ),
+    ],
+  ]) {
+    assert.throws(
+      () => assertPageSeoAndBrandHead(mutatedHtml, ctx),
+      { code: 'ERR_ASSERTION' },
+      label,
+    );
+  }
+});
+
+test('local brand asset validator accepts valid multi-format bytes with query strings and rejects corrupt assets', () => {
+  const baseUrl = 'https://supplier.example';
+  const enc = (text) => new TextEncoder().encode(text);
+  const validPng = new Uint8Array([...PNG_SIGNATURE, 0x00, 0x00, 0x00, 0x0d]);
+  const validSvg = enc('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>');
+  const validWebp = new Uint8Array([
+    ...enc('RIFF'),
+    0x24,
+    0x00,
+    0x00,
+    0x00,
+    ...enc('WEBP'),
+    0x56,
+    0x50,
+    0x38,
+    0x20,
+  ]);
+  const validJpg = new Uint8Array([...JPEG_SIGNATURE, 0xe0, 0x00, 0x10]);
+  const validIco = new Uint8Array([...ICO_SIGNATURE, 0x01, 0x00]);
+
+  assertBrandAssetResponse('/brand/og.png?v=2', 'image/png', validPng, baseUrl);
+  assertBrandAssetResponse(
+    '/brand/icon.svg?v=2',
+    'image/svg+xml; charset=utf-8',
+    validSvg,
+    baseUrl,
+  );
+  assertBrandAssetResponse('/brand/og.webp?v=2', 'image/webp', validWebp, baseUrl);
+  assertBrandAssetResponse('/brand/og.jpg?v=2', 'image/jpeg', validJpg, baseUrl);
+  assertBrandAssetResponse('/brand/og.jpeg', 'image/jpeg', validJpg, baseUrl);
+  assertBrandAssetResponse('/favicon.ico?v=1', 'image/x-icon', validIco, baseUrl);
+  assertBrandAssetResponse('/favicon.ico', 'image/vnd.microsoft.icon', validPng, baseUrl);
+  assertBrandAssetResponse('/brand/custom.avif', 'image/avif', new Uint8Array([1, 2, 3]), baseUrl);
+
+  for (const [label, path, contentType, bytes] of [
+    ['empty png', '/brand/og.png?v=2', 'image/png', new Uint8Array(0)],
+    ['corrupt png', '/brand/og.png?v=2', 'image/png', enc('not-a-png')],
+    ['wrong png content-type', '/brand/og.png?v=2', 'text/plain', validPng],
+    ['0-byte svg', '/icon.svg', 'image/svg+xml', new Uint8Array(0)],
+    ['non-svg text', '/icon.svg', 'image/svg+xml', enc('<html>not svg</html>')],
+    ['corrupt webp', '/brand/og.webp?v=2', 'image/webp', enc('RIFF1234AVI ')],
+    ['short webp', '/brand/og.webp?v=2', 'image/webp', enc('RIFF')],
+    ['corrupt jpg', '/brand/og.jpg', 'image/jpeg', enc('plain text')],
+    ['corrupt ico', '/favicon.ico', 'image/x-icon', enc('not an ico')],
+    ['wrong ico content-type', '/favicon.ico', 'image/png', validIco],
+  ]) {
+    assert.throws(
+      () => assertBrandAssetResponse(path, contentType, bytes, baseUrl),
+      { code: 'ERR_ASSERTION' },
+      label,
+    );
   }
 });
