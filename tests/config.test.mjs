@@ -3639,17 +3639,23 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
   const extraCases = [...invalidCases, ...validCases];
   const fixture = mkdtempSync(join(tmpdir(), 'astro-sitemap-lastmod-'));
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
+    // Exclude public/ and overwritten src files so checkout symlinks (such as derived-site
+    // brand asset aliases like public/brand/share.png -> ./share-v2.png) are never inherited
+    // or written through by writeLaunchCopy().
+    const excludedSrcPaths = new Set([
+      resolve('src/content'),
+      resolve('src/site-routes.ts'),
+      resolve('src/site-data.json'),
+    ]);
+    cpSync(resolve('src'), join(fixture, 'src'), {
+      recursive: true,
+      filter: (source) => !excludedSrcPaths.has(source),
+    });
+    for (const name of ['scripts', 'astro.config.mjs', 'tsconfig.json']) {
       cpSync(resolve(name), join(fixture, name), { recursive: true });
     }
+    writeFileSync(join(fixture, 'wrangler.jsonc'), readFileSync(resolve('wrangler.jsonc'), 'utf8'));
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
     symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
     writeFileSync(
       join(fixture, 'src/site-routes.ts'),
