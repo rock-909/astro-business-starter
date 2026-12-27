@@ -1197,9 +1197,11 @@ html[data-consent-pending] .cookie-banner[hidden] {
 }
 .cookie-banner p {
   margin: 0;
+  min-width: 0;
   font-size: 0.8125rem;
   line-height: 1.25rem;
   color: var(--muted-foreground);
+  overflow-wrap: break-word;
 }
 .cookie-actions {
   display: flex;
@@ -1207,11 +1209,26 @@ html[data-consent-pending] .cookie-banner[hidden] {
   align-items: center;
   gap: 8px 16px;
 }
-/* Reject and allow are equally easy: two equal columns at least as wide as the longer label. */
+.cookie-banner .button {
+  height: auto;
+  min-height: var(--button-height-sm);
+  max-width: 100%;
+  flex-shrink: 1;
+  padding-block: 6px;
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-align: center;
+}
+.cookie-banner .button .icon {
+  flex-shrink: 0;
+}
+/* Reject and allow are equally easy: two equal columns that shrink or stack safely. */
 .cookie-decisions {
   display: grid;
-  flex: 1;
-  grid-template-columns: 1fr 1fr;
+  flex: 1 1 16.5rem;
+  min-width: 0;
+  max-width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
   gap: 8px;
 }
 .cookie-choices {
@@ -1219,13 +1236,15 @@ html[data-consent-pending] .cookie-banner[hidden] {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0 8px;
+  gap: 4px 8px;
   padding-top: 4px;
   border-top: 1px solid var(--border);
 }
 .cookie-categories {
   display: flex;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   gap: 0 20px;
 }
 .cookie-choices label {
@@ -1497,9 +1516,44 @@ input[type='checkbox'] {
 [data-inquiry-form] > * + * {
   margin-top: 32px;
 }
-/* Empty live regions keep their place in the DOM without adding a gap. */
-[data-inquiry-form] > .form-status:empty {
+/* Empty live regions and hidden draft notices keep their place in the DOM without adding a gap. */
+[data-inquiry-form] > .form-status:empty,
+[data-inquiry-form] > .draft-notice[hidden] + * {
   margin-top: 0;
+}
+.draft-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--card);
+  color: var(--card-foreground);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+.draft-notice[data-state='error'] {
+  border-color: var(--error);
+}
+.draft-notice-copy {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.draft-notice p {
+  margin: 0;
+}
+.draft-notice .draft-notice-error {
+  margin-top: 6px;
+  color: var(--error-foreground);
+}
+.draft-discard {
+  height: auto;
+  min-height: 36px;
+  padding: 6px 12px;
+  white-space: normal;
 }
 .field-pair {
   display: grid;
@@ -1676,7 +1730,7 @@ textarea[aria-invalid='true'] {
   line-height: 1.25rem;
   color: var(--muted-foreground);
 }
-/* No-JS and mailbox notes: quiet cards like the reference site's static fallback. */
+/* No-JS fallback note: quiet card like the reference site's static fallback. */
 .fallback {
   margin: 0 0 24px;
   padding: 24px;
@@ -1687,8 +1741,11 @@ textarea[aria-invalid='true'] {
   font-size: 0.875rem;
   line-height: 1.5rem;
 }
-.inquiry > .fallback {
-  margin: 24px 0 0;
+.fallback p {
+  margin: 0;
+}
+.fallback p + p {
+  margin-top: 12px;
 }
 .fallback a {
   overflow-wrap: anywhere;
@@ -1721,11 +1778,7 @@ textarea[aria-invalid='true'] {
     border-radius: var(--card-radius);
   }
   .cookie-actions {
-    flex-wrap: nowrap;
     justify-content: space-between;
-  }
-  .cookie-decisions {
-    flex: none;
   }
   .cookie-customize[aria-expanded='true'] {
     background: var(--muted);
