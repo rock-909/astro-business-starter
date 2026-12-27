@@ -52,7 +52,9 @@ let activeScript: HTMLScriptElement | undefined;
 let pending = false;
 let cooldownUntil = 0;
 let showingFieldSummary = false;
+let submitAttempted = false;
 let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
+const interactedFields = new Set<FieldName>();
 const rejectedValues: Partial<Record<FieldName, string>> = {};
 const untouchedRestored: Partial<Record<FieldName, string>> = {};
 function clearRejectedValues() {
@@ -350,10 +352,12 @@ discardDraftButton?.addEventListener('click', () => {
     const control = fieldControl(name);
     control.value = '';
     clearFieldError(name);
+    interactedFields.delete(name);
     delete rejectedValues[name];
     delete untouchedRestored[name];
     if (!firstCleared) firstCleared = control;
   }
+  if (!hasRemaining && !form.querySelector('[aria-invalid="true"]')) submitAttempted = false;
   updateMessageCounter();
   if (showingFieldSummary && !form.querySelector('[aria-invalid="true"]')) clearStatus();
   setDraftNoticeVisible(false);
@@ -363,6 +367,16 @@ for (const name of fieldNames) {
   fieldControl(name).addEventListener('blur', (event) => {
     if (pending) return;
     if ((event as FocusEvent).relatedTarget === submit && !submit.disabled) return;
+    const control = fieldControl(name);
+    if (
+      !interactedFields.has(name) &&
+      !submitAttempted &&
+      control.value.trim().length === 0 &&
+      control.getAttribute('aria-invalid') !== 'true' &&
+      rejectedValues[name] === undefined
+    ) {
+      return;
+    }
     applyFieldValidation(name);
   });
 }
@@ -381,6 +395,7 @@ function inquiryFieldFromEvent(
 form.addEventListener('input', (event) => {
   const target = inquiryFieldFromEvent(event.target);
   if (target) {
+    interactedFields.add(target.name as FieldName);
     delete untouchedRestored[target.name as FieldName];
     setDraftNoticeVisible(false);
   }
@@ -403,11 +418,14 @@ form.addEventListener('input', (event) => {
 form.addEventListener('change', (event) => {
   const target = inquiryFieldFromEvent(event.target);
   if (!target) return;
+  interactedFields.add(target.name as FieldName);
   delete untouchedRestored[target.name as FieldName];
   setDraftNoticeVisible(false);
   updateMessageCounter();
 });
 form.addEventListener('reset', () => {
+  interactedFields.clear();
+  submitAttempted = false;
   clearRejectedValues();
   clearUntouchedRestored();
   queueMicrotask(updateMessageCounter);
@@ -622,6 +640,7 @@ if (!siteKey) {
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (pending || Date.now() < cooldownUntil) return;
+  submitAttempted = true;
   clearErrors();
   const data = new FormData(form);
   const fullName = String(data.get('fullName') || '').trim();

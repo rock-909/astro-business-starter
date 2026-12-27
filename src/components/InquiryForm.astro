@@ -57,7 +57,12 @@ const initialMessageCounter = t.messageCounter
     )}
     <div class="field-pair">
       <div class="field">
-        <label for="fullName">{t.fullName}</label>
+        <div class="field-label">
+          <label for="fullName">{t.fullName}</label>
+          <span class="required-marker" aria-hidden="true">
+            *
+          </span>
+        </div>
         <input
           id="fullName"
           name="fullName"
@@ -69,7 +74,12 @@ const initialMessageCounter = t.messageCounter
         <p class="field-error" id="fullName-error" hidden></p>
       </div>
       <div class="field">
-        <label for="email">{t.email}</label>
+        <div class="field-label">
+          <label for="email">{t.email}</label>
+          <span class="required-marker" aria-hidden="true">
+            *
+          </span>
+        </div>
         <input
           id="email"
           name="email"
