@@ -4277,7 +4277,6 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
     const f = form(site, locale);
     const expectedUnavailable =
       f.errors.verificationUnavailable ?? f.submitHelper.verificationUnavailable;
-    expect(expectedUnavailable).not.toBe(f.turnstile.unavailable);
 
     const submit = page.getByRole('button', { name: f.submit, exact: true });
     const status = page.locator('[data-form-status]');
@@ -4298,7 +4297,6 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
     await expect(status).toHaveAttribute('data-state', 'error');
     await expect(status.locator('strong')).toHaveText(f.statusPrefix.error);
     await expect(status).toHaveText(`${f.statusPrefix.error} ${expectedUnavailable}`);
-    await expect(status).not.toContainText(f.turnstile.unavailable);
     await expect(status).not.toContainText(/TURNSTILE_UNAVAILABLE|internal-error|503/i);
     await expect(status).toBeFocused();
     await expect(retryButton).toBeHidden();
@@ -4355,13 +4353,22 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
     await expect(status).toContainText('INQ-');
   }
 
-  // Older locale dictionary without optional errors.verificationUnavailable falls back to localized helper text.
+  // Distinct sentinels prove 503 reads errors.verificationUnavailable (and legacy submitHelper fallback), not turnstile.unavailable.
   const locale = homeLocale(site);
   const f = form(site, locale);
   const targetPath = contactPath(site, locale);
-  await page.route(
-    (url) => url.pathname === targetPath,
-    async (route) => {
+  const routeMatcher = (url: URL) => url.pathname === targetPath;
+  const runPatchedUnavailableCase = async (
+    mutateCopy: (parsed: {
+      errors?: Record<string, unknown>;
+      submitHelper?: Record<string, unknown>;
+      turnstile?: Record<string, unknown>;
+    }) => void,
+    buyerName: string,
+    buyerEmail: string,
+    expectedCopy: string,
+  ) => {
+    await page.route(routeMatcher, async (route) => {
       if (route.request().resourceType() !== 'document') return route.continue();
       const response = await route.fetch();
       const html = (await response.text()).replace(
@@ -4373,28 +4380,59 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
             .replace(/&lt;/g, '<')
             .replace(/&gt;/g, '>')
             .replace(/&amp;/g, '&');
-          const parsed = JSON.parse(decoded) as { errors?: Record<string, unknown> };
-          if (parsed.errors) delete parsed.errors.verificationUnavailable;
+          const parsed = JSON.parse(decoded) as {
+            errors?: Record<string, unknown>;
+            submitHelper?: Record<string, unknown>;
+            turnstile?: Record<string, unknown>;
+          };
+          mutateCopy(parsed);
           return `data-copy="${escapeHtml(JSON.stringify(parsed))}"`;
         },
       );
       await route.fulfill({ response, body: html });
+    });
+    try {
+      await request.post(controlURL, { data: { reset: true, turnstile: 'unavailable' } });
+      await page.goto(targetPath);
+      await dismissConsent(page, site);
+      await page.getByLabel(f.fullName, { exact: true }).fill(buyerName);
+      await page.getByLabel(f.email, { exact: true }).fill(buyerEmail);
+      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      const status = page.locator('[data-form-status]');
+      await expect(status).toHaveAttribute('data-state', 'error');
+      await expect(status).toHaveText(`${f.statusPrefix.error} ${expectedCopy}`);
+      await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
+      await expect(status).toBeFocused();
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue(buyerName);
+    } finally {
+      await page.unroute(routeMatcher);
+    }
+  };
+
+  const serverSentinel = '[Sentinel] Server verification unavailable';
+  const helperSentinel = '[Sentinel] Helper verification unavailable';
+  const widgetSentinel = '[Sentinel] Widget verification unavailable';
+  await runPatchedUnavailableCase(
+    (parsed) => {
+      if (parsed.errors) parsed.errors.verificationUnavailable = serverSentinel;
+      if (parsed.submitHelper) parsed.submitHelper.verificationUnavailable = helperSentinel;
+      if (parsed.turnstile) parsed.turnstile.unavailable = widgetSentinel;
     },
+    'Sentinel Buyer',
+    'sentinel@example.test',
+    serverSentinel,
   );
-  await request.post(controlURL, { data: { reset: true, turnstile: 'unavailable' } });
-  await page.goto(targetPath);
-  await dismissConsent(page, site);
-  await page.getByLabel(f.fullName, { exact: true }).fill('Old Locale Buyer');
-  await page.getByLabel(f.email, { exact: true }).fill('old-locale@example.test');
-  await page.getByRole('button', { name: f.submit, exact: true }).click();
-  const status = page.locator('[data-form-status]');
-  await expect(status).toHaveAttribute('data-state', 'error');
-  await expect(status).toHaveText(
-    `${f.statusPrefix.error} ${f.submitHelper.verificationUnavailable}`,
+
+  // Older locale dictionary without optional errors.verificationUnavailable falls back to localized helper text.
+  await runPatchedUnavailableCase(
+    (parsed) => {
+      if (parsed.errors) delete parsed.errors.verificationUnavailable;
+      if (parsed.turnstile) parsed.turnstile.unavailable = widgetSentinel;
+    },
+    'Old Locale Buyer',
+    'old-locale@example.test',
+    f.submitHelper.verificationUnavailable,
   );
-  await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
-  await expect(status).toBeFocused();
-  await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Old Locale Buyer');
 });
 
 test('429 cooldown uses authoritative timer immune to backward/forward wall-clock skew and preserves token/widget controls', async ({
