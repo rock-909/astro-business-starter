@@ -6521,6 +6521,12 @@ test('short 48x32 logo with long translated menu and CTA fits cleanly at 839/840
         width: 48,
         height: 32,
       },
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
       menus: [
         {
           key: menuKey,
@@ -6533,6 +6539,7 @@ test('short 48x32 logo with long translated menu and CTA fits cleanly at 839/840
         },
       ],
       mutateMessages(messages) {
+        messages.navigation.home = 'Inicio';
         messages.navigation.contactSales = 'Solicitar una cotización técnica';
         const existingMenus =
           messages.navigation.menus && typeof messages.navigation.menus === 'object'
@@ -6889,6 +6896,12 @@ test('multiline wrapped header long submenu stays scrollable and clickable to it
   await withBuiltHeaderFixture(
     {
       prefix: 'astro-multiline-long-submenu-fixture',
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
       menus: [
         {
           key: longMenuKey,
@@ -6905,6 +6918,7 @@ test('multiline wrapped header long submenu stays scrollable and clickable to it
         })),
       ],
       mutateMessages(messages) {
+        messages.navigation.home = 'Home';
         const existingMenus =
           messages.navigation.menus && typeof messages.navigation.menus === 'object'
             ? messages.navigation.menus
