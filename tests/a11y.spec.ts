@@ -1,5 +1,12 @@
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { Locator } from '@playwright/test';
 import { test, expect, type Page, type Site } from './site-test';
 import { axeViolations, violatedRules } from './axe';
+import { startHarness } from './harness.mjs';
+import { testBuildEnv } from './site-config.mjs';
 
 // Every page and every state a visitor meets passes axe's WCAG 2.2 A/AA rules, in both
 // themes, on a phone and on a desktop. The template and the derived-site fixture each run
@@ -662,4 +669,314 @@ test('cookie banner DOM order matches visual order and forward Tab sequence on f
   await page.keyboard.press('Enter');
   await expect(banner).toBeHidden();
   await expect(trigger).toBeFocused();
+});
+
+const cookieLayoutViewports = [
+  { width: 320, height: 256 },
+  { width: 640, height: 800 },
+  { width: 840, height: 800 },
+  { width: 960, height: 800 },
+  { width: 1280, height: 800 },
+] as const;
+
+type CookieTextMode = 'normal' | 'resize200' | 'spacing';
+const cookieTextModes: readonly CookieTextMode[] = ['normal', 'resize200', 'spacing'];
+
+const wcagTextSpacingCss = `
+  * {
+    line-height: 1.5 !important;
+    letter-spacing: 0.12em !important;
+    word-spacing: 0.16em !important;
+  }
+  p {
+    margin-bottom: 2em !important;
+  }
+`;
+
+async function assertControlReachable(
+  page: Page,
+  banner: Locator,
+  control: Locator,
+  label: string,
+  viewportWidth: number,
+) {
+  await expect(control, `${label} visible`).toBeVisible();
+  await control.scrollIntoViewIfNeeded();
+  const [bannerBox, controlBox] = await Promise.all([banner.boundingBox(), control.boundingBox()]);
+  expect(bannerBox, `${label} banner box`).not.toBeNull();
+  expect(controlBox, `${label} control box`).not.toBeNull();
+  expect(controlBox!.width, `${label} positive width`).toBeGreaterThan(0);
+  expect(controlBox!.height, `${label} positive height`).toBeGreaterThan(0);
+  expect(controlBox!.x, `${label} inside card left`).toBeGreaterThanOrEqual(bannerBox!.x - 0.5);
+  expect(controlBox!.x + controlBox!.width, `${label} inside card right`).toBeLessThanOrEqual(
+    bannerBox!.x + bannerBox!.width + 0.5,
+  );
+  expect(controlBox!.x + controlBox!.width, `${label} inside viewport right`).toBeLessThanOrEqual(
+    viewportWidth + 0.5,
+  );
+
+  const hit = await control.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const target = document.elementFromPoint(cx, cy);
+    return {
+      ok: target !== null && (target === el || el.contains(target)),
+      targetTag: target?.tagName ?? null,
+      targetClass: target?.className ?? null,
+    };
+  });
+  expect(hit.ok, `${label} pointer hit-test (got ${hit.targetTag}.${hit.targetClass})`).toBe(true);
+}
+
+async function assertBannerLayoutAndInteractions(
+  page: Page,
+  cookie: {
+    title: string;
+    customize: string;
+    rejectAll: string;
+    acceptAll: string;
+    saveChoices: string;
+    analytics: string;
+    advertising: string;
+  },
+  viewport: { width: number; height: number },
+  mode: CookieTextMode,
+  contextLabel: string,
+  checkCompactSingleRow: boolean,
+) {
+  const banner = page.getByRole('region', { name: cookie.title });
+  await expect(banner, `${contextLabel} banner visible`).toBeVisible();
+
+  const customize = banner.locator('[data-consent-customize]');
+  const reject = banner.locator('[data-consent-reject]');
+  const accept = banner.locator('[data-consent-accept]');
+  const save = banner.locator('[data-consent-save]');
+  const analytics = banner.getByRole('checkbox', { name: cookie.analytics, exact: true });
+  const advertising = banner.getByRole('checkbox', { name: cookie.advertising, exact: true });
+
+  await expect(customize).toHaveAccessibleName(cookie.customize);
+  await expect(reject).toHaveAccessibleName(cookie.rejectAll);
+  await expect(accept).toHaveAccessibleName(cookie.acceptAll);
+
+  const checkOverflow = async (phase: string) => {
+    const metrics = await banner.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const scrollWithBanner = document.documentElement.scrollWidth;
+      const prevHidden = (el as HTMLElement).hidden;
+      const prevDisplay = (el as HTMLElement).style.display;
+      (el as HTMLElement).style.setProperty('display', 'none', 'important');
+      const scrollWithoutBanner = document.documentElement.scrollWidth;
+      (el as HTMLElement).style.display = prevDisplay;
+      (el as HTMLElement).hidden = prevHidden;
+      return {
+        bannerScrollWidth: el.scrollWidth,
+        bannerClientWidth: el.clientWidth,
+        bannerLeft: rect.left,
+        bannerRight: rect.right,
+        viewportWidth: window.innerWidth,
+        scrollWithBanner,
+        scrollWithoutBanner,
+      };
+    });
+    expect(
+      metrics.bannerScrollWidth,
+      `${contextLabel} (${phase}) .cookie-banner scrollWidth <= clientWidth`,
+    ).toBeLessThanOrEqual(metrics.bannerClientWidth);
+    expect(
+      metrics.bannerLeft,
+      `${contextLabel} (${phase}) .cookie-banner left >= 0`,
+    ).toBeGreaterThanOrEqual(-0.5);
+    expect(
+      metrics.bannerRight,
+      `${contextLabel} (${phase}) .cookie-banner right <= viewport`,
+    ).toBeLessThanOrEqual(metrics.viewportWidth + 0.5);
+    expect(
+      metrics.scrollWithBanner,
+      `${contextLabel} (${phase}) cookie banner must not cause page horizontal overflow`,
+    ).toBeLessThanOrEqual(Math.max(metrics.viewportWidth, metrics.scrollWithoutBanner));
+  };
+
+  await checkOverflow('collapsed');
+
+  if (checkCompactSingleRow && mode === 'normal' && viewport.width === 1280) {
+    const [cBox, rBox, aBox] = await Promise.all([
+      customize.boundingBox(),
+      reject.boundingBox(),
+      accept.boundingBox(),
+    ]);
+    expect(
+      cBox!.x + cBox!.width,
+      `${contextLabel} compact single-row customize < reject`,
+    ).toBeLessThan(rBox!.x);
+    expect(
+      rBox!.x + rBox!.width,
+      `${contextLabel} compact single-row reject < accept`,
+    ).toBeLessThan(aBox!.x);
+  }
+
+  await assertControlReachable(
+    page,
+    banner,
+    customize,
+    `${contextLabel} customize`,
+    viewport.width,
+  );
+  await assertControlReachable(page, banner, reject, `${contextLabel} reject`, viewport.width);
+  await assertControlReachable(page, banner, accept, `${contextLabel} accept`, viewport.width);
+
+  // Keyboard Tab reachability in DOM/visual order (collapsed).
+  await customize.focus();
+  await expect(customize, `${contextLabel} focus customize`).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(reject, `${contextLabel} Tab -> reject`).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(accept, `${contextLabel} Tab -> accept`).toBeFocused();
+
+  // Expand choices and verify expanded controls and Tab order.
+  await customize.scrollIntoViewIfNeeded();
+  await customize.click();
+  await expect(customize).toHaveAttribute('aria-expanded', 'true');
+  await expect(save).toHaveAccessibleName(cookie.saveChoices);
+
+  await checkOverflow('expanded');
+  await assertControlReachable(page, banner, save, `${contextLabel} save`, viewport.width);
+
+  await accept.focus();
+  await page.keyboard.press('Tab');
+  await expect(analytics, `${contextLabel} Tab -> analytics`).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(advertising, `${contextLabel} Tab -> advertising`).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(save, `${contextLabel} Tab -> save`).toBeFocused();
+}
+
+test('cookie banner stays unclipped and reachable across 200% text scaling, SC 1.4.12 text spacing, and viewports', async ({
+  page,
+  site,
+}) => {
+  test.setTimeout(90_000);
+  const cdp = await page.context().newCDPSession(page);
+
+  for (const mode of cookieTextModes) {
+    if (mode === 'resize200') {
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32, fixed: 26 } });
+    } else {
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16, fixed: 13 } });
+    }
+
+    for (const locale of site.locales) {
+      const { cookie } = site.messages(locale);
+      const url = site.pathFor(locale, 'home');
+
+      for (const viewport of cookieLayoutViewports) {
+        await page.setViewportSize(viewport);
+        await page.goto(url);
+        if (mode === 'spacing') {
+          await page.addStyleTag({ content: wcagTextSpacingCss });
+        }
+        await assertBannerLayoutAndInteractions(
+          page,
+          cookie,
+          viewport,
+          mode,
+          `${locale} ${mode} ${viewport.width}x${viewport.height}`,
+          true,
+        );
+      }
+    }
+  }
+});
+
+test('cookie banner handles longer translated button labels without clipping or overflow', async ({
+  page,
+  site,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'template', 'isolated longer-copy build runs once');
+  test.setTimeout(90_000);
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'astro-cookie-long-copy-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | null = null;
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ]) {
+      cpSync(resolve('.', name), join(tempRoot, name), { recursive: true });
+    }
+    writeFileSync(
+      join(tempRoot, 'package.json'),
+      JSON.stringify({ type: 'module', private: true }),
+    );
+    symlinkSync(resolve('.', 'node_modules'), join(tempRoot, 'node_modules'), 'dir');
+
+    const locale = site.locales[0];
+    const messagesPath = join(tempRoot, `src/content/${locale}/messages.json`);
+    const messages = JSON.parse(readFileSync(messagesPath, 'utf8')) as {
+      cookie: {
+        title: string;
+        customize: string;
+        rejectAll: string;
+        acceptAll: string;
+        saveChoices: string;
+        analytics: string;
+        advertising: string;
+      };
+    };
+    messages.cookie.customize = 'Configure optional preferences';
+    messages.cookie.rejectAll = 'Decline all optional cookies';
+    messages.cookie.acceptAll = 'Accept all optional cookies';
+    messages.cookie.saveChoices = 'Save selected cookie preferences';
+    writeFileSync(messagesPath, JSON.stringify(messages, null, 2));
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: tempRoot,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ...testBuildEnv,
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `isolated longer-copy build failed:\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ port: 0, root: tempRoot });
+    const cdp = await page.context().newCDPSession(page);
+    const homeUrl = `${harness.url}${site.pathFor(locale, 'home')}`;
+
+    for (const mode of cookieTextModes) {
+      if (mode === 'resize200') {
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32, fixed: 26 } });
+      } else {
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16, fixed: 13 } });
+      }
+      for (const viewport of cookieLayoutViewports) {
+        await page.setViewportSize(viewport);
+        await page.goto(homeUrl);
+        if (mode === 'spacing') {
+          await page.addStyleTag({ content: wcagTextSpacingCss });
+        }
+        await assertBannerLayoutAndInteractions(
+          page,
+          messages.cookie,
+          viewport,
+          mode,
+          `long-copy ${mode} ${viewport.width}x${viewport.height}`,
+          false,
+        );
+      }
+    }
+  } finally {
+    if (harness) await harness.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });
