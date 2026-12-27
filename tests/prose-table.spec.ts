@@ -298,52 +298,74 @@ async function verifyKeyboardScrollToLastCell(page: Page, tableIndex: number) {
   await container.focus();
   await expect(container).toBeFocused();
 
-  const initialScrollLeft = await container.evaluate((el) => el.scrollLeft);
-  expect(initialScrollLeft).toBe(0);
-
-  // Press ArrowRight until the last header and last cell in the first body row are visible
-  // inside the scroll container (instant under reduced motion).
-  for (let step = 0; step < 30; step++) {
-    const reached = await container.evaluate((el) => {
+  const readState = () =>
+    container.evaluate((el) => {
       const containerRect = el.getBoundingClientRect();
       const lastHeader = el.querySelector<HTMLElement>('thead th:last-child');
       const lastCell = el.querySelector<HTMLElement>('tbody tr:first-child td:last-child');
-      if (!lastHeader || !lastCell) return false;
-      const headerRect = lastHeader.getBoundingClientRect();
-      const cellRect = lastCell.getBoundingClientRect();
-      return (
-        headerRect.right <= containerRect.right + 1 &&
-        headerRect.left >= containerRect.left - 1 &&
-        cellRect.right <= containerRect.right + 1 &&
-        cellRect.left >= containerRect.left - 1
+      const headerRect = lastHeader?.getBoundingClientRect();
+      const cellRect = lastCell?.getBoundingClientRect();
+      return {
+        scrollLeft: el.scrollLeft,
+        maxScrollLeft: Math.max(0, el.scrollWidth - el.clientWidth),
+        headerVisible:
+          !!headerRect &&
+          headerRect.right <= containerRect.right + 1 &&
+          headerRect.left >= containerRect.left - 1,
+        cellVisible:
+          !!cellRect &&
+          cellRect.right <= containerRect.right + 1 &&
+          cellRect.left >= containerRect.left - 1,
+      };
+    });
+
+  let state = await readState();
+  expect(state.scrollLeft, 'initial .content-table scrollLeft').toBe(0);
+  expect(state.maxScrollLeft, '.content-table has horizontal overflow to scroll').toBeGreaterThan(
+    0,
+  );
+
+  // Press ArrowRight and wait for each real scroll movement to advance and settle until both
+  // the last header and last cell in the first body row enter the container's visible bounds.
+  while (
+    !(state.headerVisible && state.cellVisible) &&
+    state.scrollLeft < state.maxScrollLeft - 1
+  ) {
+    const prevScrollLeft = state.scrollLeft;
+    await container.evaluate((el) => {
+      const tracked = el as HTMLElement & { __scrollSettled?: boolean };
+      tracked.__scrollSettled = false;
+      el.addEventListener(
+        'scrollend',
+        () => {
+          tracked.__scrollSettled = true;
+        },
+        { once: true },
       );
     });
-    if (reached) break;
+
     await page.keyboard.press('ArrowRight');
+
+    await expect
+      .poll(
+        () =>
+          container.evaluate((el, previous) => {
+            const tracked = el as HTMLElement & { __scrollSettled?: boolean };
+            return tracked.__scrollSettled === true && el.scrollLeft > previous;
+          }, prevScrollLeft),
+        {
+          message: 'ArrowRight advances and settles .content-table scrollLeft',
+          intervals: [50, 100, 100],
+        },
+      )
+      .toBe(true);
+
+    state = await readState();
   }
 
-  const finalState = await container.evaluate((el) => {
-    const containerRect = el.getBoundingClientRect();
-    const lastHeader = el.querySelector<HTMLElement>('thead th:last-child');
-    const lastCell = el.querySelector<HTMLElement>('tbody tr:first-child td:last-child');
-    const headerRect = lastHeader?.getBoundingClientRect();
-    const cellRect = lastCell?.getBoundingClientRect();
-    return {
-      scrollLeft: el.scrollLeft,
-      headerVisible:
-        !!headerRect &&
-        headerRect.right <= containerRect.right + 1 &&
-        headerRect.left >= containerRect.left - 1,
-      cellVisible:
-        !!cellRect &&
-        cellRect.right <= containerRect.right + 1 &&
-        cellRect.left >= containerRect.left - 1,
-    };
-  });
-
-  expect(finalState.scrollLeft, 'ArrowRight scrolled .content-table').toBeGreaterThan(0);
-  expect(finalState.headerVisible, 'last header reachable via keyboard').toBe(true);
-  expect(finalState.cellVisible, 'last cell reachable via keyboard').toBe(true);
+  expect(state.scrollLeft, 'ArrowRight scrolled .content-table').toBeGreaterThan(0);
+  expect(state.headerVisible, 'last header reachable via keyboard').toBe(true);
+  expect(state.cellVisible, 'last cell reachable via keyboard').toBe(true);
 }
 
 test('wide prose tables scroll cleanly without crushing words or overflowing page across viewports, locales, and TOC modes', async ({
@@ -351,8 +373,6 @@ test('wide prose tables scroll cleanly without crushing words or overflowing pag
   site,
   siteRoot,
 }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-
   for (const locale of site.locales as Locale[]) {
     const basePath = pickContentPagePath(site, locale);
 
@@ -423,7 +443,6 @@ test('alternate 6-column B2B table scrolls cleanly without mid-word crushing acr
   site,
   siteRoot,
 }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' });
   const locale = site.locales[0] as Locale;
   const basePath = pickContentPagePath(site, locale);
   const rendered = await renderStaticContent(siteRoot, locale, ALTERNATE_MARKDOWN, true);
@@ -468,7 +487,6 @@ test('prose table containment and scrolling hold with JavaScript disabled and at
   const context = await browser.newContext({
     baseURL,
     javaScriptEnabled: false,
-    reducedMotion: 'reduce',
     viewport: { width: 390, height: 844 },
   });
 
