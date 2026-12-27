@@ -52,6 +52,7 @@ let readyTimer: ReturnType<typeof setTimeout> | undefined;
 let activeScript: HTMLScriptElement | undefined;
 let pending = false;
 let cooldownActive = false;
+let announceRateLimitReady = false;
 let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
 let showingFieldSummary = false;
 let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
@@ -103,8 +104,16 @@ function retireDraftNotice() {
   clearUntouchedRestored();
   setDraftNoticeVisible(false);
 }
+function canSubmitNow(): boolean {
+  return !pending && !cooldownActive && Boolean(token);
+}
+function announceRateLimitReadyIfReady() {
+  if (!announceRateLimitReady || !canSubmitNow()) return;
+  announceRateLimitReady = false;
+  inform(copy.errors.rateLimitReady);
+}
 function syncButton() {
-  submit.disabled = pending || !token || cooldownActive;
+  submit.disabled = !canSubmitNow();
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
   const helper = submit.disabled ? disabledReason() : '';
   submitHelper.textContent = helper;
@@ -473,6 +482,7 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
         );
         verificationNote('');
         syncButton();
+        announceRateLimitReadyIfReady();
         if (hadFocus) focusVerificationRecoveryTarget();
       },
       'before-interactive-callback': () => {
@@ -624,12 +634,14 @@ if (!siteKey) {
 function startCooldown() {
   if (cooldownTimer !== undefined) clearTimeout(cooldownTimer);
   cooldownActive = true;
+  announceRateLimitReady = false;
   cooldownTimer = setTimeout(() => {
     cooldownTimer = undefined;
     cooldownActive = false;
     if (!pending) {
-      inform(copy.errors.rateLimitReady);
+      announceRateLimitReady = true;
       syncButton();
+      announceRateLimitReadyIfReady();
     }
   }, RATE_LIMIT_COOLDOWN_MS);
 }
@@ -657,6 +669,7 @@ form.addEventListener('submit', async (event) => {
   }
   clearRejectedValues();
   pending = true;
+  announceRateLimitReady = false;
   // Announce the wait and keep focus off <body> while the button and fields are disabled.
   inform(copy.submitting);
   if (form.contains(document.activeElement)) status.focus();
