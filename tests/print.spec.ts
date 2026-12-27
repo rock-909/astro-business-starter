@@ -583,10 +583,18 @@ test('real A4 PDF export (printBackground: false) succeeds cleanly for configure
     expect(response?.status(), targetPath).toBe(200);
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
+    const expectedHeading = (await page.locator('main h1').textContent())?.trim() ?? '';
+    expect(expectedHeading.length, `${targetPath} non-empty heading`).toBeGreaterThan(0);
+
     const pdf = await page.pdf({ format: 'A4', printBackground: false });
     expect(pdf.subarray(0, 5).toString('ascii'), `${targetPath} PDF header`).toBe('%PDF-');
     expect(pdf.length, `${targetPath} PDF bytes`).toBeGreaterThan(1024);
     expect(countPdfPages(pdf), `${targetPath} PDF page count`).toBeGreaterThanOrEqual(1);
+    const pdfText = normalizePdfText(extractPdfPagesText(pdf).join('\n'));
+    expect(pdfText.length, `${targetPath} decoded PDF text non-empty`).toBeGreaterThan(0);
+    expect(pdfText, `${targetPath} decoded PDF preserves heading`).toContain(
+      normalizePdfText(expectedHeading),
+    );
   }
 });
 
@@ -1063,9 +1071,21 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
   ]
     .filter(Boolean)
     .join(', ');
-  const hasContactMethods = Boolean(
-    site.site.contact.email || site.site.contact.phone || site.site.contact.whatsapp || address,
+  const hasActionableContactChannel = Boolean(
+    site.site.contact.email || site.site.contact.phone || site.site.contact.whatsapp,
   );
+  const hasContactMethods = Boolean(hasActionableContactChannel || address);
+
+  const syntheticLeakStrings = [
+    'SYNTH_BUYER_NAME',
+    'synth.buyer@example.invalid',
+    'SYNTH_MESSAGE_BODY',
+    'SYNTH_FIELD_ERR',
+    'SYNTH_FORM_ERR',
+    'SYNTH_LEAK_QUERY',
+    'SYNTH_LEAK_TOKEN',
+    'SYNTH_LEAK_HASH',
+  ] as const;
 
   for (const locale of site.locales as readonly Locale[]) {
     const contactPath = site.pathFor(locale, contactPage.key);
@@ -1077,6 +1097,9 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
     );
     expect(response?.status(), contactPath).toBe(200);
 
+    const contactHeading = (await page.locator('main h1').textContent())?.trim() ?? '';
+    expect(contactHeading.length, `${contactPath} non-empty heading`).toBeGreaterThan(0);
+
     // Screen preconditions: form controls visible; print-only fallback URL hidden on screen.
     await expect(page.locator('#fullName')).toBeVisible();
     await expect(page.locator('#email')).toBeVisible();
@@ -1084,9 +1107,12 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
     await expect(page.locator('[data-submit]')).toBeVisible();
     if (hasContactMethods) {
       await expect(page.locator('.contact-methods')).toBeVisible();
-      expect(await page.locator('.contact-print-url').count()).toBe(0);
     } else {
       expect(await page.locator('.contact-methods').count()).toBe(0);
+    }
+    if (hasActionableContactChannel) {
+      expect(await page.locator('.contact-print-url').count()).toBe(0);
+    } else {
       const printUrlScreen = await page.locator('.contact-print-url').evaluate((el) => ({
         display: getComputedStyle(el).display,
         width: el.getBoundingClientRect().width,
@@ -1212,6 +1238,21 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
 
     if (hasContactMethods) {
       await expect(page.locator('.contact-methods')).toBeVisible();
+      if (site.site.contact.email) {
+        await expect(page.locator('.contact-methods')).toContainText(site.site.contact.email);
+      }
+      if (site.site.contact.phone) {
+        await expect(page.locator('.contact-methods')).toContainText(site.site.contact.phone);
+      }
+      if (site.site.contact.whatsapp) {
+        await expect(page.locator('.contact-methods')).toContainText(site.site.contact.whatsapp);
+      }
+      if (address) {
+        await expect(page.locator('.contact-methods address')).toContainText(address);
+      }
+    }
+    if (hasActionableContactChannel) {
+      expect(await page.locator('.contact-print-url').count()).toBe(0);
     } else {
       await expect(page.locator('.contact-print-url')).toBeVisible();
       await expect(page.locator('.contact-print-url a')).toHaveAttribute(
@@ -1221,30 +1262,46 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
       await expect(page.locator('.contact-print-url')).toContainText(expectedCanonicalUrl);
     }
 
-    // Verify real A4 PDF has zero synthetic form values, errors, query params, or hashes.
+    // Verify real A4 PDF decodes known-visible content BEFORE checking privacy negatives.
     const errorStatePdf = await page.pdf({ format: 'A4', printBackground: false });
     const errorStateText = normalizePdfText(extractPdfPagesText(errorStatePdf).join('\n'));
-    for (const forbidden of [
-      'SYNTH_BUYER_NAME',
-      'synth.buyer@example.invalid',
-      'SYNTH_MESSAGE_BODY',
-      'SYNTH_FIELD_ERR',
-      'SYNTH_FORM_ERR',
-      'SYNTH_LEAK_QUERY',
-      'SYNTH_LEAK_TOKEN',
-      'SYNTH_LEAK_HASH',
-    ]) {
-      expect(errorStateText, `${contactPath} PDF must not leak ${forbidden}`).not.toContain(
-        forbidden,
+    expect(errorStateText.length, `${contactPath} error-state PDF decoded text`).toBeGreaterThan(0);
+    expect(errorStateText, `${contactPath} PDF preserves contact heading`).toContain(
+      normalizePdfText(contactHeading),
+    );
+    if (expectedPrivacyText.trim()) {
+      expect(errorStateText, `${contactPath} PDF preserves privacy notice`).toContain(
+        normalizePdfText(expectedPrivacyText),
       );
     }
-    if (hasContactMethods && site.site.contact.email) {
+    if (site.site.contact.email) {
       expect(errorStateText, `${contactPath} PDF preserves contact email`).toContain(
         normalizePdfText(site.site.contact.email),
       );
-    } else if (!hasContactMethods) {
+    }
+    if (site.site.contact.phone) {
+      expect(errorStateText, `${contactPath} PDF preserves contact phone`).toContain(
+        normalizePdfText(site.site.contact.phone),
+      );
+    }
+    if (site.site.contact.whatsapp) {
+      expect(errorStateText, `${contactPath} PDF preserves contact whatsapp`).toContain(
+        normalizePdfText(site.site.contact.whatsapp),
+      );
+    }
+    if (address) {
+      expect(errorStateText, `${contactPath} PDF preserves company address/location`).toContain(
+        normalizePdfText(address),
+      );
+    }
+    if (!hasActionableContactChannel) {
       expect(errorStateText, `${contactPath} PDF includes canonical contact URL`).toContain(
         normalizePdfText(expectedCanonicalUrl),
+      );
+    }
+    for (const forbidden of syntheticLeakStrings) {
+      expect(errorStateText, `${contactPath} PDF must not leak ${forbidden}`).not.toContain(
+        forbidden,
       );
     }
 
@@ -1286,9 +1343,28 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
 
     const receiptPdf = await page.pdf({ format: 'A4', printBackground: false });
     const receiptText = normalizePdfText(extractPdfPagesText(receiptPdf).join('\n'));
+    expect(receiptText.length, `${contactPath} receipt PDF decoded text`).toBeGreaterThan(0);
+    expect(receiptText, `${contactPath} receipt PDF preserves contact heading`).toContain(
+      normalizePdfText(contactHeading),
+    );
     expect(receiptText, `${contactPath} PDF preserves success receipt reference`).toContain(
       'INQ-SYNTH-7788',
     );
+    if (site.site.contact.phone) {
+      expect(receiptText, `${contactPath} receipt PDF preserves contact phone`).toContain(
+        normalizePdfText(site.site.contact.phone),
+      );
+    }
+    if (!hasActionableContactChannel) {
+      expect(receiptText, `${contactPath} receipt PDF includes canonical contact URL`).toContain(
+        normalizePdfText(expectedCanonicalUrl),
+      );
+    }
+    for (const forbidden of syntheticLeakStrings) {
+      expect(receiptText, `${contactPath} receipt PDF must not leak ${forbidden}`).not.toContain(
+        forbidden,
+      );
+    }
 
     await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
     await expect(page.locator('#fullName')).toBeVisible();
@@ -1367,9 +1443,18 @@ test('fixture-owned inquiry draft notice stays hidden while privacy notice links
   await expect(fixtureLinks.nth(1)).toBeVisible();
   await expect(fixtureLinks.nth(1)).toHaveAttribute('href', termsHref);
 
-  // Real A4 PDF: draft notice text/button never leaks; privacy notice and links are preserved.
+  // Real A4 PDF: positively verify visible heading & privacy links BEFORE privacy negatives.
   const pdf = await page.pdf({ format: 'A4', printBackground: false });
   const pdfText = normalizePdfText(extractPdfPagesText(pdf).join('\n'));
+  expect(pdfText.length, 'fixture PDF decoded text non-empty').toBeGreaterThan(0);
+  for (const required of [
+    'InquiryPrintFixture',
+    'SYNTH_FIXTURE_PRIVACY_PREFIX',
+    'SYNTH_FIXTURE_PRIVACY_LINK',
+    'SYNTH_FIXTURE_TERMS_LINK',
+  ]) {
+    expect(pdfText, `fixture PDF preserves ${required}`).toContain(required);
+  }
   for (const forbidden of [
     'SYNTH_FIXTURE_DRAFT_RESTORED',
     'SYNTH_FIXTURE_DRAFT_ERROR',
@@ -1377,12 +1462,149 @@ test('fixture-owned inquiry draft notice stays hidden while privacy notice links
   ]) {
     expect(pdfText, `fixture PDF must not leak ${forbidden}`).not.toContain(forbidden);
   }
-  for (const required of [
-    'SYNTH_FIXTURE_PRIVACY_PREFIX',
-    'SYNTH_FIXTURE_PRIVACY_LINK',
-    'SYNTH_FIXTURE_TERMS_LINK',
-  ]) {
-    expect(pdfText, `fixture PDF preserves ${required}`).toContain(required);
+});
+
+test('fixture-owned country-only and phone-only contact print channels assert positive PDF text before privacy negatives', async ({
+  page,
+  site,
+}) => {
+  const locale = site.locales[0] as Locale;
+  const contactPage = site.pages.find((entry) => (entry.kind as string) === 'contact');
+  const targetPath = site.pathFor(locale, pickPrintablePageKey(site));
+  const canonicalContactUrl = contactPage
+    ? site.canonical(locale, contactPage.key)
+    : new URL(site.pathFor(locale, site.pages[0].key), site.site.baseUrl).href;
+
+  const syntheticLeakStrings = [
+    'SYNTH_BUYER_NAME',
+    'synth.buyer@example.invalid',
+    'SYNTH_MESSAGE_BODY',
+    'SYNTH_FIELD_ERR',
+    'SYNTH_FORM_ERR',
+    'SYNTH_LEAK_QUERY',
+    'SYNTH_LEAK_TOKEN',
+    'SYNTH_LEAK_HASH',
+  ] as const;
+
+  const scenarios = [
+    {
+      name: 'country-only',
+      probePath: '/__print-contact-country-only-probe',
+      heading: 'Country Only Contact Fixture',
+      contactMethodsHtml:
+        '<section class="contact-methods"><h2>Direct</h2><address>SynthCountryOnly</address></section>',
+      includePrintUrl: true,
+      privacyText: 'SYNTH_COUNTRY_PRIVACY_NOTICE',
+      requiredPdfTokens: [
+        'CountryOnlyContactFixture',
+        'SynthCountryOnly',
+        normalizePdfText(canonicalContactUrl),
+        'SYNTH_COUNTRY_PRIVACY_NOTICE',
+      ],
+      forbiddenExtraTokens: [] as string[],
+    },
+    {
+      name: 'phone-only',
+      probePath: '/__print-contact-phone-only-probe',
+      heading: 'Phone Only Contact Fixture',
+      contactMethodsHtml:
+        '<section class="contact-methods"><h2>Direct</h2><a class="text-link" href="tel:+1-555-0199">+1-555-0199</a></section>',
+      includePrintUrl: false,
+      privacyText: 'SYNTH_PHONE_PRIVACY_NOTICE',
+      requiredPdfTokens: ['PhoneOnlyContactFixture', '+1-555-0199', 'SYNTH_PHONE_PRIVACY_NOTICE'],
+      forbiddenExtraTokens: [normalizePdfText(canonicalContactUrl)],
+    },
+  ] as const;
+
+  for (const scenario of scenarios) {
+    await page.route(`**${scenario.probePath}*`, async (route) => {
+      const baseResponse = await route.fetch({
+        url: new URL(targetPath, route.request().url()).href,
+      });
+      const baseHtml = await baseResponse.text();
+      const printUrlHtml = scenario.includePrintUrl
+        ? `<p class="contact-print-url"><a class="text-link" href="${canonicalContactUrl}">${canonicalContactUrl}</a></p>`
+        : '';
+      const probeMain = [
+        '<main id="main-content" tabindex="-1">',
+        '<div class="page-narrow page-split">',
+        '<div class="page-main">',
+        `<header class="page-header"><h1>${scenario.heading}</h1></header>`,
+        scenario.contactMethodsHtml,
+        printUrlHtml,
+        '</div>',
+        '<div class="page-aside">',
+        '<section class="inquiry" id="inquiry" aria-label="Contact form">',
+        '<form data-inquiry-form novalidate>',
+        '<div class="field"><label for="fullName">Name</label><input id="fullName" value="SYNTH_BUYER_NAME" /><p class="field-error" id="fullName-error">SYNTH_FIELD_ERR</p></div>',
+        '<div class="field"><label for="email">Email</label><input id="email" value="synth.buyer@example.invalid" /></div>',
+        '<div class="field"><label for="message">Message</label><textarea id="message">SYNTH_MESSAGE_BODY</textarea></div>',
+        '<div class="form-status" data-form-status data-state="error">Error: SYNTH_FORM_ERR</div>',
+        '<div class="submit-actions"><button type="submit" class="button">Send</button></div>',
+        `<p class="privacy-notice">${scenario.privacyText}</p>`,
+        '</form>',
+        '</section>',
+        '</div>',
+        '</div>',
+        '</main>',
+      ].join('');
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: baseHtml.replace(/<main\b[^>]*>[\s\S]*?<\/main>/, probeMain),
+      });
+    });
+
+    await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
+    const response = await page.goto(
+      `${scenario.probePath}?utm_source=SYNTH_LEAK_QUERY&token=SYNTH_LEAK_TOKEN#SYNTH_LEAK_HASH`,
+    );
+    expect(response?.status(), scenario.name).toBe(200);
+
+    // Screen preconditions: .contact-methods visible; .contact-print-url hidden on screen if present.
+    await expect(page.locator('.contact-methods')).toBeVisible();
+    if (scenario.includePrintUrl) {
+      const printUrlScreen = await page.locator('.contact-print-url').evaluate((el) => ({
+        display: getComputedStyle(el).display,
+        width: el.getBoundingClientRect().width,
+        height: el.getBoundingClientRect().height,
+      }));
+      expect(printUrlScreen.display, `${scenario.name} screen .contact-print-url`).toBe('none');
+      expect(printUrlScreen.width).toBe(0);
+      expect(printUrlScreen.height).toBe(0);
+    } else {
+      expect(
+        await page.locator('.contact-print-url').count(),
+        `${scenario.name} no .contact-print-url`,
+      ).toBe(0);
+    }
+
+    // Print media assertions.
+    await page.emulateMedia({ media: 'print', colorScheme: 'light' });
+    await expect(page.locator('.contact-methods')).toBeVisible();
+    if (scenario.includePrintUrl) {
+      await expect(page.locator('.contact-print-url')).toBeVisible();
+      await expect(page.locator('.contact-print-url a')).toHaveAttribute(
+        'href',
+        canonicalContactUrl,
+      );
+    } else {
+      expect(
+        await page.locator('.contact-print-url').count(),
+        `${scenario.name} print no .contact-print-url`,
+      ).toBe(0);
+    }
+
+    // Real A4 PDF: positive known-visible decode assertions MUST run before privacy negatives.
+    const pdf = await page.pdf({ format: 'A4', printBackground: false });
+    const pdfText = normalizePdfText(extractPdfPagesText(pdf).join('\n'));
+    expect(pdfText.length, `${scenario.name} PDF decoded text non-empty`).toBeGreaterThan(0);
+    for (const required of scenario.requiredPdfTokens) {
+      expect(pdfText, `${scenario.name} PDF preserves ${required}`).toContain(required);
+    }
+    for (const forbidden of [...syntheticLeakStrings, ...scenario.forbiddenExtraTokens]) {
+      expect(pdfText, `${scenario.name} PDF must not leak ${forbidden}`).not.toContain(forbidden);
+    }
   }
 });
 

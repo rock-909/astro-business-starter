@@ -41,10 +41,11 @@ const address = [
 ]
   .filter(Boolean)
   .join(', ');
-// Without any configured method the whole block stays out, like the reference site.
-const hasContactMethods = Boolean(
-  site.contact.email || site.contact.phone || site.contact.whatsapp || address,
+const hasActionableContactChannel = Boolean(
+  site.contact.email || site.contact.phone || site.contact.whatsapp,
 );
+// Without any configured method the whole block stays out, like the reference site.
+const hasContactMethods = Boolean(hasActionableContactChannel || address);
 const contactUrl = kind === 'contact' ? canonical(locale, page) : '';
 ---
 
@@ -92,7 +93,7 @@ const contactUrl = kind === 'contact' ? canonical(locale, page) : '';
             {address && <address>{address}</address>}
           </section>
         )}
-        {kind === 'contact' && !hasContactMethods && (
+        {kind === 'contact' && !hasActionableContactChannel && (
           <p class="contact-print-url">
             <a class="text-link" href={contactUrl}>
               {contactUrl}
