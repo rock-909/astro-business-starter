@@ -29,6 +29,12 @@ const navPages = pages.filter(
 const pageLabel = (key: PageKey) =>
   key === 'home' ? t.navigation.home : pageContent(locale, key).metadata.title;
 const current = (key: PageKey) => (key === page && !notFound ? ('page' as const) : undefined);
+const activeSection = (menu: NavMenu) =>
+  menu.groups.some((group) =>
+    group.links.some((link) => 'page' in link && current(link.page) === 'page'),
+  )
+    ? ('true' as const)
+    : undefined;
 const languageHref = (language: Locale) =>
   notFound ? pathFor(language, 'home') : pathFor(language, page);
 // Typed wide: on a single-language site the comparisons below would otherwise infer `never`.
@@ -84,6 +90,7 @@ const links = (menu: NavMenu, links: readonly NavMenuLink[]) =>
                   aria-expanded="false"
                   aria-controls={`header-nav-panel-${menu.key}`}
                   data-nav-trigger={menu.key}
+                  data-active-section={activeSection(menu)}
                 >
                   {labels.label}
                   <Icon name="chevron" class="chevron" />
@@ -203,7 +210,7 @@ const links = (menu: NavMenu, links: readonly NavMenuLink[]) =>
                   return (
                     <li>
                       <details class="mobile-group" name="mobile-navigation-groups">
-                        <summary class="mobile-nav-item">
+                        <summary class="mobile-nav-item" data-active-section={activeSection(menu)}>
                           {labels.label}
                           <Icon name="chevron" class="icon chevron" />
                         </summary>

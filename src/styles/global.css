@@ -477,7 +477,7 @@ html {
   font-weight: 500;
   white-space: nowrap;
 }
-.header-nav-item[aria-current='page'] {
+.header-nav-item:is([aria-current='page'], [data-active-section='true']) {
   font-weight: 600;
   text-decoration-line: underline;
   text-decoration-thickness: 2px;
@@ -485,12 +485,14 @@ html {
   text-underline-offset: 6px;
   text-decoration-skip-ink: none;
 }
-.header-nav-item:is([aria-current='page'], [aria-expanded='true']),
+.header-nav-item:is([aria-current='page'], [data-active-section='true'], [aria-expanded='true']),
 [data-header-nav] > li:hover > .header-nav-item {
   color: var(--foreground);
 }
 [data-header-nav]:has(> li:hover) > li:not(:hover) > .header-nav-item,
-[data-header-nav]:has([aria-expanded='true']) > li:not(:hover) > [aria-current='page'] {
+[data-header-nav]:has([aria-expanded='true'])
+  > li:not(:hover)
+  > :is([aria-current='page'], [data-active-section='true']:not([aria-expanded='true'])) {
   color: var(--muted-foreground);
 }
 .site-header svg {
@@ -729,11 +731,11 @@ summary::-webkit-details-marker {
   font-size: 1rem;
   font-weight: 500;
 }
-.mobile-nav-item:is(:hover, [aria-current='page']),
+.mobile-nav-item:is(:hover, [aria-current='page'], [data-active-section='true']),
 details[open] > .mobile-nav-item {
   color: var(--foreground);
 }
-.mobile-nav-item[aria-current='page'] {
+.mobile-nav-item:is([aria-current='page'], [data-active-section='true']) {
   padding-left: 9px;
   border-left: 3px solid currentColor;
   border-start-start-radius: 0;
@@ -776,11 +778,11 @@ details[open] > .mobile-nav-item {
 }
 /* Placed after all navigation current-page rules so CanvasText is not overridden in the cascade. */
 @media (forced-colors: active) {
-  .header-nav-item[aria-current='page'],
+  .header-nav-item:is([aria-current='page'], [data-active-section='true']),
   .nav-sub-link[aria-current='page'] > span:first-child {
     text-decoration-color: CanvasText;
   }
-  .mobile-nav-item[aria-current='page'],
+  .mobile-nav-item:is([aria-current='page'], [data-active-section='true']),
   .mobile-sub-link[aria-current='page'] {
     border-left-color: CanvasText;
   }
