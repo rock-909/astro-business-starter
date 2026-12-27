@@ -6413,11 +6413,12 @@ async function withBuiltHeaderFixture(
           ...process.env,
           PUBLIC_APP_ENV: 'experiment',
           PUBLIC_SITE_URL: 'https://example.invalid',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+          ...testOfflineEnv,
         },
+        ...testBuildSpawnOptions,
       },
     );
+    expect(build.error).toBeUndefined();
     expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ root: fixture });

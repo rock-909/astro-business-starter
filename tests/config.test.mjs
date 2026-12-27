@@ -3674,7 +3674,9 @@ test('test build helpers fail closed on symlinked/dangling/non-dir .test-build a
     const buildRun = spawnSync(process.execPath, [resolve('scripts/build-test.mjs')], {
       cwd: protectedRepo,
       encoding: 'utf8',
+      ...testBuildSpawnOptions,
     });
+    assert.ifError(buildRun.error);
     assert.notEqual(buildRun.status, 0);
     assert.match(
       `${buildRun.stdout}\n${buildRun.stderr}`,
@@ -3751,9 +3753,11 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
       {
         cwd: staged,
         encoding: 'utf8',
-        env: { ...process.env, ...testBuildEnv },
+        env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+        ...testBuildSpawnOptions,
       },
     );
+    assert.ifError(build.error);
     assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
 
     harness = await startHarness({ root: staged });
