@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { contrastRatio, installColorProbe } from './color-contrast';
 import {
+  astroBuildFlags,
   replaceExportedArrayInitializer,
   replaceExportedObjectInitializer,
   rewriteRemovedLocaleImports,
@@ -3577,7 +3578,7 @@ async function withBuiltLogoFixture(
     );
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixture, 'dist')],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         encoding: 'utf8',
@@ -6339,7 +6340,7 @@ async function withBuiltHeaderFixture(
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixture, 'dist')],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         encoding: 'utf8',
@@ -8573,7 +8574,7 @@ async function withBuiltLongSubmenuFixture(
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixture, 'dist')],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         encoding: 'utf8',

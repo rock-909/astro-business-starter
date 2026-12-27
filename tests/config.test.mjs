@@ -24,6 +24,7 @@ import { locales, navMenuIssues, pages as registeredPages } from '../src/site-ro
 import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import {
+  astroBuildFlags,
   clearTestBuildRoots,
   derivedRoot,
   minimalPng,
@@ -1318,8 +1319,7 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
         const args = [
           join(root, 'node_modules/astro/bin/astro.mjs'),
           'build',
-          '--outDir',
-          join(fixture, 'dist'),
+          ...astroBuildFlags(fixture),
           ...(scenario.mode ? ['--mode', scenario.mode] : []),
         ];
         const result = spawnSync(process.execPath, args, {
@@ -1731,12 +1731,7 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     };
     const build = spawnSync(
       process.execPath,
-      [
-        join(checkout, 'node_modules/astro/bin/astro.mjs'),
-        'build',
-        '--outDir',
-        join(fixture, 'dist'),
-      ],
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
     assert.ifError(build.error);
@@ -1838,12 +1833,7 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     );
     const failedBuild = spawnSync(
       process.execPath,
-      [
-        join(checkout, 'node_modules/astro/bin/astro.mjs'),
-        'build',
-        '--outDir',
-        join(fixture, 'dist'),
-      ],
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
     assert.ifError(failedBuild.error);
@@ -2717,12 +2707,7 @@ test('inquiry form selects unknownNoEmail only when contact email is unset, and 
       delete env.PUBLIC_SITE_URL;
       const result = spawnSync(
         process.execPath,
-        [
-          join(checkout, 'node_modules/astro/bin/astro.mjs'),
-          'build',
-          '--outDir',
-          join(fixture, 'dist'),
-        ],
+        [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
         { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
       );
       assert.ifError(result.error);
@@ -2801,7 +2786,7 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
       );
       const build = spawnSync(
         process.execPath,
-        [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixture, 'dist')],
+        [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
         {
           cwd: fixture,
           encoding: 'utf8',
@@ -2906,7 +2891,7 @@ test('custom footer navigation and support labels are preserved, fall back when 
   const buildFixture = (fixtureRoot) => {
     const result = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixtureRoot, 'dist')],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixtureRoot)],
       { cwd: fixtureRoot, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
     assert.ifError(result.error);
@@ -3747,16 +3732,12 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
     assert.ok(!existsSync(join(staged, 'public/brand/external-sentinel.svg')));
 
     const astroBin = resolve('node_modules/astro/bin/astro.mjs');
-    const build = spawnSync(
-      process.execPath,
-      [astroBin, 'build', '--outDir', join(staged, 'dist')],
-      {
-        cwd: staged,
-        encoding: 'utf8',
-        env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
-        ...testBuildSpawnOptions,
-      },
-    );
+    const build = spawnSync(process.execPath, [astroBin, 'build', ...astroBuildFlags(staged)], {
+      cwd: staged,
+      encoding: 'utf8',
+      env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+      ...testBuildSpawnOptions,
+    });
     assert.ifError(build.error);
     assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
 
@@ -3802,14 +3783,16 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
     );
     writeFileSync(join(repo, 'src/site-data.json'), JSON.stringify({ name: 'Synthetic Co' }));
     writeFileSync(join(repo, 'src/lib/banner.mjs'), "export const label = 'synthetic-alias-ok';\n");
+    writeFileSync(join(repo, 'src/owner-probe.mjs'), "export const probe = 'owner-probe-ok';\n");
     writeFileSync(join(repo, 'astro.config.mjs'), 'export default {};\n');
     writeFileSync(join(repo, 'wrangler.jsonc'), '{"name":"synthetic-staged-reads"}\n');
     writeFileSync(join(repo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
   };
   try {
-    // 1. True inputs present in staged tree succeed, and safe package.json `imports` (including
-    // installed bare package specifiers and exact conditional/fallback order) are preserved while
-    // entries with any unsafe/unstaged branch are omitted atomically without silent takeover.
+    // 1. True inputs present in staged tree succeed, and safe package.json metadata (`name`,
+    // `version`, `imports`, `exports` including bare package specifiers in `imports` and exact
+    // conditional/fallback order) are preserved while entries with any unsafe/unstaged branch
+    // are omitted atomically without silent takeover.
     seedRepo(baseRepo);
     mkdirSync(join(baseRepo, 'docs'), { recursive: true });
     writeFileSync(join(baseRepo, 'docs/node-impl.mjs'), "export const label = 'from-docs';\n");
@@ -3817,6 +3800,7 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
       join(baseRepo, 'package.json'),
       JSON.stringify({
         name: 'derived-synthetic',
+        version: '1.2.3',
         private: true,
         type: 'module',
         scripts: { build: 'evil' },
@@ -3838,6 +3822,17 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
           '#abs': '/etc/passwd',
           notAHash: './src/lib/banner.mjs',
         },
+        exports: {
+          './owner-probe': './src/owner-probe.mjs',
+          './lib/*': './src/lib/*',
+          './pkg': './package.json',
+          './cond-ok': { node: './src/owner-probe.mjs', default: './src/lib/banner.mjs' },
+          './blocked': null,
+          './cond-unsafe': { node: './docs/node-impl.mjs', default: './src/owner-probe.mjs' },
+          './secret': './src/.env.local',
+          './escape': '../outside.mjs',
+          './bare': 'astro/package.json',
+        },
       }),
     );
     const derivedOk = writeDerivedSite(baseRepo);
@@ -3847,6 +3842,8 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
     const stagedTemplate = writeTemplateSite(baseRepo);
     const stagedPkg = JSON.parse(readFileSync(join(stagedTemplate, 'package.json'), 'utf8'));
     assert.deepEqual(stagedPkg, {
+      name: 'derived-synthetic',
+      version: '1.2.3',
       type: 'module',
       private: true,
       imports: {
@@ -3857,6 +3854,13 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
         '#array-dep': ['astro/package.json', './src/lib/banner.mjs'],
         '#blocked': null,
       },
+      exports: {
+        './owner-probe': './src/owner-probe.mjs',
+        './lib/*': './src/lib/*',
+        './pkg': './package.json',
+        './cond-ok': { node: './src/owner-probe.mjs', default: './src/lib/banner.mjs' },
+        './blocked': null,
+      },
     });
     const runNode = (cwd, code) =>
       spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd, encoding: 'utf8' });
@@ -3865,6 +3869,19 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
       ["import pkg from '#astro-pkg' with { type: 'json' }; console.log(pkg.name);", 'astro'],
       ["import pkg from '#cond-dep' with { type: 'json' }; console.log(pkg.name);", 'astro'],
       ["import pkg from '#array-dep' with { type: 'json' }; console.log(pkg.name);", 'astro'],
+      [
+        "import { probe } from 'derived-synthetic/owner-probe'; console.log(probe);",
+        'owner-probe-ok',
+      ],
+      [
+        "import { label } from 'derived-synthetic/lib/banner.mjs'; console.log(label);",
+        'synthetic-alias-ok',
+      ],
+      ["import { probe } from 'derived-synthetic/cond-ok'; console.log(probe);", 'owner-probe-ok'],
+      [
+        "import pkg from 'derived-synthetic/pkg' with { type: 'json' }; console.log(pkg.version);",
+        '1.2.3',
+      ],
     ]) {
       const realRes = runNode(baseRepo, code);
       const stagedRes = runNode(stagedTemplate, code);
@@ -3880,6 +3897,12 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
     );
     assert.notEqual(condUnsafeRes.status, 0);
     assert.match(condUnsafeRes.stderr, /ERR_PACKAGE_IMPORT_NOT_DEFINED/);
+    const exportUnsafeRes = runNode(
+      stagedTemplate,
+      "import { probe } from 'derived-synthetic/cond-unsafe'; console.log(probe);",
+    );
+    assert.notEqual(exportUnsafeRes.status, 0);
+    assert.match(exportUnsafeRes.stderr, /ERR_PACKAGE_PATH_NOT_EXPORTED/);
 
     // 2. Symlinked src/site-routes.ts is skipped by staging, so writeDerivedSite fails with ENOENT
     // instead of silently reading the un-staged source path.
@@ -3939,21 +3962,116 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
   }
 });
 
-test('scripts/build-test.mjs isolates custom absolute outDir under both success and failure', () => {
-  const tempRepo = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-repo-'));
-  const customOutDir = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-target-'));
-  const markerPath = join(customOutDir, 'marker.txt');
-  const markerBytes = 'harmless-custom-outdir-marker\n';
+test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.mjs imports while rejecting symlinks, secrets, and external paths', () => {
+  const tempRepo = mkdtempSync(join(tmpdir(), 'astro-config-import-repo-'));
+  const externalDir = mkdtempSync(join(tmpdir(), 'astro-config-import-ext-'));
   try {
     stageFixtureSite(tempRepo);
-    writeFileSync(markerPath, markerBytes);
+    mkdirSync(join(tempRepo, 'config'), { recursive: true });
+    writeFileSync(
+      join(tempRepo, 'config/settings.json'),
+      JSON.stringify({ trailingSlash: 'never' }),
+    );
+    writeFileSync(
+      join(tempRepo, 'config/nested-helper.mjs'),
+      "import settings from './settings.json' with { type: 'json' };\nexport const trailingSlashMode = settings.trailingSlash;\n",
+    );
+    writeFileSync(
+      join(tempRepo, 'root-helper.mjs'),
+      "export { trailingSlashMode } from './config/nested-helper.mjs';\n",
+    );
+    writeFileSync(join(tempRepo, '.env.local'), 'SECRET_KEY=do-not-stage\n');
+    writeFileSync(join(externalDir, 'outside-helper.mjs'), 'export const leaked = true;\n');
+    symlinkSync(join(externalDir, 'outside-helper.mjs'), join(tempRepo, 'linked-helper.mjs'));
+
     const configSource = readFileSync(join(tempRepo, 'astro.config.mjs'), 'utf8');
     writeOwnedFile(
       tempRepo,
       join(tempRepo, 'astro.config.mjs'),
-      configSource.replace(
+      `import { trailingSlashMode } from './root-helper.mjs';\n${configSource.replace(
+        "trailingSlash: 'never'",
+        'trailingSlash: trailingSlashMode',
+      )}`,
+    );
+
+    const astroBin = resolve('node_modules/astro/bin/astro.mjs');
+    const runSync = (cwd) =>
+      spawnSync(process.execPath, [astroBin, 'sync'], {
+        cwd,
+        encoding: 'utf8',
+        env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+        ...testBuildSpawnOptions,
+      });
+
+    const sourceSync = runSync(tempRepo);
+    assert.ifError(sourceSync.error);
+    assert.equal(sourceSync.status, 0, `${sourceSync.stdout}\n${sourceSync.stderr}`);
+
+    const stagedTemplate = writeTemplateSite(tempRepo);
+    const stagedDerived = writeDerivedSite(tempRepo);
+    for (const staged of [stagedTemplate, stagedDerived]) {
+      assert.ok(existsSync(join(staged, 'root-helper.mjs')));
+      assert.ok(existsSync(join(staged, 'config/nested-helper.mjs')));
+      assert.ok(existsSync(join(staged, 'config/settings.json')));
+      assert.ok(!existsSync(join(staged, '.env.local')));
+      assert.ok(!existsSync(join(staged, 'linked-helper.mjs')));
+      const syncRes = runSync(staged);
+      assert.ifError(syncRes.error);
+      assert.equal(syncRes.status, 0, `${syncRes.stdout}\n${syncRes.stderr}`);
+    }
+
+    // Negative check: symlinked local helper is never staged, so staged `astro sync` fails closed.
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      `import { leaked } from './linked-helper.mjs';\nvoid leaked;\n${configSource}`,
+    );
+    const unsafeStaged = writeTemplateSite(tempRepo);
+    assert.ok(!existsSync(join(unsafeStaged, 'linked-helper.mjs')));
+    const unsafeSync = runSync(unsafeStaged);
+    assert.ifError(unsafeSync.error);
+    assert.notEqual(
+      unsafeSync.status,
+      0,
+      'symlinked config helper must not resolve in staged root',
+    );
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+  }
+});
+
+test('scripts/build-test.mjs confines custom outDir, build.server, and build.client and fails closed on external publicDir', () => {
+  const tempRepo = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-repo-'));
+  const customOutDir = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-target-'));
+  const protectedServerDir = mkdtempSync(join(tmpdir(), 'astro-custom-server-target-'));
+  const protectedClientDir = mkdtempSync(join(tmpdir(), 'astro-custom-client-target-'));
+  const externalPublicDir = mkdtempSync(join(tmpdir(), 'astro-external-public-target-'));
+  const outMarkerPath = join(customOutDir, 'marker.txt');
+  const serverMarkerPath = join(protectedServerDir, 'server-marker.txt');
+  const clientMarkerPath = join(protectedClientDir, 'client-marker.txt');
+  const markerBytes = 'harmless-custom-outdir-marker\n';
+  try {
+    stageFixtureSite(tempRepo);
+    writeFileSync(outMarkerPath, markerBytes);
+    writeFileSync(serverMarkerPath, markerBytes);
+    writeFileSync(clientMarkerPath, markerBytes);
+    writeFileSync(join(externalPublicDir, 'leaked-sentinel.txt'), 'external-public-sentinel\n');
+    // Protect custom server/client dirs so any attempted write (e.g. `.prerender`) fails hard.
+    chmodSync(protectedServerDir, 0o555);
+    chmodSync(protectedClientDir, 0o555);
+
+    const baseConfigSource = readFileSync(join(tempRepo, 'astro.config.mjs'), 'utf8');
+    const validContactSource = readFileSync(
+      join(tempRepo, `src/content/${locales[0]}/contact.ts`),
+      'utf8',
+    );
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      baseConfigSource.replace(
         'export default defineConfig({',
-        `export default defineConfig({\n  outDir: ${JSON.stringify(customOutDir)},`,
+        `export default defineConfig({\n  outDir: ${JSON.stringify(customOutDir)},\n  build: { server: ${JSON.stringify(protectedServerDir)}, client: ${JSON.stringify(protectedClientDir)} },`,
       ),
     );
     const buildTestScript = resolve('scripts/build-test.mjs');
@@ -3965,19 +4083,26 @@ test('scripts/build-test.mjs isolates custom absolute outDir under both success 
         maxBuffer: 8 * 1024 * 1024,
       });
 
-    // 1. Success path: custom absolute outDir stays byte-for-byte untouched while outputs land
-    // in `.test-build/template/dist` and `.test-build/derived-site/dist`.
+    // 1. Success path: custom outDir, protected build.server, and protected build.client stay
+    // byte-for-byte untouched while real adapter outputs land inside `.test-build/*/dist`.
     const okRun = runBuildTest();
     assert.ifError(okRun.error);
     assert.equal(okRun.status, 0, `${okRun.stdout}\n${okRun.stderr}`);
-    assert.equal(readFileSync(markerPath, 'utf8'), markerBytes);
+    assert.equal(readFileSync(outMarkerPath, 'utf8'), markerBytes);
+    assert.equal(readFileSync(serverMarkerPath, 'utf8'), markerBytes);
+    assert.equal(readFileSync(clientMarkerPath, 'utf8'), markerBytes);
     assert.ok(!existsSync(join(customOutDir, 'client')));
     assert.ok(!existsSync(join(customOutDir, 'server')));
+    assert.ok(!existsSync(join(protectedServerDir, '.prerender')));
+    assert.ok(!existsSync(join(protectedServerDir, 'entry.mjs')));
+    assert.ok(!existsSync(join(protectedClientDir, 'index.html')));
     assert.ok(existsSync(join(tempRepo, templateRoot, 'dist/client/index.html')));
+    assert.ok(existsSync(join(tempRepo, templateRoot, 'dist/server/entry.mjs')));
     assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/client/index.html')));
+    assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/server/entry.mjs')));
 
-    // 2. Failure path: deliberate invalid page metadata fails the build while still keeping the
-    // custom absolute outDir byte-for-byte untouched.
+    // 2. Failure path: deliberate invalid page metadata fails the build while still keeping
+    // custom outDir, build.server, and build.client untouched.
     writeOwnedFile(
       tempRepo,
       join(tempRepo, `src/content/${locales[0]}/contact.ts`),
@@ -3993,12 +4118,42 @@ test('scripts/build-test.mjs isolates custom absolute outDir under both success 
     const failRun = runBuildTest();
     assert.ifError(failRun.error);
     assert.notEqual(failRun.status, 0, 'invalid contact metadata must fail build:test');
-    assert.equal(readFileSync(markerPath, 'utf8'), markerBytes);
+    assert.equal(readFileSync(outMarkerPath, 'utf8'), markerBytes);
+    assert.equal(readFileSync(serverMarkerPath, 'utf8'), markerBytes);
+    assert.equal(readFileSync(clientMarkerPath, 'utf8'), markerBytes);
     assert.ok(!existsSync(join(customOutDir, 'client')));
     assert.ok(!existsSync(join(customOutDir, 'server')));
+
+    // 3. External publicDir fails closed safely without copying external assets into build output.
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, `src/content/${locales[0]}/contact.ts`),
+      validContactSource,
+    );
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      baseConfigSource.replace(
+        'export default defineConfig({',
+        `export default defineConfig({\n  publicDir: ${JSON.stringify(externalPublicDir)},`,
+      ),
+    );
+    const externalPublicRun = runBuildTest();
+    assert.ifError(externalPublicRun.error);
+    assert.notEqual(externalPublicRun.status, 0, 'external publicDir must fail closed');
+    assert.match(
+      `${externalPublicRun.stdout}\n${externalPublicRun.stderr}`,
+      /Refusing to build with external publicDir outside staged test root/,
+    );
+    assert.ok(!existsSync(join(tempRepo, templateRoot, 'dist/client/leaked-sentinel.txt')));
   } finally {
+    chmodSync(protectedServerDir, 0o700);
+    chmodSync(protectedClientDir, 0o700);
     rmSync(tempRepo, { recursive: true, force: true });
     rmSync(customOutDir, { recursive: true, force: true });
+    rmSync(protectedServerDir, { recursive: true, force: true });
+    rmSync(protectedClientDir, { recursive: true, force: true });
+    rmSync(externalPublicDir, { recursive: true, force: true });
   }
 });
 
@@ -4096,7 +4251,7 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   const buildInFixture = (fixtureRoot) => {
     const result = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixtureRoot, 'dist')],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixtureRoot)],
       {
         cwd: fixtureRoot,
         encoding: 'utf8',

@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { astroBuildFlags } from './derived-site.mjs';
 import {
   loadSite,
   loadSsrModule,
@@ -106,12 +107,7 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
 
     const result = spawnSync(
       process.execPath,
-      [
-        join(checkout, 'node_modules/astro/bin/astro.mjs'),
-        'build',
-        '--outDir',
-        join(fixture, 'dist'),
-      ],
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         env: {

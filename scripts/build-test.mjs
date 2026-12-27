@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
+  astroBuildFlags,
   clearTestBuildRoots,
   writeDerivedSite,
   writeTemplateSite,
@@ -8,7 +9,7 @@ import {
 import { testBuildEnv } from '../tests/site-config.mjs';
 const astro = (command, cwd) => {
   const args = [resolve('node_modules/astro/bin/astro.mjs'), command];
-  if (command === 'build') args.push('--outDir', resolve(cwd, 'dist'));
+  if (command === 'build') args.push(...astroBuildFlags(cwd));
   const result = spawnSync(process.execPath, args, {
     cwd,
     stdio: 'inherit',

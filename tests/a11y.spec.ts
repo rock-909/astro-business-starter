@@ -6,6 +6,7 @@ import type { Locator } from '@playwright/test';
 import { test, expect, type Page, type Site } from './site-test';
 import { axeViolations, violatedRules } from './axe';
 import { installColorProbe, measureContrast } from './color-contrast';
+import { astroBuildFlags } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
@@ -1225,7 +1226,7 @@ async function withIsolatedCookieCopyBuild(
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(tempRoot, 'dist')],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(tempRoot)],
       {
         cwd: tempRoot,
         encoding: 'utf8',
