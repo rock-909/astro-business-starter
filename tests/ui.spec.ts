@@ -5385,8 +5385,6 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
   // Distinct sentinels prove 503 reads errors.verificationUnavailable (and legacy submitHelper fallback), not turnstile.unavailable.
   const locale = homeLocale(site);
   const f = form(site, locale);
-  const targetPath = contactPath(site, locale);
-  const routeMatcher = (url: URL) => url.pathname === targetPath;
   const runPatchedUnavailableCase = async (
     mutateCopy: (parsed: {
       errors?: Record<string, unknown>;
@@ -5396,7 +5394,11 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
     buyerName: string,
     buyerEmail: string,
     expectedCopy: string,
+    targetLocale = locale,
   ) => {
+    const lf = form(site, targetLocale);
+    const targetPath = contactPath(site, targetLocale);
+    const routeMatcher = (url: URL) => url.pathname === targetPath;
     await page.route(routeMatcher, async (route) => {
       if (route.request().resourceType() !== 'document') return route.continue();
       const response = await route.fetch();
@@ -5424,16 +5426,16 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
       await request.post(controlURL, { data: { reset: true, turnstile: 'unavailable' } });
       await page.goto(targetPath);
       await dismissConsent(page, site);
-      await page.getByLabel(f.fullName, { exact: true }).fill(buyerName);
-      await page.getByLabel(f.email, { exact: true }).fill(buyerEmail);
-      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      await page.getByLabel(lf.fullName, { exact: true }).fill(buyerName);
+      await page.getByLabel(lf.email, { exact: true }).fill(buyerEmail);
+      await page.getByRole('button', { name: lf.submit, exact: true }).click();
       const status = page.locator('[data-form-status]');
       await expect(status).toHaveAttribute('data-state', 'error');
-      await expect(status).toHaveText(`${f.statusPrefix.error} ${expectedCopy}`);
+      await expect(status).toHaveText(`${lf.statusPrefix.error} ${expectedCopy}`);
       await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
       await expect(status).toBeFocused();
-      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue(buyerName);
-      await expect(page.getByLabel(f.email, { exact: true })).toHaveValue(buyerEmail);
+      await expect(page.getByLabel(lf.fullName, { exact: true })).toHaveValue(buyerName);
+      await expect(page.getByLabel(lf.email, { exact: true })).toHaveValue(buyerEmail);
       expect(
         await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft')!).fullName),
       ).toBe(buyerName);
@@ -5470,22 +5472,26 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
     f.submitHelper.verificationUnavailable,
   );
 
-  // Legacy locale dictionary omitting errors.verificationUnavailable with empty or whitespace-only
+  // Legacy locale dictionary omitting errors.verificationUnavailable with empty or whitespace+tab
   // submitHelper.verificationUnavailable falls back to localized errors.securitySummary (never bare prefix or hidden-retry copy).
-  for (const [label, blankHelper] of [
-    ['Empty Helper Buyer', ''],
-    ['Whitespace Helper Buyer', '   '],
-  ] as const) {
-    await runPatchedUnavailableCase(
-      (parsed) => {
-        if (parsed.errors) delete parsed.errors.verificationUnavailable;
-        if (parsed.submitHelper) parsed.submitHelper.verificationUnavailable = blankHelper;
-        if (parsed.turnstile) parsed.turnstile.unavailable = widgetSentinel;
-      },
-      label,
-      `${label.toLowerCase().replace(/\s+/g, '-')}@example.test`,
-      f.errors.securitySummary,
-    );
+  for (const blankLocale of site.locales) {
+    const lf = form(site, blankLocale);
+    for (const [label, blankHelper] of [
+      ['Empty Helper Buyer', ''],
+      ['Whitespace Tab Helper Buyer', '  \t'],
+    ] as const) {
+      await runPatchedUnavailableCase(
+        (parsed) => {
+          if (parsed.errors) delete parsed.errors.verificationUnavailable;
+          if (parsed.submitHelper) parsed.submitHelper.verificationUnavailable = blankHelper;
+          if (parsed.turnstile) parsed.turnstile.unavailable = widgetSentinel;
+        },
+        label,
+        `${label.toLowerCase().replace(/\s+/g, '-')}@example.test`,
+        lf.errors.securitySummary,
+        blankLocale,
+      );
+    }
   }
 });
 
