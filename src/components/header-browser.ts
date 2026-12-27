@@ -5,14 +5,25 @@ export {};
 const header = document.querySelector<HTMLElement>('[data-site-header]')!;
 const desktop = matchMedia('(min-width: 52.5em)');
 const breakpointListeners: Array<(matches: boolean) => void> = [];
+const headerResizeListeners: Array<() => void> = [];
 let isDesktop = desktop.matches;
+const syncHeaderOffset = () => {
+  const height = Math.ceil(header.getBoundingClientRect().height);
+  if (height > 0) document.documentElement.style.setProperty('--header-offset', `${height}px`);
+};
 const syncBreakpoint = () => {
   if (desktop.matches === isDesktop) return;
   isDesktop = desktop.matches;
   for (const listener of breakpointListeners) listener(isDesktop);
 };
-desktop.addEventListener('change', syncBreakpoint);
-if (typeof ResizeObserver === 'function') new ResizeObserver(syncBreakpoint).observe(header);
+const syncHeaderMetrics = () => {
+  syncHeaderOffset();
+  syncBreakpoint();
+  for (const listener of headerResizeListeners) listener();
+};
+syncHeaderOffset();
+desktop.addEventListener('change', syncHeaderMetrics);
+if (typeof ResizeObserver === 'function') new ResizeObserver(syncHeaderMetrics).observe(header);
 const isTouch = (event: PointerEvent) => event.pointerType === 'touch';
 const focusMobileOpener = () => {
   const mobileOpener = header.querySelector<HTMLElement>('[data-mobile-open]');
@@ -180,6 +191,7 @@ if (list) {
     close();
     if (shouldFocusMobile) focusMobileOpener();
   });
+  headerResizeListeners.push(syncPanelOffset);
   addEventListener('resize', syncPanelOffset, { passive: true });
   addEventListener('scroll', syncPanelOffset, { passive: true });
 }

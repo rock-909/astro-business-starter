@@ -374,7 +374,9 @@ a.brand:is(:hover, :active) {
    Below 52.5em (840px at 16px) the navigation and language menu move into the phone drawer. */
 html {
   /* Anchors and focused controls scroll clear of the sticky header (WCAG 2.4.11). */
-  scroll-padding-top: calc(var(--header-height) + env(safe-area-inset-top, 0px) + 8px);
+  scroll-padding-top: calc(
+    var(--header-offset, calc(var(--header-height) + env(safe-area-inset-top, 0px))) + 8px
+  );
 }
 :root {
   --header-height: 4rem;
@@ -404,6 +406,8 @@ html {
   padding: 8px 24px;
 }
 .header-left {
+  position: relative;
+  z-index: 1;
   grid-column: 1;
   display: flex;
   align-items: center;
@@ -455,7 +459,14 @@ html {
 }
 .header-nav > ul {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
+  max-width: 100%;
+}
+.header-nav > ul > li {
+  min-width: 0;
+  max-width: 100%;
 }
 @media (min-width: 1200px) {
   .header-nav > ul {
@@ -463,6 +474,8 @@ html {
   }
 }
 .header-right {
+  position: relative;
+  z-index: 1;
   grid-column: 3;
   display: flex;
   align-items: center;
@@ -474,18 +487,23 @@ html {
    The current page keeps a 2px bottom underline and semibold weight even when another
    item is hovered or expanded (WCAG 1.4.1 / 1.4.11). */
 .header-nav-item {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: var(--control-height-sm);
-  padding: 0 12px;
+  max-width: 100%;
+  min-height: var(--control-height-sm);
+  padding: 4px 12px;
   border: 0;
   border-radius: var(--control-radius);
   background: none;
   color: var(--muted-foreground);
   font-size: 0.875rem;
   font-weight: 500;
-  white-space: nowrap;
+  line-height: 1.25;
+  text-align: start;
+  overflow-wrap: break-word;
 }
 .header-nav-item[aria-current='page'] {
   font-weight: 600;
@@ -565,7 +583,11 @@ summary::-webkit-details-marker {
   max-height: max(
     0px,
     calc(
-      100dvh - var(--nav-panel-offset, calc(var(--header-height) + env(safe-area-inset-top, 0px))) -
+      100dvh -
+        var(
+          --nav-panel-offset,
+          var(--header-offset, calc(var(--header-height) + env(safe-area-inset-top, 0px)))
+        ) -
         env(safe-area-inset-bottom, 0px) - 1px
     )
   );
@@ -622,6 +644,7 @@ summary::-webkit-details-marker {
 }
 .language-menu > summary {
   gap: 6px;
+  white-space: nowrap;
 }
 .language-menu > summary .chevron {
   width: 16px;
@@ -938,10 +961,12 @@ html.drawer-open {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
     column-gap: 16px;
-    padding-block: 0;
   }
   .header-inner:has(.brand) {
-    grid-template-columns: minmax(40px, 1fr) auto minmax(max-content, 1fr);
+    grid-template-columns: minmax(48px, 1fr) auto minmax(max-content, 1fr);
+  }
+  .header-left {
+    padding-right: 0;
   }
   .header-nav,
   .language-menu {
