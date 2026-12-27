@@ -319,14 +319,29 @@ test('inquiry form keeps #submit-helper and #draft-error live regions mounted in
       ).toBe(true);
     }
 
-    // Populating #submit-helper attaches aria-describedby; clearing removes it while staying in AX.
+    // Populating #submit-helper attaches aria-describedby when helper copy is non-empty;
+    // an empty configured helper omits aria-describedby while keeping #submit-helper in AX.
     await page.evaluate(() =>
       (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
         'expired-callback'
       ]!(),
     );
     await expect(submit).toBeDisabled();
-    await expect(submit).toHaveAttribute('aria-describedby', 'submit-helper');
+    await expect(page.locator('[data-verification-status]')).toHaveText(f.turnstile.expired);
+    if (f.submitHelper.verificationExpired) {
+      await expect(submit).toHaveAttribute('aria-describedby', 'submit-helper');
+    } else {
+      await expect(submit).not.toHaveAttribute('aria-describedby');
+      expect(
+        await liveRegionBox('#submit-helper'),
+        `${locale} empty expired submit-helper box`,
+      ).toEqual({
+        hidden: false,
+        display: 'block',
+        marginTop: '0px',
+        height: 0,
+      });
+    }
     await expect(submitHelper).toHaveText(f.submitHelper.verificationExpired);
     expect(await axLiveNode('#submit-helper'), `${locale} expired submit-helper AX`).toEqual({
       role: 'status',
