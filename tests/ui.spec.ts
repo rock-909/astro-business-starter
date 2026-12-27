@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { replaceExportedArrayInitializer } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
@@ -58,8 +59,6 @@ async function withLongCompanyEmail(page: Page, site: Site) {
           '</div><div class="page-aside">',
           `${methods}</div><div class="page-aside">`,
         );
-      if (!/class="fallback"[^>]*>[^<]*<a [^>]*href="mailto:/.test(html))
-        html = html.replace('</form>', `</form><p class="fallback">${link}</p>`);
       await route.fulfill({ response, body: html });
     },
   );
@@ -169,6 +168,110 @@ test.afterEach(async ({ page }) => {
   expect((page as unknown as { unexpectedErrors: string[] }).unexpectedErrors).toEqual([]);
 });
 
+type DirectHeadElements = {
+  links: Array<Record<string, string>>;
+  metas: Array<Record<string, string>>;
+};
+
+type SeoHeadContext<L extends string = string, K extends string = string> = {
+  path: string;
+  locale: L;
+  key: K;
+  locales: readonly L[];
+  defaultLocale: L;
+  localeTable: Record<L, { ogLocale?: string }>;
+  canonical: (locale: L, key: K) => string;
+  site: {
+    baseUrl: string;
+    brandAssets: {
+      ogImage: string;
+      favicon: string;
+    };
+  };
+};
+
+function expectNonBlankString(value: unknown, message: string): asserts value is string {
+  expect(typeof value === 'string' && value.trim().length > 0, message).toBe(true);
+}
+
+async function readDirectHeadElements(page: Page): Promise<DirectHeadElements> {
+  return page.evaluate(() => {
+    const readTag = (tagName: string) =>
+      Array.from(document.head?.children ?? [])
+        .filter((el) => el.tagName === tagName)
+        .map((el) => {
+          const attrs: Record<string, string> = {};
+          for (const attr of Array.from(el.attributes)) {
+            attrs[attr.name.toLowerCase()] = attr.value;
+          }
+          return attrs;
+        });
+    return { links: readTag('LINK'), metas: readTag('META') };
+  });
+}
+
+function assertHeadSeoAndBrandDeclarations<L extends string, K extends string>(
+  { links, metas }: DirectHeadElements,
+  { path, locale, key, locales, defaultLocale, localeTable, canonical, site }: SeoHeadContext<L, K>,
+) {
+  const canonicals = links.filter((link) => link.rel === 'canonical');
+  expect(canonicals.length, `${path} canonical link count`).toBe(1);
+  expect(canonicals[0].href, `${path} canonical href`).toBe(canonical(locale, key));
+  expect(new URL(canonicals[0].href).pathname, `${path} canonical pathname`).toBe(path);
+
+  const actualAlternates = links
+    .filter((link) => link.rel === 'alternate' && link.hreflang !== undefined)
+    .map((link) => [link.hreflang, link.href])
+    .toSorted(([a], [b]) => a.localeCompare(b));
+  const expectedAlternates = [
+    ...locales.map((language) => [language, canonical(language, key)]),
+    ['x-default', canonical(defaultLocale, key)],
+  ].toSorted(([a], [b]) => a.localeCompare(b));
+  expect(actualAlternates, `${path} hreflang alternates`).toEqual(expectedAlternates);
+
+  const expectedOgLocale = localeTable[locale]?.ogLocale;
+  expectNonBlankString(expectedOgLocale, `${path} configured og:locale must be non-empty`);
+  const ogLocales = metas
+    .filter((meta) => meta.property === 'og:locale')
+    .map((meta) => meta.content);
+  for (const value of ogLocales) {
+    expectNonBlankString(value, `${path} observed og:locale must be non-empty`);
+  }
+  expect(ogLocales, `${path} og:locale`).toEqual([expectedOgLocale]);
+
+  const expectedOgAlternates = locales
+    .filter((other) => other !== locale)
+    .map((other) => {
+      const alternateOgLocale = localeTable[other]?.ogLocale;
+      expectNonBlankString(
+        alternateOgLocale,
+        `${path} configured og:locale:alternate (${other}) must be non-empty`,
+      );
+      return alternateOgLocale;
+    })
+    .toSorted();
+  const ogLocaleAlternates = metas
+    .filter((meta) => meta.property === 'og:locale:alternate')
+    .map((meta) => meta.content)
+    .toSorted();
+  for (const value of ogLocaleAlternates) {
+    expectNonBlankString(value, `${path} observed og:locale:alternate must be non-empty`);
+  }
+  expect(ogLocaleAlternates, `${path} og:locale:alternate`).toEqual(expectedOgAlternates);
+
+  const expectedOgImage = new URL(site.brandAssets.ogImage, site.baseUrl).href;
+  const ogImages = metas.filter((meta) => meta.property === 'og:image').map((meta) => meta.content);
+  expect(ogImages, `${path} og:image`).toEqual([expectedOgImage]);
+
+  const twitterImages = metas
+    .filter((meta) => meta.name === 'twitter:image')
+    .map((meta) => meta.content);
+  expect(twitterImages, `${path} twitter:image`).toEqual([expectedOgImage]);
+
+  const icons = links.filter((link) => link.rel === 'icon').map((link) => link.href);
+  expect(icons, `${path} rel="icon"`).toEqual([site.brandAssets.favicon]);
+}
+
 test('every configured page has localized HTML, reciprocal SEO and truthful noindex', async ({
   page,
   site,
@@ -193,11 +296,16 @@ test('every configured page has localized HTML, reciprocal SEO and truthful noin
         await expect(page.locator('meta[property="og:title"]')).toHaveAttribute('content', title);
       }
       expect(await page.locator('main').count()).toBe(1);
-      const canonical = await page.locator('link[rel=canonical]').getAttribute('href');
-      expect(new URL(canonical!).pathname).toBe(path);
-      for (const language of site.locales)
-        await expect(page.locator(`link[hreflang=${language}]`)).toHaveCount(1);
-      await expect(page.locator('link[hreflang=x-default]')).toHaveCount(1);
+      assertHeadSeoAndBrandDeclarations(await readDirectHeadElements(page), {
+        path,
+        locale,
+        key,
+        locales: site.locales,
+        defaultLocale: site.defaultLocale,
+        localeTable: site.localeTable,
+        canonical: site.canonical,
+        site: site.site,
+      });
       await expect(page.locator('meta[name=robots]')).toHaveAttribute(
         'content',
         'noindex,nofollow',
@@ -212,6 +320,221 @@ test('every configured page has localized HTML, reciprocal SEO and truthful noin
       expect(graph.some((node) => node['@type'] === 'WebSite')).toBe(true);
     }
   }
+});
+
+test('document.head SEO validator accepts omitted </head> and rejects body/div/comment/template/empty-locale decoys', async ({
+  page,
+}) => {
+  await page.route('https://**', (route) => route.abort());
+  const baseUrl = 'https://supplier.example';
+  const localeTable = {
+    'es-419': { name: 'Español (LATAM)', ogLocale: 'es_419' },
+    zh: { name: '简体中文', ogLocale: 'zh_Hans_CN' },
+  };
+  const locales = Object.keys(localeTable);
+  const defaultLocale = 'es-419';
+  const canonical = (locale: string, key: string) =>
+    `${baseUrl}${locale === defaultLocale ? '' : `/${locale}`}${key === 'home' ? '/' : `/${key}`}`;
+  const site = {
+    baseUrl,
+    brandAssets: {
+      ogImage: 'https://cdn.supplier.example/og.webp?v=2&size=large',
+      favicon: 'https://cdn.supplier.example/favicon.ico?v=2&theme=dark',
+    },
+  };
+  const canonicalTag = '<link rel="canonical" href="https://supplier.example/contact" />';
+  const ogLocaleTag = '<meta property="og:locale" content="es_419" />';
+  const ogImageTag =
+    '<meta property="og:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />';
+  const twitterImageTag =
+    '<meta name="twitter:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />';
+  const iconTag =
+    '<link rel="icon" href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark" />';
+  const headInner = [
+    canonicalTag,
+    '<link rel="alternate" hreflang="es-419" href="https://supplier.example/contact" />',
+    '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
+    '<link rel="alternate" hreflang="x-default" href="https://supplier.example/contact" />',
+    '<link rel="alternate" type="application/rss+xml" href="/rss.xml" />',
+    ogLocaleTag,
+    '<meta property="og:locale:alternate" content="zh_Hans_CN" />',
+    ogImageTag,
+    twitterImageTag,
+    iconTag,
+  ].join('');
+  const validHtml = `<!doctype html><html><head>${headInner}</head><body></body></html>`;
+  const ctx: SeoHeadContext = {
+    path: '/contact',
+    locale: 'es-419',
+    key: 'contact',
+    locales,
+    defaultLocale,
+    localeTable,
+    canonical,
+    site,
+  };
+
+  const validateHtml = async (html: string, overrideCtx: SeoHeadContext = ctx) => {
+    await page.setContent(html, { waitUntil: 'domcontentloaded' });
+    const head = await readDirectHeadElements(page);
+    assertHeadSeoAndBrandDeclarations(head, overrideCtx);
+  };
+
+  // Positive: derived locales (es_419, zh_Hans_CN), HTML &amp; entity decoding, external https:// URLs without fetching.
+  await validateHtml(validHtml);
+
+  // Positive: legally omitted </head> immediately followed by <body> keeps the same document.head direct children.
+  await validateHtml(`<!doctype html><html><head>${headInner}<body><main></main></body></html>`);
+
+  // Positive: decoys inside comments, <template>, <script>, <style>, <noscript>, or <body> are ignored when document.head is valid.
+  const htmlWithIgnoredDecoys = [
+    '<!doctype html><html><head>',
+    headInner,
+    `<!-- ${canonicalTag} -->`,
+    `<template>${ogLocaleTag}</template>`,
+    `<script>const fake = '${ogImageTag}';</script>`,
+    `<style>/* ${iconTag} */</style>`,
+    `<noscript>${twitterImageTag}</noscript>`,
+    `</head><body><div>${canonicalTag}</div>${ogLocaleTag}</body></html>`,
+  ].join('');
+  await validateHtml(htmlWithIgnoredDecoys);
+
+  // Negative: wrong/missing declarations, body/div-fostered canonical, comment/template/script/style/noscript decoys, and missing/commented-out head.
+  for (const [label, mutatedHtml] of [
+    [
+      'canonical inside div within head (HTML5 parser closes head and moves div into body)',
+      `<!doctype html><html><head>${headInner.replace(canonicalTag, '')}<div>${canonicalTag}</div></head><body></body></html>`,
+    ],
+    [
+      'wrong canonical',
+      validHtml.replace('href="https://supplier.example/contact"', 'href="https://wrong.example/"'),
+    ],
+    ['missing canonical', validHtml.replace(canonicalTag, '')],
+    [
+      'missing hreflang language',
+      validHtml.replace(
+        '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
+        '',
+      ),
+    ],
+    [
+      'wrong x-default',
+      validHtml.replace(
+        'hreflang="x-default" href="https://supplier.example/contact"',
+        'hreflang="x-default" href="https://supplier.example/zh/contact"',
+      ),
+    ],
+    ['wrong og:locale', validHtml.replace('content="es_419"', 'content="en_US"')],
+    ['wrong og:locale:alternate', validHtml.replace('content="zh_Hans_CN"', 'content="es_419"')],
+    ['missing og:image', validHtml.replace(ogImageTag, '')],
+    [
+      'wrong twitter:image',
+      validHtml.replace(
+        twitterImageTag,
+        '<meta name="twitter:image" content="https://supplier.example/wrong.png" />',
+      ),
+    ],
+    [
+      'wrong icon',
+      validHtml.replace(
+        'href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark"',
+        'href="/wrong-icon.svg"',
+      ),
+    ],
+    ['commented-out canonical', validHtml.replace(canonicalTag, `<!-- ${canonicalTag} -->`)],
+    [
+      'template-wrapped og:image',
+      validHtml.replace(ogImageTag, `<template>${ogImageTag}</template>`),
+    ],
+    [
+      'template-wrapped og:locale',
+      validHtml.replace(ogLocaleTag, `<template>${ogLocaleTag}</template>`),
+    ],
+    [
+      'nested template-wrapped canonical',
+      validHtml.replace(canonicalTag, `<template><template>${canonicalTag}</template></template>`),
+    ],
+    [
+      'script raw-text og:image',
+      validHtml.replace(ogImageTag, `<script>const s = '${ogImageTag}';</script>`),
+    ],
+    ['style raw-text icon', validHtml.replace(iconTag, `<style>/* ${iconTag} */</style>`)],
+    [
+      'noscript-wrapped twitter:image',
+      validHtml.replace(twitterImageTag, `<noscript>${twitterImageTag}</noscript>`),
+    ],
+    [
+      'body-placed canonical',
+      `<!doctype html><html><head>${headInner.replace(canonicalTag, '')}</head><body>${canonicalTag}</body></html>`,
+    ],
+    [
+      'body-placed og:locale',
+      `<!doctype html><html><head>${headInner.replace(ogLocaleTag, '')}</head><body>${ogLocaleTag}</body></html>`,
+    ],
+    ['missing head element', `<!doctype html><html><body>${headInner}</body></html>`],
+    [
+      'commented-out head element',
+      `<!doctype html><html><!-- <head>${headInner}</head> --><body></body></html>`,
+    ],
+  ]) {
+    await expect(validateHtml(mutatedHtml), label).rejects.toThrow();
+  }
+
+  // Negative: empty or whitespace-only ogLocale in config + matching empty/whitespace HTML meta must fail.
+  for (const [label, emptyLocaleTable, emptyHtml] of [
+    [
+      'empty og:locale config and meta',
+      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '' } },
+      validHtml.replace('content="es_419"', 'content=""'),
+    ],
+    [
+      'whitespace og:locale config and meta',
+      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '   ' } },
+      validHtml.replace('content="es_419"', 'content="   "'),
+    ],
+    [
+      'empty og:locale:alternate config and meta',
+      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '' } },
+      validHtml.replace('content="zh_Hans_CN"', 'content=""'),
+    ],
+    [
+      'whitespace og:locale:alternate config and meta',
+      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '   ' } },
+      validHtml.replace('content="zh_Hans_CN"', 'content="   "'),
+    ],
+  ] as const) {
+    await expect(
+      validateHtml(emptyHtml, { ...ctx, localeTable: emptyLocaleTable }),
+      label,
+    ).rejects.toThrow();
+  }
+
+  // Negative: fixed visited path disagrees when the shared canonical helper and rendered HTML both omit the non-default locale prefix.
+  const brokenCanonical = (language: string, pageKey: string) =>
+    pageKey === 'privacy' ? `${baseUrl}/privacy` : canonical(language, pageKey);
+  const brokenPrivacyHtml = [
+    '<!doctype html><html><head>',
+    '<link rel="canonical" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="es-419" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="zh" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="x-default" href="https://supplier.example/privacy" />',
+    '<meta property="og:locale" content="zh_Hans_CN" />',
+    '<meta property="og:locale:alternate" content="es_419" />',
+    ogImageTag,
+    twitterImageTag,
+    iconTag,
+    '</head><body></body></html>',
+  ].join('');
+  await expect(
+    validateHtml(brokenPrivacyHtml, {
+      ...ctx,
+      path: '/zh/privacy',
+      locale: 'zh',
+      key: 'privacy',
+      canonical: brokenCanonical,
+    }),
+    'shared canonical helper and rendered declaration both missing non-default locale prefix for visited path',
+  ).rejects.toThrow(/canonical pathname/);
 });
 
 test('configured contact methods, logo and social links render; unconfigured ones stay absent', async ({
@@ -677,7 +1000,7 @@ test('no-JS content, legal links, and secure fallback remain readable', async ({
   );
   // Playwright's text engine deliberately skips noscript descendants even when
   // scripting is disabled; assert the actual rendered fallback element instead.
-  await expect(page.locator('noscript .fallback')).toHaveText(f.noJsExplanation);
+  await expect(page.locator('noscript .fallback > p').first()).toHaveText(f.noJsExplanation);
   await expect(page.locator('noscript .fallback')).toBeVisible();
   await expect(page.getByRole('button', { name: f.submit })).toBeDisabled();
   // Nothing claims the check is broken, and the no-JS notice comes before the fields.
@@ -702,11 +1025,13 @@ test('no-JS content, legal links, and secure fallback remain readable', async ({
   await expect(page.locator('html')).not.toHaveAttribute('data-theme');
   // Without the form, a configured mailbox is the way to reach the business.
   const email = site.site.contact.email;
-  if (email)
-    await expect(
-      page.getByRole('region', { name: f.contactAriaLabel }).getByRole('link', { name: email }),
-    ).toHaveAttribute('href', `mailto:${email}`);
-  else await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
+  if (email) {
+    await expect(page.locator('noscript .fallback a[href^="mailto:"]')).toHaveCount(1);
+    await expect(page.locator('noscript .fallback a[href^="mailto:"]')).toHaveAttribute(
+      'href',
+      `mailto:${email}`,
+    );
+  } else await expect(page.locator('a[href^="mailto:"]')).toHaveCount(0);
   // The language menu and the phone menu still open as native disclosures.
   const t = site.messages(locale);
   if (site.locales.length > 1) {
@@ -5771,4 +6096,1494 @@ test('typography scales with browser default font size without overflow or overl
       expect(contactLayout.overlaps, `${viewport.name} ${defaultPx}px form overlaps`).toBe(0);
     }
   }
+});
+
+test('in-form direct-email fallback renders only when needed across desktop, mobile, Turnstile failure, and no-JS', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const email = site.site.contact.email;
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    for (const viewport of viewports) {
+      // 1. Healthy JS-enabled form: 0 visible in-form mailto links; .contact-methods preserved.
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(contactPath(site, locale));
+      await dismissConsent(page, site);
+
+      await expect(
+        page.locator('section.inquiry a[href^="mailto:"]:visible'),
+        `${locale} ${viewport.name} healthy form visible mailto links`,
+      ).toHaveCount(0);
+
+      if (email) {
+        await expect(
+          page.locator('.contact-methods a[href^="mailto:"]'),
+          `${locale} ${viewport.name} independent contact-methods panel`,
+        ).toHaveAttribute('href', `mailto:${email}`);
+      } else {
+        await expect(page.locator('section.inquiry a[href^="mailto:"]')).toHaveCount(0);
+        await expect(page.locator('.contact-methods a[href^="mailto:"]')).toHaveCount(0);
+      }
+
+      // 2. Turnstile unavailable/error: 1 visible in-form mailto link when configured, 0 when empty;
+      //    recovers back to 0 when verification succeeds.
+      await page.evaluate(() =>
+        (window as unknown as { __turnstileOptions: Record<string, () => void> })
+          .__turnstileOptions['error-callback']!(),
+      );
+      const fallback = page.locator('[data-turnstile-fallback]');
+      if (email) {
+        await expect(fallback).toBeVisible();
+        await expect(
+          page.locator('section.inquiry a[href^="mailto:"]:visible'),
+          `${locale} ${viewport.name} Turnstile-failed visible mailto links`,
+        ).toHaveCount(1);
+        await expect(fallback.getByRole('link', { name: email, exact: true })).toHaveAttribute(
+          'href',
+          `mailto:${email}`,
+        );
+      } else {
+        await expect(fallback).toHaveCount(0);
+        await expect(page.locator('section.inquiry a[href^="mailto:"]')).toHaveCount(0);
+      }
+      await expect(page.locator('[data-turnstile-retry]')).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+        `${locale} ${viewport.name} Turnstile-failed horizontal overflow`,
+      ).toBe(true);
+
+      await page.evaluate(() =>
+        (
+          window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+        ).__turnstileOptions.callback('recovered-token'),
+      );
+      await expect(
+        page.locator('section.inquiry a[href^="mailto:"]:visible'),
+        `${locale} ${viewport.name} recovered form visible mailto links`,
+      ).toHaveCount(0);
+      await context.close();
+
+      // 3. No-JS: 1 in-form mailto link inside <noscript> .fallback when configured, 0 when empty.
+      const noJsContext = await browser.newContext({
+        baseURL,
+        javaScriptEnabled: false,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const noJsPage = await noJsContext.newPage();
+      await noJsPage.goto(contactPath(site, locale));
+      const noJsFallback = noJsPage.locator('section.inquiry noscript .fallback');
+      await expect(noJsFallback).toBeVisible();
+      await expect(noJsFallback).toContainText(f.noJsExplanation);
+      if (email) {
+        await expect(noJsFallback.locator('a[href^="mailto:"]')).toHaveCount(1);
+        await expect(noJsFallback.locator('a[href^="mailto:"]')).toHaveAttribute(
+          'href',
+          `mailto:${email}`,
+        );
+        await expect(noJsPage.locator('section.inquiry a[href^="mailto:"]:visible')).toHaveCount(1);
+      } else {
+        await expect(noJsFallback.locator('a[href^="mailto:"]')).toHaveCount(0);
+        await expect(noJsPage.locator('a[href^="mailto:"]')).toHaveCount(0);
+      }
+      expect(
+        await noJsPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+        `${locale} ${viewport.name} no-JS horizontal overflow`,
+      ).toBe(true);
+      await noJsContext.close();
+    }
+  }
+});
+
+test('pending submission drops redundant submit-helper while keeping single live status and aria-busy', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  await request.post(controlURL, { data: { delay: 1200 } });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+
+  await page.getByLabel(f.fullName, { exact: true }).fill('Clara Mendoza');
+  await page.getByLabel(f.email, { exact: true }).fill('clara.mendoza@northstar.test');
+  await page
+    .getByLabel(messageLabel(site, locale), { exact: true })
+    .fill('Requesting lead time for 50 DN80 flanged gate valves.');
+
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+
+  await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.getByRole('button', { name: f.submitting, exact: true })).toBeDisabled();
+  await expect(page.locator('[data-form-status]')).toHaveText(f.submitting);
+  await expect(page.locator('[data-submit-helper]')).toBeHidden();
+  await expect(page.locator('[data-submit-helper]')).toHaveText('');
+
+  await expect(page.locator('[data-form-status]')).toContainText(`${f.referenceLabel}: INQ-`);
+  await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'false');
+});
+
+test('draft restoration notice, explicit discard, focus management, and draft safety across desktop and mobile', async ({
+  browser,
+  baseURL,
+  request,
+  controlURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+
+      // Fresh visit: no draft notice.
+      await page.goto(contactPath(site, locale));
+      await dismissConsent(page, site);
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      if (f.draft) {
+        await expect(notice).toBeHidden();
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
+
+      // Whitespace-only draft does not trigger restored notice.
+      await page.evaluate(() => {
+        sessionStorage.setItem('other-session-key', 'preserve-me');
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({ fullName: '   ', email: '', message: '\n  ' }),
+        );
+      });
+      await page.reload();
+      await expect(notice).toBeHidden();
+
+      // Real draft saved -> reload restores values and shows localized notice + discard action when configured.
+      await page.getByLabel(f.fullName, { exact: true }).fill('Tomasz Nowak');
+      await page.getByLabel(f.email, { exact: true }).fill('not-an-email');
+      await page
+        .getByLabel(messageLabel(site, locale), { exact: true })
+        .fill('Need stainless check valves for Q3 delivery.');
+      await page.reload();
+
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Tomasz Nowak');
+      if (f.draft) {
+        await expect(notice).toBeVisible();
+        await expect(notice).toContainText(f.draft.restored);
+        await expect(discard).toBeVisible();
+        await expect(discard).toHaveText(f.draft.discard);
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+          `${locale} ${viewport.name} draft notice horizontal overflow`,
+        ).toBe(true);
+
+        // Blur the untouched restored invalid email to confirm discard clears errors on cleared restored fields.
+        await page.getByLabel(f.email, { exact: true }).focus();
+        await page.getByLabel(f.email, { exact: true }).blur();
+        await expect(page.locator('#email-error')).toBeVisible();
+
+        // Explicit discard clears inquiry-draft, preserves unrelated sessionStorage keys,
+        // resets fields/errors/counter, hides notice, and focuses fullName.
+        await discard.click();
+        await expect(notice).toBeHidden();
+        await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
+        await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('');
+        await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue('');
+        await expect(page.locator('#email-error')).toBeHidden();
+        await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+        await expect(page.getByLabel(f.fullName, { exact: true })).toBeFocused();
+        expect(
+          await page.evaluate(() => ({
+            draft: sessionStorage.getItem('inquiry-draft'),
+            other: sessionStorage.getItem('other-session-key'),
+          })),
+        ).toEqual({ draft: null, other: 'preserve-me' });
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
+
+      // Uncertain delivery preserves draft and restored notice does not vanish on reload without explicit discard.
+      await request.post(controlURL, { data: { email: 'reject', airtable: 'reject' } });
+      await page.getByLabel(f.fullName, { exact: true }).fill('Hana Sato');
+      await page.getByLabel(f.email, { exact: true }).fill('hana.sato@pipeline.test');
+      await page
+        .getByLabel(messageLabel(site, locale), { exact: true })
+        .fill('Confirm pressure rating options.');
+      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      await expect(page.locator('[data-form-status]')).toHaveAttribute('data-state', 'warning');
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Hana Sato');
+      expect(
+        await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft')!).fullName),
+      ).toBe('Hana Sato');
+
+      // Confirmed success hides notice, clears draft, resets form, and shows reference ID;
+      // discard button is disabled while submission is pending.
+      await page.reload();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+      await request.post(controlURL, { data: { delay: 600, email: 'accept', airtable: 'accept' } });
+      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      if (f.draft) await expect(discard).toBeDisabled();
+      await expect(page.locator('[data-form-status]')).toHaveAttribute('data-state', 'success');
+      await expect(page.locator('[data-form-status]')).toContainText(`${f.referenceLabel}: INQ-`);
+      await expect(notice).toBeHidden();
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('');
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      expect(await page.evaluate(() => sessionStorage.getItem('other-session-key'))).toBe(
+        'preserve-me',
+      );
+      await request.post(controlURL, { data: { delay: 0 } });
+
+      // Newer non-empty input already present before restoreDraft runs is never overwritten.
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Older Stored Name',
+            email: 'stored@example.test',
+            message: '',
+          }),
+        );
+      });
+      await page.route(
+        (url) => url.pathname === contactPath(site, locale),
+        async (route) => {
+          if (route.request().resourceType() !== 'document') return route.continue();
+          const response = await route.fetch();
+          const html = (await response.text()).replace(
+            'id="fullName"',
+            'id="fullName" value="Newer User Edit"',
+          );
+          await route.fulfill({ response, body: html });
+        },
+      );
+      await page.reload();
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Newer User Edit');
+      await expect(page.getByLabel(f.email, { exact: true })).toHaveValue('stored@example.test');
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+
+      await context.close();
+    }
+  }
+});
+
+test('draft discard preserves pre-populated/edited fields, errors, hidden inputs, handles disabled storage and uncertain delivery across desktop and mobile', async ({
+  browser,
+  baseURL,
+  request,
+  controlURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      // (i) Partial restore + independently pre-populated fields, unrelated error, hidden inputs, and unrelated storage key.
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await page.addInitScript(() => {
+        if (window.name !== 'prepopulate-fields') return;
+        window.name = '';
+        const observer = new MutationObserver(() => {
+          const fullName = document.getElementById('fullName') as HTMLInputElement | null;
+          const email = document.getElementById('email') as HTMLInputElement | null;
+          if (fullName && email) {
+            fullName.value = 'Prepopulated Buyer';
+            email.value = 'bad-prepopulated-email';
+            observer.disconnect();
+          }
+        });
+        observer.observe(document, { childList: true, subtree: true });
+      });
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      await page.evaluate(() => {
+        sessionStorage.setItem('unrelated-app-key', 'keep-intact');
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Stale Stored Name',
+            email: 'stale@example.test',
+            message: 'Restored draft message only.',
+          }),
+        );
+        window.name = 'prepopulate-fields';
+      });
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue('Prepopulated Buyer');
+      await expect(emailInput).toHaveValue('bad-prepopulated-email');
+      await expect(messageInput).toHaveValue('Restored draft message only.');
+
+      if (f.draft) {
+        await expect(notice).toBeVisible();
+
+        // Trigger an unrelated validation error on the pre-populated email field
+        // and populate hidden honeypot + Turnstile hidden input before clicking discard.
+        await emailInput.focus();
+        await emailInput.blur();
+        await expect(page.locator('#email-error')).toBeVisible();
+        await page.evaluate(() => {
+          const website = document.getElementById('website') as HTMLInputElement;
+          website.value = 'honeypot-sentinel';
+          const slot = document.querySelector('[data-turnstile]')!;
+          const ts = document.createElement('input');
+          ts.type = 'hidden';
+          ts.name = 'cf-turnstile-response';
+          ts.value = 'turnstile-sentinel';
+          slot.append(ts);
+        });
+
+        await discard.click();
+        await expect(notice).toBeHidden();
+        await expect(messageInput).toHaveValue('');
+        await expect(fullNameInput).toHaveValue('Prepopulated Buyer');
+        await expect(emailInput).toHaveValue('bad-prepopulated-email');
+        await expect(page.locator('#email-error')).toBeVisible();
+        await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+        await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+        await expect(messageInput).toBeFocused();
+        expect(
+          await page.evaluate(() => ({
+            website: (document.getElementById('website') as HTMLInputElement).value,
+            turnstile: (
+              document.querySelector(
+                'input[name="cf-turnstile-response"]',
+              ) as HTMLInputElement | null
+            )?.value,
+            draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+            other: sessionStorage.getItem('unrelated-app-key'),
+          })),
+        ).toEqual({
+          website: 'honeypot-sentinel',
+          turnstile: 'turnstile-sentinel',
+          draft: {
+            fullName: 'Prepopulated Buyer',
+            email: 'bad-prepopulated-email',
+            message: '',
+          },
+          other: 'keep-intact',
+        });
+
+        // Reload: preserved fields survive and discarded message is not re-injected.
+        await page.reload();
+        await expect(fullNameInput).toHaveValue('Prepopulated Buyer');
+        await expect(emailInput).toHaveValue('bad-prepopulated-email');
+        await expect(messageInput).toHaveValue('');
+        expect(await page.evaluate(() => sessionStorage.getItem('unrelated-app-key'))).toBe(
+          'keep-intact',
+        );
+      } else {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+      }
+
+      // (ii) User edits a restored field or adds another field after restore:
+      // notice retires immediately (when present), newer edits persist across reload, unrelated errors & hidden inputs stay intact.
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Restored Name',
+            email: '',
+            message: 'Restored Note',
+          }),
+        );
+      });
+      await page.reload();
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+
+      await page.evaluate(() => {
+        const website = document.getElementById('website') as HTMLInputElement;
+        website.value = 'hp-after-edit';
+        const slot = document.querySelector('[data-turnstile]')!;
+        const ts = document.createElement('input');
+        ts.type = 'hidden';
+        ts.name = 'cf-turnstile-response';
+        ts.value = 'ts-after-edit';
+        slot.append(ts);
+      });
+      await emailInput.focus();
+      await emailInput.blur();
+      await expect(page.locator('#email-error')).toBeVisible();
+
+      // Editing a restored field retires the notice without clearing unrelated error or hidden inputs.
+      await fullNameInput.fill('Edited Buyer Name');
+      await expect(notice).toBeHidden();
+      await expect(page.locator('#email-error')).toBeVisible();
+      expect(
+        await page.evaluate(() => ({
+          website: (document.getElementById('website') as HTMLInputElement).value,
+          turnstile: (
+            document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null
+          )?.value,
+        })),
+      ).toEqual({ website: 'hp-after-edit', turnstile: 'ts-after-edit' });
+
+      // Reload preserves newer edit; then adding input to another empty field also retires notice.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('Edited Buyer Name');
+      await expect(messageInput).toHaveValue('Restored Note');
+      if (f.draft) await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+
+      await emailInput.fill('added.buyer@example.test');
+      await expect(notice).toBeHidden();
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('Edited Buyer Name');
+      await expect(emailInput).toHaveValue('added.buyer@example.test');
+      await expect(messageInput).toHaveValue('Restored Note');
+      expect(await page.evaluate(() => sessionStorage.getItem('unrelated-app-key'))).toBe(
+        'keep-intact',
+      );
+
+      // (iv) Uncertain delivery (DELIVERY_UNCONFIRMED) preserves edits with no automatic retry.
+      await request.post(controlURL, {
+        data: { reset: true, email: 'reject', airtable: 'reject' },
+      });
+      await page.getByRole('button', { name: f.submit, exact: true }).click();
+      await expect(page.locator('[data-form-status]')).toHaveAttribute('data-state', 'warning');
+      await page.waitForTimeout(400);
+      const afterUncertain = await (await request.get(controlURL)).json();
+      expect(
+        afterUncertain.calls.filter((call: { url: string }) => call.url.includes('api.resend.com')),
+      ).toHaveLength(1);
+      await expect(fullNameInput).toHaveValue('Edited Buyer Name');
+      await expect(emailInput).toHaveValue('added.buyer@example.test');
+      await expect(messageInput).toHaveValue('Restored Note');
+      expect(
+        await page.evaluate(() => ({
+          draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({
+        draft: {
+          fullName: 'Edited Buyer Name',
+          email: 'added.buyer@example.test',
+          message: 'Restored Note',
+        },
+        other: 'keep-intact',
+      });
+      await context.close();
+
+      // (iii) Disabled sessionStorage: no bogus draft notice and submission still works normally.
+      await request.post(controlURL, {
+        data: { reset: true, email: 'accept', airtable: 'accept' },
+      });
+      const noStorageContext = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const noStoragePage = await noStorageContext.newPage();
+      await noStoragePage.addInitScript(() => {
+        const denied = () => {
+          throw new DOMException('Storage disabled', 'SecurityError');
+        };
+        Object.defineProperty(window, 'sessionStorage', {
+          configurable: true,
+          value: {
+            getItem: denied,
+            setItem: denied,
+            removeItem: denied,
+            clear: denied,
+            key: () => null,
+            length: 0,
+          },
+        });
+      });
+      await mockWidget(noStoragePage);
+      await noStoragePage.goto(routePath);
+      await dismissConsent(noStoragePage, site);
+      await expect(noStoragePage.locator('[data-draft-notice]')).toBeHidden();
+      await noStoragePage.getByLabel(f.fullName, { exact: true }).fill('No Storage Buyer');
+      await noStoragePage.getByLabel(f.email, { exact: true }).fill('nostorage@example.test');
+      await noStoragePage
+        .getByLabel(messageLabel(site, locale), { exact: true })
+        .fill('Submitting with storage denied.');
+      await noStoragePage.getByRole('button', { name: f.submit, exact: true }).click();
+      await expect(noStoragePage.locator('[data-form-status]')).toHaveAttribute(
+        'data-state',
+        'success',
+      );
+      await expect(noStoragePage.locator('[data-form-status]')).toContainText(
+        `${f.referenceLabel}: INQ-`,
+      );
+      await noStorageContext.close();
+    }
+  }
+});
+
+test('change event alone without input does not save inquiry draft or restore values on reload across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+
+      await page.evaluate(() => {
+        const fullName = document.getElementById('fullName') as HTMLInputElement;
+        const email = document.getElementById('email') as HTMLInputElement;
+        fullName.value = 'Synthetic Buyer';
+        email.value = 'synthetic.buyer@example.test';
+        email.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      if (f.draft) await expect(notice).toBeHidden();
+      else await expect(notice).toHaveCount(0);
+
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      if (f.draft) await expect(notice).toBeHidden();
+      else await expect(notice).toHaveCount(0);
+
+      await context.close();
+    }
+  }
+});
+
+test('post-restore SecurityError on removeItem keeps draft notice retryable until storage recovers across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const draftError = page.locator('[data-draft-error]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      const seededDraft = {
+        fullName: 'Privacy Buyer',
+        email: 'privacy.buyer@example.test',
+        message: 'Sensitive draft message',
+      };
+      await page.evaluate((draft) => {
+        sessionStorage.setItem('unrelated-app-key', 'keep-intact');
+        sessionStorage.setItem('inquiry-draft', JSON.stringify(draft));
+      }, seededDraft);
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue(seededDraft.fullName);
+      await expect(emailInput).toHaveValue(seededDraft.email);
+      await expect(messageInput).toHaveValue(seededDraft.message);
+
+      if (!f.draft) {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+        await context.close();
+        continue;
+      }
+
+      await expect(notice).toBeVisible();
+
+      // Only after restoring, fail removeItem('inquiry-draft') with SecurityError.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+        w.__origRemoveItem = Storage.prototype.removeItem;
+        Storage.prototype.removeItem = function (key: string) {
+          if (this === window.sessionStorage && key === 'inquiry-draft') {
+            throw new DOMException('Storage removal denied', 'SecurityError');
+          }
+          return w.__origRemoveItem!.call(this, key);
+        };
+      });
+
+      await discard.click();
+
+      // Must not pretend the draft was cleared: keep notice, retryable focus, fields, and storage intact.
+      await expect(notice).toBeVisible();
+      await expect(notice).toHaveAttribute('data-state', 'error');
+      await expect(discard).toBeVisible();
+      await expect(discard).toBeEnabled();
+      await expect(discard).toBeFocused();
+      await expect(draftError).toBeVisible();
+      await expect(draftError).toHaveAttribute('role', 'alert');
+      await expect(draftError).toHaveText(
+        `${f.statusPrefix.error} ${f.draft.discardFailed ?? f.draft.discard}`,
+      );
+      await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
+      await expect(fullNameInput).toHaveValue(seededDraft.fullName);
+      await expect(emailInput).toHaveValue(seededDraft.email);
+      await expect(messageInput).toHaveValue(seededDraft.message);
+      expect(
+        await page.evaluate(() => ({
+          draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({ draft: seededDraft, other: 'keep-intact' });
+
+      // Fix storage and retry via keyboard while discard button is focused.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+        if (w.__origRemoveItem) {
+          Storage.prototype.removeItem = w.__origRemoveItem;
+          delete w.__origRemoveItem;
+        }
+      });
+
+      await page.keyboard.press('Enter');
+
+      await expect(notice).toBeHidden();
+      await expect(draftError).toBeHidden();
+      await expect(draftError).toHaveText('');
+      await expect(discard).not.toHaveAttribute('aria-describedby', /.+/);
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+      await expect(fullNameInput).toBeFocused();
+      expect(
+        await page.evaluate(() => ({
+          draft: sessionStorage.getItem('inquiry-draft'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({ draft: null, other: 'keep-intact' });
+
+      // Reload confirms discarded fields do not return.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(notice).toBeHidden();
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+      // Also verify the two-key locale branch (draft.restored + draft.discard without discardFailed).
+      if (f.draft.discardFailed) {
+        const contactRouteUrl = new URL(routePath, baseURL).href;
+        await page.route(contactRouteUrl, async (route) => {
+          const response = await route.fetch();
+          const html = await response.text();
+          const patched = html.replace(/data-copy="([^"]*)"/, (_match, encoded: string) => {
+            const decoded = encoded
+              .replaceAll('&quot;', '"')
+              .replaceAll('&amp;', '&')
+              .replaceAll('&lt;', '<')
+              .replaceAll('&gt;', '>')
+              .replaceAll('&#39;', "'");
+            const parsed = JSON.parse(decoded) as {
+              draft?: { restored: string; discard: string; discardFailed?: string };
+            };
+            if (parsed.draft) delete parsed.draft.discardFailed;
+            const reencoded = JSON.stringify(parsed)
+              .replaceAll('&', '&amp;')
+              .replaceAll('"', '&quot;')
+              .replaceAll('<', '&lt;')
+              .replaceAll('>', '&gt;');
+            return `data-copy="${reencoded}"`;
+          });
+          await route.fulfill({ response, body: patched });
+        });
+
+        await page.evaluate((draft) => {
+          sessionStorage.setItem('inquiry-draft', JSON.stringify(draft));
+        }, seededDraft);
+        await page.reload();
+        await expect(notice).toBeVisible();
+
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __origRemoveItem?: typeof Storage.prototype.removeItem;
+          };
+          w.__origRemoveItem = Storage.prototype.removeItem;
+          Storage.prototype.removeItem = function (key: string) {
+            if (this === window.sessionStorage && key === 'inquiry-draft') {
+              throw new DOMException('Storage removal denied', 'SecurityError');
+            }
+            return w.__origRemoveItem!.call(this, key);
+          };
+        });
+
+        await discard.click();
+
+        await expect(notice).toBeVisible();
+        await expect(notice).toHaveAttribute('data-state', 'error');
+        await expect(draftError).toBeVisible();
+        await expect(draftError).toHaveAttribute('role', 'alert');
+        await expect(draftError).toHaveText(`${f.statusPrefix.error} ${f.draft.discard}`);
+        await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
+        await expect(discard).toBeFocused();
+
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __origRemoveItem?: typeof Storage.prototype.removeItem;
+          };
+          if (w.__origRemoveItem) {
+            Storage.prototype.removeItem = w.__origRemoveItem;
+            delete w.__origRemoveItem;
+          }
+        });
+
+        await page.keyboard.press('Enter');
+
+        await expect(notice).toBeHidden();
+        await expect(draftError).toBeHidden();
+        await expect(draftError).toHaveText('');
+        await expect(discard).not.toHaveAttribute('aria-describedby', /.+/);
+        await expect(fullNameInput).toHaveValue('');
+        await expect(fullNameInput).toBeFocused();
+        expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+        await page.unroute(contactRouteUrl);
+      }
+
+      await context.close();
+    }
+  }
+});
+
+test('post-restore QuotaExceededError on setItem during partial discard keeps independent field and retries cleanly across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const draftError = page.locator('[data-draft-error]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      const partialDraft = {
+        fullName: 'Partial Buyer',
+        email: '',
+        message: 'Partial draft message',
+      };
+      await page.evaluate((draft) => {
+        sessionStorage.setItem('unrelated-app-key', 'keep-intact');
+        sessionStorage.setItem('inquiry-draft', JSON.stringify(draft));
+      }, partialDraft);
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue(partialDraft.fullName);
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue(partialDraft.message);
+
+      if (!f.draft) {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+        await context.close();
+        continue;
+      }
+
+      await expect(notice).toBeVisible();
+
+      // Fill a separate email via the control without input/change events, plus trigger validation error on it.
+      await page.evaluate(() => {
+        const email = document.getElementById('email') as HTMLInputElement;
+        email.value = 'bad-independent-email';
+      });
+      await emailInput.focus();
+      await emailInput.blur();
+      await expect(page.locator('#email-error')).toBeVisible();
+      await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Only now fail setItem('inquiry-draft', ...) with QuotaExceededError.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origSetItem?: typeof Storage.prototype.setItem };
+        w.__origSetItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key: string, value: string) {
+          if (this === window.sessionStorage && key === 'inquiry-draft') {
+            throw new DOMException('Quota exceeded', 'QuotaExceededError');
+          }
+          return w.__origSetItem!.call(this, key, value);
+        };
+      });
+
+      await discard.click();
+
+      // Must keep notice/retry UI, untouched restored fields, independent field + validation error, and storage intact.
+      await expect(notice).toBeVisible();
+      await expect(notice).toHaveAttribute('data-state', 'error');
+      await expect(discard).toBeVisible();
+      await expect(discard).toBeEnabled();
+      await expect(discard).toBeFocused();
+      await expect(draftError).toBeVisible();
+      await expect(draftError).toHaveAttribute('role', 'alert');
+      await expect(draftError).toHaveText(
+        `${f.statusPrefix.error} ${f.draft.discardFailed ?? f.draft.discard}`,
+      );
+      await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
+      await expect(fullNameInput).toHaveValue(partialDraft.fullName);
+      await expect(messageInput).toHaveValue(partialDraft.message);
+      await expect(emailInput).toHaveValue('bad-independent-email');
+      await expect(page.locator('#email-error')).toBeVisible();
+      await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+      expect(
+        await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null')),
+      ).toEqual(partialDraft);
+
+      // Fix storage and retry discard via keyboard.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origSetItem?: typeof Storage.prototype.setItem };
+        if (w.__origSetItem) {
+          Storage.prototype.setItem = w.__origSetItem;
+          delete w.__origSetItem;
+        }
+      });
+
+      await page.keyboard.press('Enter');
+
+      await expect(notice).toBeHidden();
+      await expect(draftError).toBeHidden();
+      await expect(draftError).toHaveText('');
+      await expect(discard).not.toHaveAttribute('aria-describedby', /.+/);
+      await expect(fullNameInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('bad-independent-email');
+      await expect(page.locator('#email-error')).toBeVisible();
+      await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+      await expect(fullNameInput).toBeFocused();
+      expect(
+        await page.evaluate(() => ({
+          draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({
+        draft: { fullName: '', email: 'bad-independent-email', message: '' },
+        other: 'keep-intact',
+      });
+
+      // Reload confirms discarded fields do not return while independent email survives.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('bad-independent-email');
+
+      await context.close();
+    }
+  }
+});
+
+test('discard clears normalized restored email whitespace and CRLF message on first click across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Legacy Buyer',
+            email: '  buyer@example.test  ',
+            message: 'Line 1\r\nLine 2',
+          }),
+        );
+      });
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue('Legacy Buyer');
+      await expect(emailInput).toHaveValue('buyer@example.test');
+      await expect(messageInput).toHaveValue('Line 1\nLine 2');
+
+      if (!f.draft) {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+        await context.close();
+        continue;
+      }
+
+      await expect(notice).toBeVisible();
+      await discard.click();
+
+      await expect(notice).toBeHidden();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+      // Reload confirms normalized email and CRLF message do not return.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(notice).toBeHidden();
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+      await context.close();
+    }
+  }
+});
+
+async function withBuiltLongSubmenuFixture(
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+    shortMenuKey: string;
+    longMenuKey: string;
+    lastLongLinkLabel: string;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-long-submenu-fixture-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          ...identity,
+          name: 'Harborline Systems',
+          description: 'Marine telemetry and harbour automation components.',
+        },
+        null,
+        2,
+      ),
+    );
+
+    const shortMenuKey = 'fixture-short-menu';
+    const longMenuKey = 'fixture-long-menu';
+    const longLinkCount = 18;
+    const longExternalLinks = Array.from({ length: longLinkCount }, (_, index) => ({
+      key: `entry-${index + 1}`,
+      href: `https://catalog.harborline.example.invalid/item-${index + 1}`,
+      external: true as const,
+    }));
+    const lastLongLinkLabel = `Catalog Entry ${longLinkCount}`;
+    const fixtureMenus = [
+      {
+        key: shortMenuKey,
+        groups: [{ key: 'brief', links: [{ page: 'privacy' }, { page: 'terms' }] }],
+      },
+      {
+        key: longMenuKey,
+        groups: [{ key: 'catalog', links: longExternalLinks }],
+      },
+    ];
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    const routesSource = readFileSync(routesPath, 'utf8');
+    const updatedRoutes = replaceExportedArrayInitializer(
+      routesPath,
+      routesSource,
+      'navMenus',
+      JSON.stringify(fixtureMenus, null, 2),
+    );
+    writeFileSync(routesPath, updatedRoutes);
+
+    const baseSite = await loadSite(resolve('.'));
+    const longLinksLabels = Object.fromEntries(
+      longExternalLinks.map((link, index) => [link.key, `Catalog Entry ${index + 1}`]),
+    );
+    for (const locale of baseSite.locales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      const existingMenus =
+        messages.navigation.menus && typeof messages.navigation.menus === 'object'
+          ? messages.navigation.menus
+          : {};
+      messages.navigation.menus = {
+        ...existingMenus,
+        [shortMenuKey]: {
+          label: 'Quick Links',
+          groups: { brief: 'Overview' },
+        },
+        [longMenuKey]: {
+          label: 'Catalog Directory',
+          groups: { catalog: 'All Product Lines' },
+          links: longLinksLabels,
+        },
+      };
+      // Long suggestion copy so the language notice wraps to multiple lines even on desktop.
+      if (messages.languageSuggestion?.message) {
+        messages.languageSuggestion.message =
+          'This Harbourline Systems regional catalogue is also available in another language with complete technical specifications, port integration guides, vessel telemetry datasheets, installation checklists, spare-parts reference tables, and regional compliance documentation prepared for engineering and procurement teams worldwide.';
+      }
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = `${harness.url}${fixtureSite.pathFor(locale, 'home')}`;
+    await run({
+      fixtureSite,
+      homeUrl,
+      locale,
+      shortMenuKey,
+      longMenuKey,
+      lastLongLinkLabel,
+    });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+test('long submenus scroll within the viewport on desktop and no-JS mobile without regressing short menus or drawer', async ({
+  page,
+  browser,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated long-submenu fixture runs once');
+  test.setTimeout(90_000);
+
+  const hitTest = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const top = document.elementFromPoint(cx, cy);
+      return {
+        inViewport:
+          rect.top >= 0 &&
+          rect.left >= 0 &&
+          rect.bottom <= window.innerHeight + 1 &&
+          rect.right <= window.innerWidth + 1,
+        hit: top !== null && (el === top || el.contains(top)),
+        rect: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
+        viewportHeight: window.innerHeight,
+      };
+    });
+
+  await withBuiltLongSubmenuFixture(
+    async ({ fixtureSite, homeUrl, locale, shortMenuKey, longMenuKey, lastLongLinkLabel }) => {
+      const t = fixtureSite.messages(locale);
+      const shortMenu = fixtureSite.navMenus.find((m) => m.key === shortMenuKey)!;
+      const longMenu = fixtureSite.navMenus.find((m) => m.key === longMenuKey)!;
+      const shortLabel = fixtureSite.menuLabels(locale, shortMenu).label;
+      const longLabel = fixtureSite.menuLabels(locale, longMenu).label;
+      const lastLinkName = `${lastLongLinkLabel} (${t.accessibility.opensInNewTab})`;
+
+      // 1. Desktop 1100x530 and 1100x320: long menu scrolls within viewport; short menu stays natural.
+      for (const viewport of [
+        { width: 1100, height: 530 },
+        { width: 1100, height: 320 },
+      ]) {
+        await page.setViewportSize(viewport);
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+        const longTrigger = nav.getByRole('button', { name: longLabel, exact: true });
+        const longPanel = page.locator(`#${await longTrigger.getAttribute('aria-controls')}`);
+        const shortTrigger = nav.getByRole('button', { name: shortLabel, exact: true });
+        const shortPanel = page.locator(`#${await shortTrigger.getAttribute('aria-controls')}`);
+        const shortInner = shortPanel.locator('.nav-panel-inner');
+
+        // Pointer hover opens the long submenu and preserves hover bridge (::before) and backdrop (::after).
+        await longTrigger.hover();
+        await expect(longPanel).toBeVisible();
+        const panelMetrics = await longPanel.evaluate((panelEl) => {
+          const inner = panelEl.querySelector<HTMLElement>('.nav-panel-inner')!;
+          const panelRect = panelEl.getBoundingClientRect();
+          const beforeHeight = parseFloat(getComputedStyle(panelEl, '::before').height);
+          const afterAlpha = window.rgba(getComputedStyle(panelEl, '::after').backgroundColor)[3]!;
+          return {
+            panelBottom: panelRect.bottom,
+            viewportHeight: window.innerHeight,
+            scrollHeight: inner.scrollHeight,
+            clientHeight: inner.clientHeight,
+            beforeHeight,
+            afterAlpha,
+          };
+        });
+        expect(
+          panelMetrics.panelBottom,
+          `desktop ${viewport.width}x${viewport.height} panel fits in viewport`,
+        ).toBeLessThanOrEqual(panelMetrics.viewportHeight + 1);
+        expect(
+          panelMetrics.scrollHeight,
+          `desktop ${viewport.width}x${viewport.height} long menu scrolls`,
+        ).toBeGreaterThan(panelMetrics.clientHeight);
+        expect(panelMetrics.beforeHeight).toBeGreaterThanOrEqual(16);
+        expect(Math.abs(panelMetrics.afterAlpha - 128)).toBeLessThanOrEqual(1);
+
+        // Close hover panel by moving pointer outside the nav menu, then test keyboard flow.
+        await page.mouse.move(5, 5);
+        await expect(longPanel).toBeHidden();
+        await longTrigger.focus();
+        await page.keyboard.press('ArrowDown');
+        await expect(longPanel).toBeVisible();
+        const links = longPanel.getByRole('link');
+        await expect(links.first()).toBeFocused();
+        await page.keyboard.press('End');
+        const lastLink = longPanel.getByRole('link', { name: lastLinkName, exact: true });
+        await expect(lastLink).toBeFocused();
+
+        const lastLinkState = await lastLink.evaluate((el) => {
+          const inner = el.closest<HTMLElement>('.nav-panel-inner')!;
+          const innerRect = inner.getBoundingClientRect();
+          const linkRect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          const outlineExtent =
+            (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0);
+          return {
+            scrollTop: inner.scrollTop,
+            outlineNotClipped:
+              linkRect.left - outlineExtent >= innerRect.left - 1 &&
+              linkRect.right + outlineExtent <= innerRect.right + 1 &&
+              linkRect.top - outlineExtent >= innerRect.top - 1 &&
+              linkRect.bottom + outlineExtent <= innerRect.bottom + 1,
+          };
+        });
+        expect(
+          lastLinkState.scrollTop,
+          `desktop ${viewport.width}x${viewport.height} scrolled to last link`,
+        ).toBeGreaterThan(0);
+        expect(
+          lastLinkState.outlineNotClipped,
+          `desktop ${viewport.width}x${viewport.height} focus outline not clipped`,
+        ).toBe(true);
+
+        const lastHit = await hitTest(lastLink);
+        expect(
+          lastHit.inViewport,
+          `desktop ${viewport.width}x${viewport.height} last link in viewport`,
+        ).toBe(true);
+        expect(lastHit.hit, `desktop ${viewport.width}x${viewport.height} last link hit test`).toBe(
+          true,
+        );
+
+        await page.keyboard.press('Escape');
+        await expect(longPanel).toBeHidden();
+        await expect(longTrigger).toBeFocused();
+
+        // Tab through panel: opening via Enter and pressing End then Tab leaves nav and closes panel.
+        await page.keyboard.press('Enter');
+        await expect(longPanel).toBeVisible();
+        await page.keyboard.press('End');
+        await expect(lastLink).toBeFocused();
+        await page.keyboard.press('Tab');
+        await expect(longPanel).toBeHidden();
+
+        // Short menu keeps natural height without forcing a scrollbar.
+        await shortTrigger.click();
+        await expect(shortPanel).toBeVisible();
+        const shortMetrics = await shortInner.evaluate((inner) => ({
+          scrollHeight: inner.scrollHeight,
+          clientHeight: inner.clientHeight,
+          panelBottom: inner.closest('.nav-panel')!.getBoundingClientRect().bottom,
+        }));
+        expect(
+          shortMetrics.scrollHeight,
+          `desktop ${viewport.width}x${viewport.height} short menu needs no scroll`,
+        ).toBeLessThanOrEqual(shortMetrics.clientHeight + 1);
+        expect(shortMetrics.panelBottom).toBeLessThan(viewport.height);
+        await page.keyboard.press('Escape');
+        await expect(shortPanel).toBeHidden();
+      }
+
+      // 2. Desktop 1100x530 with wrapped language suggestion bar visible at scrollY = 0.
+      const altLocale = secondLocale(fixtureSite);
+      if (altLocale) {
+        await page.setViewportSize({ width: 1100, height: 530 });
+        await page.goto(homeUrl);
+        await page.evaluate((lang) => {
+          localStorage.setItem('preferred-locale', lang);
+          localStorage.setItem(
+            'cookie-consent',
+            JSON.stringify({ v: 1, analytics: false, advertising: false }),
+          );
+        }, altLocale);
+        await page.reload();
+
+        const notice = page.locator(`[data-language-suggestion="${altLocale}"]`);
+        await expect(notice).toBeVisible();
+        const noticeBox = (await notice.boundingBox())!;
+        expect(noticeBox.height, 'wrapped language notice height').toBeGreaterThan(50);
+
+        const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+        const longTrigger = nav.getByRole('button', { name: longLabel, exact: true });
+        const longPanel = page.locator(`#${await longTrigger.getAttribute('aria-controls')}`);
+        await longTrigger.focus();
+        await page.keyboard.press('ArrowDown');
+        await expect(longPanel).toBeVisible();
+        await page.keyboard.press('End');
+
+        const lastLink = longPanel.getByRole('link', { name: lastLinkName, exact: true });
+        await expect(lastLink).toBeFocused();
+        const panelBottom = await longPanel.evaluate((el) => el.getBoundingClientRect().bottom);
+        expect(panelBottom, 'panel fits below wrapped language notice').toBeLessThanOrEqual(
+          530 + 1,
+        );
+        const lastHit = await hitTest(lastLink);
+        expect(lastHit.inViewport, 'last link in viewport below wrapped notice').toBe(true);
+        expect(lastHit.hit, 'last link hit test below wrapped notice').toBe(true);
+        await page.keyboard.press('Escape');
+        await expect(longPanel).toBeHidden();
+      }
+
+      // 3. Native no-JS mobile fallback: 320x568 at 20px user font size and 568x320 landscape.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const cdp = await noJsContext.newCDPSession(noJsPage);
+
+        for (const scenario of [
+          { name: '320x568 @20px', width: 320, height: 568, fontSize: 20 },
+          { name: '568x320 landscape', width: 568, height: 320, fontSize: 16 },
+        ]) {
+          await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const fallbackSummary = noJsPage
+            .getByRole('banner')
+            .locator('[data-mobile-fallback] > summary');
+          await fallbackSummary.click();
+          const fallbackPanel = noJsPage.locator('[data-mobile-fallback-panel]');
+          await expect(fallbackPanel).toBeVisible();
+
+          const longGroupSummary = fallbackPanel.locator('details.mobile-group > summary', {
+            hasText: longLabel,
+          });
+          await longGroupSummary.click();
+
+          const fallbackMetrics = await fallbackPanel.evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            return {
+              bottom: rect.bottom,
+              viewportHeight: window.innerHeight,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+              overflowX: document.documentElement.scrollWidth > window.innerWidth,
+            };
+          });
+          expect(
+            fallbackMetrics.bottom,
+            `no-JS ${scenario.name} fallback panel fits in viewport`,
+          ).toBeLessThanOrEqual(fallbackMetrics.viewportHeight + 1);
+          expect(
+            fallbackMetrics.scrollHeight,
+            `no-JS ${scenario.name} fallback panel scrolls`,
+          ).toBeGreaterThan(fallbackMetrics.clientHeight);
+          expect(fallbackMetrics.overflowX, `no-JS ${scenario.name} no horizontal overflow`).toBe(
+            false,
+          );
+
+          const lastNoJsLink = fallbackPanel.getByRole('link', {
+            name: lastLinkName,
+            exact: true,
+          });
+          await lastNoJsLink.scrollIntoViewIfNeeded();
+          const lastLinkHit = await hitTest(lastNoJsLink);
+          expect(lastLinkHit.inViewport, `no-JS ${scenario.name} last link in viewport`).toBe(true);
+          expect(lastLinkHit.hit, `no-JS ${scenario.name} last link hit test`).toBe(true);
+
+          const mobileCta = fallbackPanel.getByRole('link', {
+            name: t.navigation.contactSales,
+            exact: true,
+          });
+          await mobileCta.scrollIntoViewIfNeeded();
+          const ctaHit = await hitTest(mobileCta);
+          expect(ctaHit.inViewport, `no-JS ${scenario.name} CTA in viewport`).toBe(true);
+          expect(ctaHit.hit, `no-JS ${scenario.name} CTA hit test`).toBe(true);
+        }
+      } finally {
+        await noJsContext.close();
+      }
+
+      // 4. JS-on .drawer regression on 320x568.
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+      await page.getByRole('button', { name: t.accessibility.openMenu, exact: true }).click();
+      const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+      await expect(drawer).toBeVisible();
+      const drawerGroup = drawer.locator('details.mobile-group', {
+        has: page.locator('summary', { hasText: longLabel }),
+      });
+      await drawerGroup.locator('summary').click();
+      const drawerLastLink = drawer.getByRole('link', { name: lastLinkName, exact: true });
+      await drawerLastLink.scrollIntoViewIfNeeded();
+      const drawerLastHit = await hitTest(drawerLastLink);
+      expect(drawerLastHit.inViewport, 'JS drawer last link in viewport').toBe(true);
+      expect(drawerLastHit.hit, 'JS drawer last link hit test').toBe(true);
+      const drawerCta = drawer.getByRole('link', { name: t.navigation.contactSales, exact: true });
+      await drawerCta.scrollIntoViewIfNeeded();
+      const drawerCtaHit = await hitTest(drawerCta);
+      expect(drawerCtaHit.inViewport, 'JS drawer CTA in viewport').toBe(true);
+      expect(drawerCtaHit.hit, 'JS drawer CTA hit test').toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(drawer).toBeHidden();
+
+      // 5. Print media hides desktop and mobile nav chrome cleanly.
+      await page.emulateMedia({ media: 'print' });
+      await expect(page.locator('.header-nav')).toBeHidden();
+      await expect(page.locator('.mobile-menu')).toBeHidden();
+      await page.emulateMedia({ media: 'screen' });
+    },
+  );
 });

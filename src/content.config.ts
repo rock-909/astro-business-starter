@@ -13,8 +13,15 @@ const faqItem = z.object({
   answer: z.string().trim().min(1, 'FAQ answer must be non-empty text'),
 });
 
+const contentEntryId = ({ entry }: { entry: string }) =>
+  entry.replace(/\\/g, '/').replace(/\.(?:md|mdx)$/i, '');
+
 const pages = defineCollection({
-  loader: glob({ pattern: '**/*.{md,mdx}', base: './src/content/pages' }),
+  loader: glob({
+    pattern: '**/*.{md,mdx}',
+    base: './src/content/pages',
+    generateId: contentEntryId,
+  }),
   schema: z.object({
     title: z.string().trim().min(1),
     description: z.string().trim().min(1).optional(),
@@ -44,7 +51,11 @@ const articleImage = z.union([
 ]);
 
 const articles = defineCollection({
-  loader: glob({ pattern: '**/*.{md,mdx}', base: './src/content/articles' }),
+  loader: glob({
+    pattern: '**/*.{md,mdx}',
+    base: './src/content/articles',
+    generateId: contentEntryId,
+  }),
   schema: z.object({
     title: z.string().trim().min(1),
     description: z.string().trim().min(1),
