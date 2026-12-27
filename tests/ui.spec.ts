@@ -6342,6 +6342,422 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
   });
 });
 
+async function withBuiltLongNavHeaderFixture(
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+    menuKey: string;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-long-nav-header-fixture-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    const baseSite = await loadSite(resolve('.'));
+    const keptLocale = baseSite.defaultLocale;
+    const keptLocaleMeta = baseSite.localeTable[keptLocale];
+    const droppedContentDirs = new Set(
+      baseSite.locales
+        .filter((locale) => locale !== keptLocale)
+        .map((locale) => resolve('src/content', locale)),
+    );
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), {
+        recursive: true,
+        filter: (source) => !droppedContentDirs.has(source),
+      });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const logoSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" rx="6" fill="#123"/><text x="12" y="26" fill="#fff" font-family="sans-serif" font-size="16">Apex Fenestration</text></svg>\n';
+    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+    writeFileSync(join(fixture, 'public/brand/long-nav-logo.svg'), logoSvg);
+
+    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          ...identity,
+          name: 'Apex Fenestration',
+          readiness: {
+            ...identity.readiness,
+            legalReviewed: { [keptLocale]: false },
+          },
+          brandAssets: {
+            ...identity.brandAssets,
+            logo: {
+              status: 'ready',
+              horizontal: '/brand/long-nav-logo.svg',
+              width: 160,
+              height: 40,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const solutionsKey = 'fixture-solutions';
+    const casesKey = 'fixture-cases';
+    const menuKey = 'fixture-specs';
+    const fixturePages = [
+      { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+      {
+        key: solutionsKey,
+        path: `/${solutionsKey}`,
+        kind: 'content',
+        nav: 'main',
+        sitemap: true,
+      },
+      {
+        key: casesKey,
+        path: `/${casesKey}`,
+        kind: 'content',
+        nav: 'main',
+        sitemap: true,
+      },
+      { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+      { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+      { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+    ];
+    const fixtureMenus = [
+      {
+        key: menuKey,
+        groups: [
+          {
+            key: 'specs',
+            links: [
+              { page: 'privacy' },
+              { page: 'terms' },
+              {
+                key: 'spec-sheet',
+                href: 'https://docs.apex-fenestration.example.invalid/specs',
+                external: true as const,
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    let routesSource = readFileSync(routesPath, 'utf8');
+    routesSource = routesSource.replace(
+      /export const localeTable\s*=\s*\{[\s\S]*?\}\s*as const satisfies Record<string, \{ name: string; ogLocale: string \}>;/,
+      `export const localeTable = {\n  ${JSON.stringify(keptLocale)}: ${JSON.stringify(keptLocaleMeta)},\n} as const satisfies Record<string, { name: string; ogLocale: string }>;`,
+    );
+    routesSource = replaceExportedArrayInitializer(
+      routesPath,
+      routesSource,
+      'pages',
+      JSON.stringify(fixturePages, null, 2),
+    );
+    routesSource = replaceExportedArrayInitializer(
+      routesPath,
+      routesSource,
+      'navMenus',
+      JSON.stringify(fixtureMenus, null, 2),
+    );
+    writeFileSync(routesPath, routesSource);
+
+    for (const [key, title] of [
+      [solutionsKey, '工程门窗解决方案'],
+      [casesKey, '全球工程案例展示'],
+    ] as const) {
+      writeFileSync(
+        join(fixture, `src/content/${keptLocale}/${key}.ts`),
+        `export default ${JSON.stringify(
+          {
+            metadata: {
+              title,
+              description: `${title} synthetic fixture page.`,
+              updatedAt: '2026-10-01',
+              seo: { title, description: `${title} synthetic fixture page.` },
+            },
+            content: `## ${title}\n\nSynthetic test page content.`,
+          },
+          null,
+          2,
+        )};\n`,
+      );
+    }
+
+    const msgPath = join(fixture, `src/content/${keptLocale}/messages.json`);
+    const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+    messages.navigation.home = '首页';
+    messages.navigation.contactSales = '获取定制工程报价';
+    messages.navigation.menus = {
+      [menuKey]: {
+        label: '产品规格技术资料',
+        groups: { specs: '技术文档' },
+        links: { 'spec-sheet': '产品技术手册' },
+      },
+    };
+    writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = new URL(fixtureSite.pathFor(locale, 'home'), harness.url).toString();
+    await run({ fixtureSite, homeUrl, locale, menuKey });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+test('single-locale 4 long nav items, CTA, and logo fit cleanly at 1680/1920 @ 32px and 840/1280 @ 16px with JS on and off', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated long-nav header fixture runs once');
+  test.setTimeout(120_000);
+
+  const cdp = await context.newCDPSession(page);
+
+  await withBuiltLongNavHeaderFixture(async ({ fixtureSite, homeUrl, locale, menuKey }) => {
+    const t = fixtureSite.messages(locale);
+
+    const inspectLongNavHeader = (targetPage: Page) =>
+      targetPage.evaluate(() => {
+        window.scrollTo(0, 0);
+        const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+        const left = header.querySelector<HTMLElement>('.header-left')!;
+        const brand = header.querySelector<HTMLAnchorElement>('.brand')!;
+        const img = header.querySelector<HTMLImageElement>('.brand img')!;
+        const controls = [
+          ...header.querySelectorAll<HTMLElement>(
+            '.brand, .header-nav-item, .header-cta, [data-mobile-open], [data-mobile-fallback] > summary',
+          ),
+        ].filter((el) => el.checkVisibility());
+        const rects = controls.map((el) => el.getBoundingClientRect());
+        let overlaps = 0;
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i];
+            const b = rects[j];
+            if (
+              a.left < b.right - 1 &&
+              a.right > b.left + 1 &&
+              a.top < b.bottom - 1 &&
+              a.bottom > b.top + 1
+            )
+              overlaps++;
+          }
+        }
+        const leftRect = left.getBoundingClientRect();
+        const brandRect = brand.getBoundingClientRect();
+        const imgRect = img.getBoundingClientRect();
+        const naturalRatio = img.naturalWidth / img.naturalHeight;
+        const renderedRatio = imgRect.width / imgRect.height;
+        const minTarget = Math.min(...rects.map((r) => Math.min(r.width, r.height)));
+        const inset = 2;
+        const controlHitChecks = controls.map((el) => {
+          const r = el.getBoundingClientRect();
+          const name = el.classList.contains('brand')
+            ? 'brand'
+            : el.textContent?.trim() || el.tagName.toLowerCase();
+          const points = [
+            { pt: 'center', x: r.left + r.width / 2, y: r.top + r.height / 2 },
+            { pt: 'left', x: r.left + inset, y: r.top + r.height / 2 },
+            { pt: 'right', x: r.right - inset, y: r.top + r.height / 2 },
+            { pt: 'top', x: r.left + r.width / 2, y: r.top + inset },
+            { pt: 'bottom', x: r.left + r.width / 2, y: r.bottom - inset },
+          ].map(({ pt, x, y }) => {
+            const topEl = document.elementFromPoint(x, y);
+            const stack = document.elementsFromPoint(x, y);
+            return {
+              pt,
+              topHitsSelf: Boolean(topEl && el.contains(topEl)),
+              stackHitsSelfFirst: Boolean(stack[0] && el.contains(stack[0])),
+              topTag: topEl
+                ? `${topEl.tagName.toLowerCase()}:${topEl.textContent?.trim() ?? ''}`
+                : 'none',
+            };
+          });
+          return {
+            name,
+            inViewport: r.left >= -1 && r.right <= window.innerWidth + 1,
+            width: r.width,
+            height: r.height,
+            points,
+          };
+        });
+        const mobileControl =
+          header.querySelector<HTMLElement>('[data-mobile-open]')?.checkVisibility() ||
+          header
+            .querySelector<HTMLElement>('[data-mobile-fallback] > summary')
+            ?.checkVisibility() ||
+          false;
+        return {
+          rootFontSize: getComputedStyle(document.documentElement).fontSize,
+          overflowX: document.documentElement.scrollWidth > window.innerWidth,
+          overlaps,
+          leftClipped: left.scrollWidth > left.clientWidth,
+          brandInsideLeft:
+            brandRect.left >= leftRect.left - 1 &&
+            brandRect.right <= leftRect.right + 1 &&
+            brandRect.width >= 24 &&
+            brandRect.height >= 24,
+          imgInsideLeft:
+            imgRect.left >= leftRect.left - 1 &&
+            imgRect.right <= leftRect.right + 1 &&
+            imgRect.width > 0 &&
+            imgRect.height > 0,
+          ratioDiff: Math.abs(naturalRatio - renderedRatio),
+          minTarget,
+          visibleNavCount: [...header.querySelectorAll<HTMLElement>('.header-nav-item')].filter(
+            (el) => el.checkVisibility(),
+          ).length,
+          controlHitChecks,
+          desktopMatches: matchMedia('(min-width: 52.5em)').matches,
+          navVisible: header.querySelector<HTMLElement>('.header-nav')!.checkVisibility(),
+          mobileVisible: mobileControl,
+        };
+      });
+
+    const scenarios = [
+      { fontSize: 16, width: 840, height: 800, expectDesktop: true },
+      { fontSize: 16, width: 1280, height: 800, expectDesktop: true },
+      { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
+      { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
+      { fontSize: 32, width: 1920, height: 800, expectDesktop: true },
+    ];
+
+    const assertMetrics = (
+      label: string,
+      m: Awaited<ReturnType<typeof inspectLongNavHeader>>,
+      expectDesktop: boolean,
+      fontSize: number,
+    ) => {
+      expect(m.rootFontSize, `${label} computed root fontSize`).toBe(`${fontSize}px`);
+      expect(m.overflowX, `${label} horizontal overflow`).toBe(false);
+      expect(m.overlaps, `${label} header overlaps`).toBe(0);
+      expect(m.leftClipped, `${label} header-left clipped`).toBe(false);
+      expect(m.brandInsideLeft, `${label} .brand inside header-left`).toBe(true);
+      expect(m.imgInsideLeft, `${label} logo inside header-left`).toBe(true);
+      expect(m.ratioDiff, `${label} logo aspect ratio`).toBeLessThan(0.2);
+      expect(m.minTarget, `${label} visible targets >= 24px`).toBeGreaterThanOrEqual(24);
+      expect(m.desktopMatches, `${label} matchMedia parity`).toBe(expectDesktop);
+      expect(m.navVisible, `${label} desktop nav visibility`).toBe(expectDesktop);
+      expect(m.mobileVisible, `${label} mobile opener visibility`).toBe(!expectDesktop);
+      if (expectDesktop) expect(m.visibleNavCount, `${label} 4 nav items visible`).toBe(4);
+      for (const ctrl of m.controlHitChecks) {
+        expect(ctrl.inViewport, `${label} ${ctrl.name} within viewport`).toBe(true);
+        for (const pt of ctrl.points) {
+          expect(
+            pt.topHitsSelf,
+            `${label} ${ctrl.name} elementFromPoint(${pt.pt}) hit ${pt.topTag}`,
+          ).toBe(true);
+          expect(
+            pt.stackHitsSelfFirst,
+            `${label} ${ctrl.name} elementsFromPoint(${pt.pt}) hit ${pt.topTag}`,
+          ).toBe(true);
+        }
+      }
+    };
+
+    for (const scenario of scenarios) {
+      const label = `JS-on ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+      await page.setViewportSize({ width: scenario.width, height: scenario.height });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+
+      const m = await inspectLongNavHeader(page);
+      assertMetrics(label, m, scenario.expectDesktop, scenario.fontSize);
+
+      // Real Playwright clicks without force: true on brand, submenu trigger, and CTA.
+      await page.locator('.site-header .brand').click({ timeout: 5_000 });
+      await expect(page).toHaveURL(homeUrl);
+      if (scenario.expectDesktop) {
+        const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+        const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+        await trigger.click({ timeout: 5_000 });
+        await expect(panel).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(panel).toBeHidden();
+        await expect(trigger).toBeFocused();
+      }
+      const contactUrl = new URL(fixtureSite.pathFor(locale, 'contact'), homeUrl).toString();
+      await page.locator('.site-header .header-cta').click({ timeout: 5_000 });
+      await expect(page).toHaveURL(contactUrl);
+    }
+
+    // Keyboard reachability across header controls & 1680 -> 1679 @ 32px transition parity.
+    await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+    await page.setViewportSize({ width: 1680, height: 800 });
+    await page.goto(homeUrl);
+    await dismissConsent(page, fixtureSite);
+    await page.locator('.site-header .brand').focus();
+    const tabbedLabels: string[] = [];
+    for (let step = 0; step < 5; step++) {
+      await page.keyboard.press('Tab');
+      tabbedLabels.push(
+        await page.evaluate(() => document.activeElement?.textContent?.trim() ?? ''),
+      );
+    }
+    expect(tabbedLabels, 'keyboard Tab reaches all 4 nav items and CTA at 1680x800 @ 32px').toEqual(
+      ['首页', '工程门窗解决方案', '全球工程案例展示', '产品规格技术资料', '获取定制工程报价'],
+    );
+    const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+    const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+    const mobileOpener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+    await trigger.focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(panel).toBeVisible();
+    await page.setViewportSize({ width: 1679, height: 800 });
+    await expect(panel).toBeHidden();
+    await expect(mobileOpener).toBeVisible();
+    await expect(mobileOpener).toBeFocused();
+
+    // Verify JS-off parity and real hit targets across 16px & 32px desktop re-entry.
+    const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const noJsPage = await noJsContext.newPage();
+      const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+      const contactUrl = new URL(fixtureSite.pathFor(locale, 'contact'), homeUrl).toString();
+      for (const scenario of scenarios) {
+        const label = `JS-off ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+        await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+        await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+        await noJsPage.goto(homeUrl);
+
+        const m = await inspectLongNavHeader(noJsPage);
+        assertMetrics(label, m, scenario.expectDesktop, scenario.fontSize);
+
+        await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(noJsPage).toHaveURL(homeUrl);
+        await noJsPage.locator('.site-header .header-cta').click({ timeout: 5_000 });
+        await expect(noJsPage).toHaveURL(contactUrl);
+      }
+    } finally {
+      await noJsContext.close();
+    }
+  });
+});
+
 async function withBuiltLongSubmenuFixture(
   run: (ctx: {
     fixtureSite: Awaited<ReturnType<typeof loadSite>>;

@@ -175,7 +175,8 @@ if (list) {
     if (openKey !== null && !list.contains(event.target as Node)) close();
   });
   breakpointListeners.push((matches) => {
-    const shouldFocusMobile = !matches && openKey !== null && !openedByPointer;
+    if (matches) return;
+    const shouldFocusMobile = openKey !== null && !openedByPointer;
     close();
     if (shouldFocusMobile) focusMobileOpener();
   });
