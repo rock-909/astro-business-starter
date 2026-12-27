@@ -5966,10 +5966,20 @@ async function withBuiltWideLogoHeaderFixture(
     );
 
     const menuKey = 'fixture-solutions';
+    const externalLinks = Array.from({ length: 12 }, (_, index) => ({
+      key: `doc-${index + 1}`,
+      href: `https://docs.valveworks.example.invalid/spec-${index + 1}`,
+      external: true as const,
+    }));
     const fixtureMenus = [
       {
         key: menuKey,
-        groups: [{ key: 'overview', links: [{ page: 'privacy' }, { page: 'terms' }] }],
+        groups: [
+          {
+            key: 'overview',
+            links: [...externalLinks, { page: 'privacy' }, { page: 'terms' }],
+          },
+        ],
       },
     ];
     const routesPath = join(fixture, 'src/site-routes.ts');
@@ -5985,6 +5995,9 @@ async function withBuiltWideLogoHeaderFixture(
     );
 
     const baseSite = await loadSite(resolve('.'));
+    const linkLabels = Object.fromEntries(
+      externalLinks.map((link, index) => [link.key, `Ficha Técnica ${index + 1}`]),
+    );
     for (const locale of baseSite.locales) {
       const msgPath = join(fixture, `src/content/${locale}/messages.json`);
       const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
@@ -5998,6 +6011,7 @@ async function withBuiltWideLogoHeaderFixture(
         [menuKey]: {
           label: 'Soluciones Industriales',
           groups: { overview: 'Documentación Técnica' },
+          links: linkLabels,
         },
       };
       writeFileSync(msgPath, JSON.stringify(messages, null, 2));
@@ -6022,8 +6036,9 @@ async function withBuiltWideLogoHeaderFixture(
 
     harness = await startHarness({ root: fixture });
     const fixtureSite = await loadSite(fixture);
-    const locale = homeLocale(fixtureSite);
-    const homeUrl = `${harness.url}${fixtureSite.pathFor(locale, 'home')}`;
+    const locale =
+      fixtureSite.locales.find((candidate) => candidate === 'es') ?? homeLocale(fixtureSite);
+    const homeUrl = new URL(fixtureSite.pathFor(locale, 'home'), harness.url).toString();
     await run({ fixtureSite, homeUrl, locale, menuKey });
   } finally {
     if (harness) await harness.close();
@@ -6031,12 +6046,13 @@ async function withBuiltWideLogoHeaderFixture(
   }
 }
 
-test('wide logo and long translated labels scale cleanly across 16px/32px viewports and breakpoint transitions', async ({
+test('wide logo and long translated labels scale cleanly across 16px/24px/32px breakpoints with JS on and off', async ({
   page,
   context,
+  browser,
 }, testInfo) => {
   test.skip(testInfo.project.name !== 'derived', 'isolated wide-logo header fixture runs once');
-  test.setTimeout(90_000);
+  test.setTimeout(120_000);
 
   const cdp = await context.newCDPSession(page);
 
@@ -6045,14 +6061,16 @@ test('wide logo and long translated labels scale cleanly across 16px/32px viewpo
     const menu = fixtureSite.navMenus.find((m) => m.key === menuKey)!;
     const menuLabel = fixtureSite.menuLabels(locale, menu).label;
 
-    const inspectHeader = () =>
-      page.evaluate(() => {
+    const inspectHeader = (targetPage: Page) =>
+      targetPage.evaluate(() => {
+        window.scrollTo(0, 0);
         const header = document.querySelector<HTMLElement>('[data-site-header]')!;
         const left = header.querySelector<HTMLElement>('.header-left')!;
+        const brand = header.querySelector<HTMLAnchorElement>('.brand')!;
         const img = header.querySelector<HTMLImageElement>('.brand img')!;
         const controls = [
           ...header.querySelectorAll<HTMLElement>(
-            '.brand, .header-nav-item, .header-cta, [data-mobile-open]',
+            '.brand, .header-nav-item, .header-cta, [data-mobile-open], [data-mobile-fallback] > summary',
           ),
         ].filter((el) => el.checkVisibility());
         const rects = controls.map((el) => el.getBoundingClientRect());
@@ -6071,14 +6089,50 @@ test('wide logo and long translated labels scale cleanly across 16px/32px viewpo
           }
         }
         const leftRect = left.getBoundingClientRect();
+        const brandRect = brand.getBoundingClientRect();
         const imgRect = img.getBoundingClientRect();
         const naturalRatio = img.naturalWidth / img.naturalHeight;
         const renderedRatio = imgRect.width / imgRect.height;
         const minTarget = Math.min(...rects.map((r) => Math.min(r.width, r.height)));
+        const inset = 2;
+        const hitPoints = [
+          {
+            name: 'center',
+            x: brandRect.left + brandRect.width / 2,
+            y: brandRect.top + brandRect.height / 2,
+          },
+          { name: 'left', x: brandRect.left + inset, y: brandRect.top + brandRect.height / 2 },
+          { name: 'right', x: brandRect.right - inset, y: brandRect.top + brandRect.height / 2 },
+          { name: 'top', x: brandRect.left + brandRect.width / 2, y: brandRect.top + inset },
+          { name: 'bottom', x: brandRect.left + brandRect.width / 2, y: brandRect.bottom - inset },
+        ].map(({ name, x, y }) => {
+          const topEl = document.elementFromPoint(x, y);
+          const stack = document.elementsFromPoint(x, y);
+          return {
+            name,
+            topHitsBrand: Boolean(topEl && brand.contains(topEl)),
+            stackHasBrandFirst: Boolean(stack[0] && brand.contains(stack[0])),
+            topTag: topEl
+              ? `${topEl.tagName.toLowerCase()}:${topEl.textContent?.trim() ?? ''}`
+              : 'none',
+          };
+        });
+        const mobileControl =
+          header.querySelector<HTMLElement>('[data-mobile-open]')?.checkVisibility() ||
+          header
+            .querySelector<HTMLElement>('[data-mobile-fallback] > summary')
+            ?.checkVisibility() ||
+          false;
         return {
+          rootFontSize: getComputedStyle(document.documentElement).fontSize,
           overflowX: document.documentElement.scrollWidth > window.innerWidth,
           overlaps,
-          leftClipped: left.scrollWidth > left.clientWidth + 1,
+          leftClipped: left.scrollWidth > left.clientWidth,
+          brandInsideLeft:
+            brandRect.left >= leftRect.left - 1 &&
+            brandRect.right <= leftRect.right + 1 &&
+            brandRect.width >= 24 &&
+            brandRect.height >= 24,
           imgInsideLeft:
             imgRect.left >= leftRect.left - 1 &&
             imgRect.right <= leftRect.right + 1 &&
@@ -6086,40 +6140,111 @@ test('wide logo and long translated labels scale cleanly across 16px/32px viewpo
             imgRect.height > 0,
           ratioDiff: Math.abs(naturalRatio - renderedRatio),
           minTarget,
+          hitPoints,
           desktopMatches: matchMedia('(min-width: 52.5em)').matches,
           navVisible: header.querySelector<HTMLElement>('.header-nav')!.checkVisibility(),
-          openerVisible: header.querySelector<HTMLElement>('[data-mobile-open]')!.checkVisibility(),
+          mobileVisible: mobileControl,
         };
       });
 
-    for (const scenario of [
+    const breakpointScenarios = [
       { fontSize: 16, width: 320, height: 256, expectDesktop: false },
+      { fontSize: 16, width: 839, height: 800, expectDesktop: false },
       { fontSize: 16, width: 840, height: 800, expectDesktop: true },
-      { fontSize: 16, width: 960, height: 800, expectDesktop: true },
-      { fontSize: 16, width: 1024, height: 800, expectDesktop: true },
+      { fontSize: 16, width: 841, height: 800, expectDesktop: true },
       { fontSize: 16, width: 1280, height: 800, expectDesktop: true },
-      { fontSize: 32, width: 320, height: 256, expectDesktop: false },
-      { fontSize: 32, width: 840, height: 800, expectDesktop: false },
-      { fontSize: 32, width: 960, height: 800, expectDesktop: false },
-      { fontSize: 32, width: 1024, height: 800, expectDesktop: false },
+      { fontSize: 24, width: 1259, height: 800, expectDesktop: false },
+      { fontSize: 24, width: 1260, height: 800, expectDesktop: true },
+      { fontSize: 24, width: 1261, height: 800, expectDesktop: true },
       { fontSize: 32, width: 1280, height: 800, expectDesktop: false },
-    ]) {
-      const label = `${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+      { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
+      { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
+      { fontSize: 32, width: 1681, height: 800, expectDesktop: true },
+    ];
+
+    for (const scenario of breakpointScenarios) {
+      const label = `JS-on ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
       await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
       await page.setViewportSize({ width: scenario.width, height: scenario.height });
       await page.goto(homeUrl);
       await dismissConsent(page, fixtureSite);
 
-      const m = await inspectHeader();
+      const m = await inspectHeader(page);
+      expect(m.rootFontSize, `${label} computed root fontSize`).toBe(`${scenario.fontSize}px`);
       expect(m.overflowX, `${label} horizontal overflow`).toBe(false);
       expect(m.overlaps, `${label} header overlaps`).toBe(0);
       expect(m.leftClipped, `${label} header-left clipped`).toBe(false);
+      expect(m.brandInsideLeft, `${label} .brand inside header-left`).toBe(true);
       expect(m.imgInsideLeft, `${label} wide logo inside header-left`).toBe(true);
       expect(m.ratioDiff, `${label} wide logo aspect ratio`).toBeLessThan(0.2);
       expect(m.minTarget, `${label} visible targets >= 24px`).toBeGreaterThanOrEqual(24);
+      for (const pt of m.hitPoints) {
+        expect(pt.topHitsBrand, `${label} elementFromPoint(${pt.name}) hit ${pt.topTag}`).toBe(
+          true,
+        );
+        expect(
+          pt.stackHasBrandFirst,
+          `${label} elementsFromPoint(${pt.name}) hit ${pt.topTag}`,
+        ).toBe(true);
+      }
       expect(m.desktopMatches, `${label} matchMedia parity`).toBe(scenario.expectDesktop);
       expect(m.navVisible, `${label} desktop nav visibility`).toBe(scenario.expectDesktop);
-      expect(m.openerVisible, `${label} mobile opener visibility`).toBe(!scenario.expectDesktop);
+      expect(m.mobileVisible, `${label} mobile opener visibility`).toBe(!scenario.expectDesktop);
+
+      // Real physical click on .brand without force: true (must not be intercepted by adjacent links).
+      await page.locator('.site-header .brand').click({ timeout: 5_000 });
+      await expect(page).toHaveURL(homeUrl);
+    }
+
+    // Verify the same breakpoint boundaries with JavaScript disabled.
+    const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const noJsPage = await noJsContext.newPage();
+      const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+      for (const scenario of [
+        { fontSize: 16, width: 839, height: 800, expectDesktop: false },
+        { fontSize: 16, width: 840, height: 800, expectDesktop: true },
+        { fontSize: 16, width: 841, height: 800, expectDesktop: true },
+        { fontSize: 24, width: 1259, height: 800, expectDesktop: false },
+        { fontSize: 24, width: 1260, height: 800, expectDesktop: true },
+        { fontSize: 24, width: 1261, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
+        { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1681, height: 800, expectDesktop: true },
+      ]) {
+        const label = `JS-off ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+        await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+        await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+        await noJsPage.goto(homeUrl);
+
+        const m = await inspectHeader(noJsPage);
+        expect(m.rootFontSize, `${label} computed root fontSize`).toBe(`${scenario.fontSize}px`);
+        expect(m.overflowX, `${label} horizontal overflow`).toBe(false);
+        expect(m.overlaps, `${label} header overlaps`).toBe(0);
+        expect(m.leftClipped, `${label} header-left clipped`).toBe(false);
+        expect(m.brandInsideLeft, `${label} .brand inside header-left`).toBe(true);
+        expect(m.imgInsideLeft, `${label} wide logo inside header-left`).toBe(true);
+        expect(m.ratioDiff, `${label} wide logo aspect ratio`).toBeLessThan(0.2);
+        expect(m.minTarget, `${label} visible targets >= 24px`).toBeGreaterThanOrEqual(24);
+        for (const pt of m.hitPoints) {
+          expect(pt.topHitsBrand, `${label} elementFromPoint(${pt.name}) hit ${pt.topTag}`).toBe(
+            true,
+          );
+          expect(
+            pt.stackHasBrandFirst,
+            `${label} elementsFromPoint(${pt.name}) hit ${pt.topTag}`,
+          ).toBe(true);
+        }
+        expect(m.navVisible, `${label} desktop nav visibility`).toBe(scenario.expectDesktop);
+        expect(m.mobileVisible, `${label} mobile fallback visibility`).toBe(
+          !scenario.expectDesktop,
+        );
+
+        await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(noJsPage).toHaveURL(homeUrl);
+      }
+    } finally {
+      await noJsContext.close();
     }
 
     // Breakpoint transition parity: open desktop submenu -> resize below 52.5em -> closes and moves focus to mobile opener.
@@ -6155,6 +6280,23 @@ test('wide logo and long translated labels scale cleanly across 16px/32px viewpo
     await page.keyboard.press('ArrowDown');
     await expect(submenuPanel).toBeVisible();
     await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+    await expect(submenuPanel).toBeHidden();
+    await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(mobileOpener).toBeVisible();
+    await expect(mobileOpener).toBeFocused();
+
+    // At 32px desktop (1680x800), keyboard submenu open/Escape and 1680 -> 1679 transition work cleanly.
+    await page.setViewportSize({ width: 1680, height: 800 });
+    await expect(submenuTrigger).toBeVisible();
+    await submenuTrigger.focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(submenuPanel).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(submenuPanel).toBeHidden();
+    await expect(submenuTrigger).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(submenuPanel).toBeVisible();
+    await page.setViewportSize({ width: 1679, height: 800 });
     await expect(submenuPanel).toBeHidden();
     await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
     await expect(mobileOpener).toBeVisible();
