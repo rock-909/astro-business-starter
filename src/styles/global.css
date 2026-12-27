@@ -984,7 +984,7 @@ html.drawer-open {
   /* Without the script on desktop, keep the header in normal flow and let an open submenu
      panel expand to its full height so wrapped multi-row headers never push the last link
      below the viewport. */
-  html:has(.site-header:not([data-nav-enhanced]):has(.nav-menu)) {
+  html:has(.site-header:not([data-nav-enhanced]) .nav-menu) {
     scroll-padding-top: 0;
   }
   .site-header:not([data-nav-enhanced]):has(.nav-menu) {

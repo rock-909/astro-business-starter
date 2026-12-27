@@ -6874,13 +6874,13 @@ test('multiline wrapped header long submenu stays scrollable and clickable to it
     external: true as const,
   }));
   const siblingCategories = [
-    { key: 'fixture-cat-2', label: 'Industrial Control Valves' },
-    { key: 'fixture-cat-3', label: 'Process Flow Metering' },
-    { key: 'fixture-cat-4', label: 'Pressure Regulators' },
-    { key: 'fixture-cat-5', label: 'Thermal Sensor Arrays' },
-    { key: 'fixture-cat-6', label: 'Safety Relief Systems' },
-    { key: 'fixture-cat-7', label: 'Electric Actuator Drives' },
-    { key: 'fixture-cat-8', label: 'Global Field Services' },
+    { key: 'fixture-cat-2', label: 'Industrial Control Valve Systems' },
+    { key: 'fixture-cat-3', label: 'Process Flow Metering Equipment' },
+    { key: 'fixture-cat-4', label: 'High-Pressure Regulator Units' },
+    { key: 'fixture-cat-5', label: 'Thermal Sensor Array Modules' },
+    { key: 'fixture-cat-6', label: 'Plant Safety Relief Assemblies' },
+    { key: 'fixture-cat-7', label: 'Electric Actuator Drive Series' },
+    { key: 'fixture-cat-8', label: 'Global Field Service Programs' },
   ];
   const linkLabels = Object.fromEntries(
     externalLinks.map((link, index) => [link.key, `Product Line ${index + 1}`]),
@@ -6911,7 +6911,7 @@ test('multiline wrapped header long submenu stays scrollable and clickable to it
             : {};
         const addedMenus: Record<string, unknown> = {
           [longMenuKey]: {
-            label: 'Product Systems',
+            label: 'Industrial Product Systems',
             groups: { catalog: 'System Catalog' },
             links: linkLabels,
           },
