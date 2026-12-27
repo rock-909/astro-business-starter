@@ -1347,3 +1347,298 @@ test('cookie banner keeps short fixture single-row on desktop and wraps longer t
     );
   }
 });
+
+const mobileDrawerViewports = [
+  { width: 320, height: 568 },
+  { width: 375, height: 812 },
+  { width: 390, height: 844 },
+] as const;
+
+const mobileDrawerFontSizes = [
+  { label: '100%', standard: 16, fixed: 13 },
+  { label: '200%', standard: 32, fixed: 26 },
+] as const;
+
+async function assertMobileDrawerGeometry(page: Page, contextLabel: string) {
+  const metrics = await page.evaluate(() => {
+    const drawer = document.querySelector<HTMLDialogElement>('dialog[data-mobile-drawer]');
+    if (!drawer) return null;
+    const drawerRect = drawer.getBoundingClientRect();
+    const drawerStyle = getComputedStyle(drawer);
+    const borderLeft = parseFloat(drawerStyle.borderLeftWidth) || 0;
+    const innerLeft = drawerRect.left + borderLeft;
+    const innerRight = innerLeft + drawer.clientWidth;
+
+    const cta = drawer.querySelector<HTMLElement>('.mobile-cta .button');
+    const controls = [
+      ...drawer.querySelectorAll<Element>(
+        '.mobile-nav-item, .mobile-language-label, .mobile-nav-item svg.chevron, .mobile-cta .button, .mobile-sub-link, .mobile-language-option',
+      ),
+    ]
+      .filter((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      })
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          selector: `${el.tagName.toLowerCase()}${el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).join('.') : ''}`,
+          text: el.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+          left: rect.left,
+          right: rect.right,
+          scrollWidth: el instanceof HTMLElement ? el.scrollWidth : 0,
+          clientWidth: el instanceof HTMLElement ? el.clientWidth : 0,
+        };
+      });
+
+    return {
+      drawerScrollWidth: drawer.scrollWidth,
+      drawerClientWidth: drawer.clientWidth,
+      innerLeft,
+      innerRight,
+      ctaScrollWidth: cta?.scrollWidth ?? 0,
+      ctaClientWidth: cta?.clientWidth ?? 0,
+      controls,
+    };
+  });
+
+  expect(metrics, `${contextLabel}: mobile drawer present`).not.toBeNull();
+  if (!metrics) return;
+
+  expect(
+    metrics.drawerScrollWidth,
+    `${contextLabel}: drawer scrollWidth (${metrics.drawerScrollWidth}) <= clientWidth (${metrics.drawerClientWidth})`,
+  ).toBeLessThanOrEqual(metrics.drawerClientWidth);
+
+  expect(
+    metrics.ctaScrollWidth,
+    `${contextLabel}: .mobile-cta .button scrollWidth (${metrics.ctaScrollWidth}) <= clientWidth (${metrics.ctaClientWidth})`,
+  ).toBeLessThanOrEqual(metrics.ctaClientWidth);
+
+  expect(metrics.controls.length, `${contextLabel}: visible drawer controls`).toBeGreaterThan(0);
+  for (const control of metrics.controls) {
+    expect(
+      control.left,
+      `${contextLabel}: ${control.selector} ("${control.text}") left (${control.left.toFixed(1)}) >= drawer innerLeft (${metrics.innerLeft.toFixed(1)})`,
+    ).toBeGreaterThanOrEqual(metrics.innerLeft - 0.5);
+    expect(
+      control.right,
+      `${contextLabel}: ${control.selector} ("${control.text}") right (${control.right.toFixed(1)}) <= drawer innerRight (${metrics.innerRight.toFixed(1)})`,
+    ).toBeLessThanOrEqual(metrics.innerRight + 0.5);
+  }
+}
+
+async function assertMobileDrawerAtRoute(
+  page: Page,
+  site: Site,
+  url: string,
+  locale: (typeof site.locales)[number],
+  label: string,
+  inputMode: 'keyboard' | 'touch',
+) {
+  await page.goto(url);
+  const openButton = page.locator('[data-mobile-open]');
+  await expect(openButton, `${label}: mobile menu button visible`).toBeVisible();
+
+  if (inputMode === 'keyboard') {
+    await openButton.focus();
+    await page.keyboard.press('Enter');
+  } else {
+    await openButton.tap();
+  }
+
+  const drawer = page.locator('dialog[data-mobile-drawer]');
+  await expect(drawer, `${label}: mobile drawer visible`).toBeVisible();
+
+  await assertMobileDrawerGeometry(page, `${label} (closed disclosures)`);
+
+  for (const menu of site.navMenus) {
+    const summary = drawer
+      .locator('.mobile-group > summary.mobile-nav-item')
+      .filter({ hasText: site.menuLabels(locale, menu).label })
+      .first();
+    if (inputMode === 'keyboard') {
+      await summary.focus();
+      await page.keyboard.press('Enter');
+    } else {
+      await summary.tap();
+    }
+    await assertMobileDrawerGeometry(page, `${label} (submenu "${menu.key}" open)`);
+  }
+
+  if (site.locales.length > 1) {
+    const langSummary = drawer.locator('.mobile-language > summary.mobile-nav-item');
+    await expect(langSummary, `${label}: language switcher visible`).toBeVisible();
+    if (inputMode === 'keyboard') {
+      await langSummary.focus();
+      await page.keyboard.press('Enter');
+    } else {
+      await langSummary.tap();
+    }
+    await assertMobileDrawerGeometry(page, `${label} (language switcher open)`);
+  } else {
+    await expect(
+      drawer.locator('.mobile-language'),
+      `${label}: language switcher omitted on single-locale site`,
+    ).toHaveCount(0);
+  }
+
+  if (inputMode === 'keyboard') {
+    const visibleFocusableCount = await drawer.evaluate((el) => {
+      const candidates = [
+        ...el.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+        ),
+      ];
+      return candidates.filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }).length;
+    });
+    expect(visibleFocusableCount, `${label}: focusable controls in drawer`).toBeGreaterThan(0);
+
+    const closeButton = drawer.locator('[data-mobile-close]');
+    await closeButton.focus();
+    const visited = new Set<string>();
+    for (let step = 0; step < visibleFocusableCount; step += 1) {
+      const activeKey = await drawer.evaluate((el) => {
+        const active = document.activeElement;
+        if (!active || !el.contains(active)) return null;
+        return `${active.tagName}:${active.textContent?.replace(/\s+/g, ' ').trim() ?? ''}`;
+      });
+      expect(activeKey, `${label}: focus remains inside drawer at step ${step}`).not.toBeNull();
+      if (activeKey) visited.add(activeKey);
+      await page.keyboard.press('Tab');
+    }
+    expect(visited.size, `${label}: Tab traverses multiple drawer controls`).toBeGreaterThan(1);
+
+    await page.keyboard.press('Escape');
+    await expect(drawer, `${label}: Escape closes drawer`).toBeHidden();
+    await expect(openButton, `${label}: Escape restores focus to [data-mobile-open]`).toBeFocused();
+  } else {
+    await drawer.locator('[data-mobile-close]').tap();
+    await expect(drawer, `${label}: touch close hides drawer`).toBeHidden();
+  }
+}
+
+test('mobile drawer wraps controls without clipping or horizontal overflow at 100% and 200% text resize across keyboard and touch', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  test.setTimeout(90_000);
+
+  for (const inputMode of ['keyboard', 'touch'] as const) {
+    const context = await browser.newContext({
+      baseURL,
+      hasTouch: inputMode === 'touch',
+    });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+
+    try {
+      for (const fontSize of mobileDrawerFontSizes) {
+        await cdp.send('Page.setFontSizes', {
+          fontSizes: { standard: fontSize.standard, fixed: fontSize.fixed },
+        });
+
+        for (const viewport of mobileDrawerViewports) {
+          await page.setViewportSize(viewport);
+          for (const locale of site.locales) {
+            const url = site.pathFor(locale, 'home');
+            await assertMobileDrawerAtRoute(
+              page,
+              site,
+              url,
+              locale,
+              `${locale} ${fontSize.label} ${viewport.width}x${viewport.height} ${inputMode}`,
+              inputMode,
+            );
+          }
+        }
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('mobile drawer wraps longer localized navigation, language, and CTA labels at 200% text resize', async ({
+  page,
+  site,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'template', 'isolated long-label drawer fixture runs once');
+  test.setTimeout(120_000);
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'astro-drawer-copy-fixture-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | null = null;
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ]) {
+      cpSync(resolve('.', name), join(tempRoot, name), { recursive: true });
+    }
+    writeFileSync(
+      join(tempRoot, 'package.json'),
+      JSON.stringify({ type: 'module', private: true }),
+    );
+    symlinkSync(resolve('.', 'node_modules'), join(tempRoot, 'node_modules'), 'dir');
+
+    for (const locale of site.locales) {
+      const messagesPath = join(tempRoot, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(messagesPath, 'utf8')) as {
+        navigation: { home: string; contactSales: string; language: string };
+      };
+      messages.navigation.home = 'Industrial Manufacturing Overview';
+      messages.navigation.contactSales = 'Request a Comprehensive Enterprise Quotation';
+      messages.navigation.language = 'Preferred Display Language';
+      writeFileSync(messagesPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: tempRoot,
+        encoding: 'utf8',
+        env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+        ...testBuildSpawnOptions,
+      },
+    );
+    expect(build.error).toBeUndefined();
+    expect(build.status, `isolated drawer copy build failed:\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ port: 0, root: tempRoot });
+    const cdp = await page.context().newCDPSession(page);
+
+    for (const fontSize of mobileDrawerFontSizes) {
+      await cdp.send('Page.setFontSizes', {
+        fontSizes: { standard: fontSize.standard, fixed: fontSize.fixed },
+      });
+      for (const viewport of [
+        { width: 320, height: 568 },
+        { width: 390, height: 844 },
+      ]) {
+        await page.setViewportSize(viewport);
+        for (const locale of site.locales) {
+          await assertMobileDrawerAtRoute(
+            page,
+            site,
+            `${harness.url}${site.pathFor(locale, 'home')}`,
+            locale,
+            `long-labels (${locale}) ${fontSize.label} ${viewport.width}x${viewport.height}`,
+            'keyboard',
+          );
+        }
+      }
+    }
+  } finally {
+    if (harness) await harness.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

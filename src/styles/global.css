@@ -766,14 +766,18 @@ summary::-webkit-details-marker {
 }
 .mobile-nav-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 4px 12px;
+  min-width: 0;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 8px 12px;
   border-radius: var(--control-radius);
   color: var(--muted-foreground);
   font-size: 1rem;
   font-weight: 500;
+  overflow-wrap: break-word;
 }
 .mobile-nav-item:is(:hover, [aria-current='page'], [data-active-section='true']),
 details[open] > .mobile-nav-item {
@@ -805,13 +809,16 @@ details[open] > .mobile-nav-item {
 }
 .mobile-sub-link {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 8px 12px;
   border-radius: var(--control-radius);
   color: var(--foreground);
   font-size: 1rem;
+  overflow-wrap: break-word;
 }
 .mobile-sub-link[aria-current='page'] {
   padding-left: 9px;
@@ -838,7 +845,11 @@ details[open] > .mobile-nav-item {
   width: 100%;
   height: auto;
   min-height: 2.75rem;
+  padding-block: 10px;
   font-size: 1rem;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 .mobile-language {
   /* 16px plus the 4px the reference site's stacked navigation adds between blocks. */
@@ -848,8 +859,12 @@ details[open] > .mobile-nav-item {
 }
 .mobile-language-label {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 .mobile-language ul {
   display: flex;
@@ -859,14 +874,18 @@ details[open] > .mobile-nav-item {
 }
 .mobile-language-option {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 4px 12px;
+  min-width: 0;
   min-height: 44px;
-  padding: 0 12px 0 36px;
+  padding: 8px 12px 8px 36px;
   border-radius: var(--control-radius);
   color: var(--muted-foreground);
   font-size: 1rem;
   font-weight: 500;
+  overflow-wrap: break-word;
 }
 .mobile-language-option:is(:hover, :focus-visible, [aria-current='true']) {
   color: var(--foreground);
