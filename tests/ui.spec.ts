@@ -219,6 +219,7 @@ function assertHeadSeoAndBrandDeclarations<L extends string, K extends string>(
   const canonicals = links.filter((link) => link.rel === 'canonical');
   expect(canonicals.length, `${path} canonical link count`).toBe(1);
   expect(canonicals[0].href, `${path} canonical href`).toBe(canonical(locale, key));
+  expect(new URL(canonicals[0].href).pathname, `${path} canonical pathname`).toBe(path);
 
   const actualAlternates = links
     .filter((link) => link.rel === 'alternate' && link.hreflang !== undefined)
@@ -509,6 +510,33 @@ test('document.head SEO validator accepts omitted </head> and rejects body/div/c
       label,
     ).rejects.toThrow();
   }
+
+  // Negative: fixed visited path disagrees when the shared canonical helper and rendered HTML both omit the non-default locale prefix.
+  const brokenCanonical = (language: string, pageKey: string) =>
+    pageKey === 'privacy' ? `${baseUrl}/privacy` : canonical(language, pageKey);
+  const brokenPrivacyHtml = [
+    '<!doctype html><html><head>',
+    '<link rel="canonical" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="es-419" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="zh" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="x-default" href="https://supplier.example/privacy" />',
+    '<meta property="og:locale" content="zh_Hans_CN" />',
+    '<meta property="og:locale:alternate" content="es_419" />',
+    ogImageTag,
+    twitterImageTag,
+    iconTag,
+    '</head><body></body></html>',
+  ].join('');
+  await expect(
+    validateHtml(brokenPrivacyHtml, {
+      ...ctx,
+      path: '/zh/privacy',
+      locale: 'zh',
+      key: 'privacy',
+      canonical: brokenCanonical,
+    }),
+    'shared canonical helper and rendered declaration both missing non-default locale prefix for visited path',
+  ).rejects.toThrow(/canonical pathname/);
 });
 
 test('configured contact methods, logo and social links render; unconfigured ones stay absent', async ({
