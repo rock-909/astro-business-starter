@@ -198,6 +198,28 @@ export const replaceExportedArrayInitializer = (filePath, text, name, replacemen
     { start: initializer.getStart(sourceFile), end: initializer.getEnd(), text: replacement },
   ]);
 };
+/**
+ * Appends an element to the array literal initialiser of an exported binding in a
+ * TypeScript file using the TypeScript AST so comments and formatting cannot break insertion.
+ * @param {string} filePath
+ * @param {string} text
+ * @param {string} name
+ * @param {string} itemText
+ * @returns {string}
+ */
+export const appendExportedArrayElement = (filePath, text, name, itemText) => {
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const initializer = findExportedInitializer(sourceFile, name);
+  if (!ts.isArrayLiteralExpression(initializer))
+    throw new Error(`Derived fixture expects ${name} in site-routes to be an array literal`);
+  return applyEdits(text, [appendArrayElement(sourceFile, initializer, itemText)]);
+};
 // When the derived copy drops the locale that `src/site.ts` imports for `Messages` (for example,
 // an `es, en` bilingual site keeping the default `en` type import), point the copy at a kept locale.
 const rewriteRemovedLocaleImports = (filePath, removedLocale, fallbackLocale) => {

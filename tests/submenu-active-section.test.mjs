@@ -12,7 +12,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { replaceExportedArrayInitializer } from './derived-site.mjs';
+import ts from 'typescript';
+import { appendExportedArrayElement, replaceExportedArrayInitializer } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite, testBuildEnv } from './site-config.mjs';
 
@@ -61,12 +62,10 @@ const buildMultiMenuFixture = ({ reordered = false, omitLogo = false } = {}) => 
   ];
   const menus = reordered ? [...baseMenus].reverse() : baseMenus;
 
-  // Append synthetic page to `pages` array in site-routes.ts.
-  const pagesInsert = `  { key: '${syntheticKey}', path: '/${syntheticKey}', kind: 'content', sitemap: true },\n`;
-  routesText = routesText.replace(
-    /(\bexport\s+const\s+pages\b[\s\S]*?)(\]\s*(?:as\s+const|satisfies\b)?)/,
-    `$1${pagesInsert}$2`,
-  );
+  // Append synthetic page to `pages` array in site-routes.ts via TypeScript AST so comments
+  // containing brackets (e.g. `// [legal] Footer pages`) or custom formatting never break insertion.
+  const pagesInsert = `{ key: '${syntheticKey}', path: '/${syntheticKey}', kind: 'content', sitemap: true }`;
+  routesText = appendExportedArrayElement(routesPath, routesText, 'pages', pagesInsert);
   routesText = replaceExportedArrayInitializer(
     routesPath,
     routesText,
@@ -231,4 +230,36 @@ test('active-section markers handle submenu-only, duplicate navMenus/navPages de
     await harness.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('appendExportedArrayElement handles bracketed comments in site-routes.ts without syntax corruption', () => {
+  const virtualPath = resolve('.', 'src/site-routes.ts');
+  const fixtureSource = `export const pages = [
+  { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+  // [legal] Footer pages
+  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+  // [trailing] End of pages
+] as const satisfies readonly { key: string; path: string; kind: string; nav?: string; sitemap: boolean }[];
+`;
+  const updated = appendExportedArrayElement(
+    virtualPath,
+    fixtureSource,
+    'pages',
+    "{ key: 'fixture-specs', path: '/fixture-specs', kind: 'content', sitemap: true }",
+  );
+  assert.match(updated, /\/\/ \[legal\] Footer pages/);
+  assert.match(updated, /\/\/ \[trailing\] End of pages/);
+  assert.match(updated, /key: 'fixture-specs'/);
+  const parsed = ts.createSourceFile(
+    virtualPath,
+    updated,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  assert.equal(
+    parsed.parseDiagnostics.length,
+    0,
+    `expected zero parse diagnostics, got: ${parsed.parseDiagnostics.map((d) => d.messageText).join('; ')}`,
+  );
 });

@@ -1172,6 +1172,17 @@ test('the sticky header marks the current page, offers contact as a button, and 
   await expect(banner).toHaveCSS('top', '0px');
   await expect(banner).toHaveCSS('backdrop-filter', 'blur(12px)');
   // The current item uses foreground colour and an underline; inactive items are grey without one.
+  // A submenu trigger whose configured links include `home` is an active parent section rather than
+  // an inactive item, while `aria-current="page"` remains strictly on the current link.
+  const homeActiveMenuKeys = new Set(
+    site.navMenus
+      .filter((menu) =>
+        menu.groups.some((group) =>
+          group.links.some((link) => 'page' in link && link.page === 'home'),
+        ),
+      )
+      .map((menu) => menu.key),
+  );
   const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
   const currentItem = nav.locator(':scope > ul > li > a[aria-current="page"]');
   await expect(currentItem).toHaveAttribute('href', site.pathFor(locale, 'home'));
@@ -1179,20 +1190,24 @@ test('the sticky header marks the current page, offers contact as a button, and 
   const otherItems = await nav
     .locator(':scope > ul > li > :is(a, button):not([aria-current])')
     .all();
-  if (test.info().project.name === 'derived') {
-    expect(
-      otherItems.length,
-      'derived project must exercise inactive main nav items',
-    ).toBeGreaterThan(0);
-  }
+  let inactiveCount = 0;
   for (const item of otherItems) {
     const name = (await item.textContent())!.trim();
-    expect(await look(item), name).toEqual(other);
-    // Hover darkens the sibling text without an underline, while the current item keeps its
-    // underline so the active page cue is never hidden by hover.
+    const triggerKey = await item.getAttribute('data-nav-trigger');
+    const isActiveParent = triggerKey !== null && homeActiveMenuKeys.has(triggerKey);
+    if (isActiveParent) {
+      await expect(item).toHaveAttribute('data-active-section', 'true');
+      expect(await look(item), `${name} active parent`).toEqual(current);
+    } else {
+      inactiveCount += 1;
+      await expect(item).not.toHaveAttribute('data-active-section');
+      expect(await look(item), name).toEqual(other);
+    }
+    // Hover darkens an inactive sibling without an underline (and keeps an active parent's
+    // underline), while the current item keeps its underline so the active page cue is never hidden.
     await item.hover();
     await settled(page);
-    expect(await look(item), `${name} hovered`).toEqual(hovered);
+    expect(await look(item), `${name} hovered`).toEqual(isActiveParent ? current : hovered);
     expect(await look(currentItem), `current while ${name} is hovered`).toEqual({
       color: other.color,
       underline: 'underline',
@@ -1200,6 +1215,11 @@ test('the sticky header marks the current page, offers contact as a button, and 
     await page.mouse.move(0, 300);
     await page.keyboard.press('Escape');
     await settled(page);
+  }
+  if (test.info().project.name === 'derived') {
+    expect(inactiveCount, 'derived project must exercise inactive main nav items').toBeGreaterThan(
+      0,
+    );
   }
   // Contact is the brand-coloured button, not a navigation link.
   const cta = banner.getByRole('link', { name: t.navigation.contactSales, exact: true });
@@ -1353,16 +1373,45 @@ test('current-page navigation indicators use non-color cues across themes, hover
     expect(selfHovered.decorationThickness, `${theme} self-hover thickness`).toBe('2px');
     expect(selfHovered.fontWeight, `${theme} self-hover weight`).toBe(600);
 
-    // Hovering sibling items must not remove or hide the active underline, while siblings stay un-underlined.
+    // Hovering sibling items must not remove or hide the active underline; truly inactive siblings
+    // stay un-underlined at weight 500, while submenu triggers configured with `home` keep their
+    // active-section underline at weight 600 without claiming `aria-current`.
+    const homeActiveMenuKeys = new Set(
+      site.navMenus
+        .filter((menu) =>
+          menu.groups.some((group) =>
+            group.links.some((link) => 'page' in link && link.page === 'home'),
+          ),
+        )
+        .map((menu) => menu.key),
+    );
     const siblings = await nav
       .locator(':scope > ul > li > :is(a, button):not([aria-current])')
       .all();
     for (const sibling of siblings) {
+      const triggerKey = await sibling.getAttribute('data-nav-trigger');
+      const isActiveParent = triggerKey !== null && homeActiveMenuKeys.has(triggerKey);
+      if (isActiveParent) {
+        await expect(sibling).toHaveAttribute('data-active-section', 'true');
+        await expect(sibling).not.toHaveAttribute('aria-current');
+      } else {
+        await expect(sibling).not.toHaveAttribute('data-active-section');
+      }
       await sibling.hover();
       await settled(page);
       const siblingLook = await desktopStyle(sibling);
-      expect(siblingLook.decorationLine, `${theme} hovered sibling underline`).toBe('none');
-      expect(siblingLook.fontWeight, `${theme} hovered sibling weight`).toBe(500);
+      if (isActiveParent) {
+        expect(siblingLook.decorationLine, `${theme} hovered active parent underline`).toBe(
+          'underline',
+        );
+        expect(siblingLook.decorationThickness, `${theme} hovered active parent thickness`).toBe(
+          '2px',
+        );
+        expect(siblingLook.fontWeight, `${theme} hovered active parent weight`).toBe(600);
+      } else {
+        expect(siblingLook.decorationLine, `${theme} hovered sibling underline`).toBe('none');
+        expect(siblingLook.fontWeight, `${theme} hovered sibling weight`).toBe(500);
+      }
       const activeDuringSiblingHover = await desktopStyle(currentItem);
       expect(
         activeDuringSiblingHover.decorationLine,
@@ -1617,22 +1666,6 @@ test('submenu parent triggers keep non-color active-section cues across desktop,
     expect(nonLinkTags, 'aria-current="page" must stay on <a> links only').toEqual([]);
   };
 
-  if (site.navMenus.length === 0) {
-    // No-menu (and no-logo in template) layout: zero active-section markers on regular and 404 pages.
-    for (const locale of site.locales) {
-      await page.setViewportSize({ width: 1280, height: 800 });
-      await page.goto(site.pathFor(locale, 'home'));
-      await dismissConsent(page, site);
-      await expect(page.locator('[data-active-section]')).toHaveCount(0);
-      await assertAriaCurrentLinksOnly(page);
-      const home = site.pathFor(locale, 'home');
-      await page.goto(`${home === '/' ? '' : home}/missing-submenu-check`);
-      await expect(page.locator('[data-active-section]')).toHaveCount(0);
-      await assertAriaCurrentLinksOnly(page);
-    }
-    return;
-  }
-
   const navPageKeys = new Set<Site['pages'][number]['key']>(
     site.pages
       .filter((item) => 'nav' in item && item.nav === 'main' && item.key !== 'contact')
@@ -1659,11 +1692,53 @@ test('submenu parent triggers keep non-color active-section cues across desktop,
   const submenuOnlyPage = allMenuPageKeys.find((key) => !navPageKeys.has(key));
   const sharedPage = allMenuPageKeys.find((key) => navPageKeys.has(key));
   const targetPageKey = submenuOnlyPage ?? allMenuPageKeys[0];
-  expect(
-    targetPageKey,
-    'fixture with navMenus must reference at least one internal page',
-  ).toBeDefined();
-  if (!targetPageKey) return;
+
+  if (!targetPageKey) {
+    // No-menu or external-only menu layout: zero active-section markers on home and 404 across locales.
+    for (const locale of site.locales) {
+      const t = site.messages(locale);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(site.pathFor(locale, 'home'));
+      await dismissConsent(page, site);
+      await expect(page.locator('[data-active-section]')).toHaveCount(0);
+      await assertAriaCurrentLinksOnly(page);
+      if (site.navMenus.length > 0) {
+        const nav = page
+          .getByRole('banner')
+          .getByRole('navigation', { name: t.accessibility.mainNavigation });
+        for (const menu of site.navMenus) {
+          const trigger = nav.locator(`button[data-nav-trigger="${menu.key}"]`);
+          await expect(trigger).not.toHaveAttribute('data-active-section');
+          await expect(trigger).not.toHaveAttribute('aria-current');
+          const inactive = await desktopLook(trigger);
+          expect(inactive.decorationLine, `${locale} external-only trigger underline`).toBe('none');
+          expect(inactive.fontWeight, `${locale} external-only trigger weight`).toBe(500);
+        }
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page
+          .getByRole('banner')
+          .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+          .click();
+        const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+        await expect(drawer).toBeVisible();
+        await expect(drawer.locator('[data-active-section]')).toHaveCount(0);
+        for (const group of await drawer.locator('details.mobile-group').all()) {
+          await expect(group).not.toHaveAttribute('open');
+          const summary = group.locator(':scope > summary.mobile-nav-item');
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          await expect(summary).not.toHaveAttribute('aria-current');
+        }
+        await page.keyboard.press('Escape');
+        await expect(drawer).toBeHidden();
+        await page.setViewportSize({ width: 1280, height: 800 });
+      }
+      const home = site.pathFor(locale, 'home');
+      await page.goto(`${home === '/' ? '' : home}/missing-submenu-check`);
+      await expect(page.locator('[data-active-section]')).toHaveCount(0);
+      await assertAriaCurrentLinksOnly(page);
+    }
+    return;
+  }
 
   for (const locale of site.locales) {
     const t = site.messages(locale);
