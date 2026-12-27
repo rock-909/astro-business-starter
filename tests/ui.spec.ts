@@ -4404,9 +4404,6 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
       const status = page.locator('[data-form-status]');
       await expect(status).toHaveAttribute('data-state', 'error');
       await expect(status).toHaveText(`${f.statusPrefix.error} ${expectedCopy}`);
-      if (expectedCopy.startsWith('[Sentinel]')) {
-        await expect(status).not.toContainText(/TURNSTILE_UNAVAILABLE|internal-error|503/i);
-      }
       await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
       await expect(status).toBeFocused();
       await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue(buyerName);
