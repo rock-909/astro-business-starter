@@ -1755,7 +1755,32 @@ async function assertMobileDrawerGeometry(page: Page, contextLabel: string) {
     const innerLeft = drawerRect.left + borderLeft;
     const innerRight = innerLeft + drawer.clientWidth;
 
+    const ctaRow = drawer.querySelector<HTMLElement>('.mobile-cta');
+    const ctaRowRect = ctaRow?.getBoundingClientRect() ?? null;
     const cta = drawer.querySelector<HTMLElement>('.mobile-cta .button');
+    const ctaRect = cta?.getBoundingClientRect() ?? null;
+    const ctaTextRects: { left: number; right: number; top: number; bottom: number }[] = [];
+    if (cta) {
+      const walker = document.createTreeWalker(cta, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node) {
+        if (node.textContent?.trim()) {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              ctaTextRects.push({
+                left: rect.left,
+                right: rect.right,
+                top: rect.top,
+                bottom: rect.bottom,
+              });
+            }
+          }
+        }
+        node = walker.nextNode();
+      }
+    }
     const controls = [
       ...drawer.querySelectorAll<Element>(
         '.mobile-nav-item, .mobile-language-label, .mobile-nav-item svg.chevron, .mobile-cta .button, .mobile-sub-link, .mobile-language-option',
@@ -1782,8 +1807,15 @@ async function assertMobileDrawerGeometry(page: Page, contextLabel: string) {
       drawerClientWidth: drawer.clientWidth,
       innerLeft,
       innerRight,
+      ctaRowScrollWidth: ctaRow?.scrollWidth ?? 0,
+      ctaRowClientWidth: ctaRow?.clientWidth ?? 0,
+      ctaRowLeft: ctaRowRect?.left ?? 0,
+      ctaRowRight: ctaRowRect?.right ?? 0,
       ctaScrollWidth: cta?.scrollWidth ?? 0,
       ctaClientWidth: cta?.clientWidth ?? 0,
+      ctaLeft: ctaRect?.left ?? 0,
+      ctaRight: ctaRect?.right ?? 0,
+      ctaTextRects,
       controls,
     };
   });
@@ -1796,10 +1828,50 @@ async function assertMobileDrawerGeometry(page: Page, contextLabel: string) {
     `${contextLabel}: drawer scrollWidth (${metrics.drawerScrollWidth}) <= clientWidth (${metrics.drawerClientWidth})`,
   ).toBeLessThanOrEqual(metrics.drawerClientWidth);
 
+  if (metrics.ctaRowClientWidth > 0) {
+    expect(
+      metrics.ctaRowScrollWidth,
+      `${contextLabel}: .mobile-cta scrollWidth (${metrics.ctaRowScrollWidth}) <= clientWidth (${metrics.ctaRowClientWidth})`,
+    ).toBeLessThanOrEqual(metrics.ctaRowClientWidth);
+    expect(
+      metrics.ctaRowLeft,
+      `${contextLabel}: .mobile-cta left (${metrics.ctaRowLeft.toFixed(1)}) >= drawer innerLeft (${metrics.innerLeft.toFixed(1)})`,
+    ).toBeGreaterThanOrEqual(metrics.innerLeft - 0.5);
+    expect(
+      metrics.ctaRowRight,
+      `${contextLabel}: .mobile-cta right (${metrics.ctaRowRight.toFixed(1)}) <= drawer innerRight (${metrics.innerRight.toFixed(1)})`,
+    ).toBeLessThanOrEqual(metrics.innerRight + 0.5);
+  }
+
   expect(
     metrics.ctaScrollWidth,
     `${contextLabel}: .mobile-cta .button scrollWidth (${metrics.ctaScrollWidth}) <= clientWidth (${metrics.ctaClientWidth})`,
   ).toBeLessThanOrEqual(metrics.ctaClientWidth);
+
+  if (metrics.ctaClientWidth > 0) {
+    expect(
+      metrics.ctaTextRects.length,
+      `${contextLabel}: .mobile-cta .button renders visible text rects`,
+    ).toBeGreaterThan(0);
+    for (const [index, textRect] of metrics.ctaTextRects.entries()) {
+      expect(
+        textRect.left,
+        `${contextLabel}: .mobile-cta .button text rect #${index} left (${textRect.left.toFixed(1)}) >= button left (${metrics.ctaLeft.toFixed(1)})`,
+      ).toBeGreaterThanOrEqual(metrics.ctaLeft - 0.5);
+      expect(
+        textRect.right,
+        `${contextLabel}: .mobile-cta .button text rect #${index} right (${textRect.right.toFixed(1)}) <= button right (${metrics.ctaRight.toFixed(1)})`,
+      ).toBeLessThanOrEqual(metrics.ctaRight + 0.5);
+      expect(
+        textRect.left,
+        `${contextLabel}: .mobile-cta .button text rect #${index} left (${textRect.left.toFixed(1)}) >= drawer innerLeft (${metrics.innerLeft.toFixed(1)})`,
+      ).toBeGreaterThanOrEqual(metrics.innerLeft - 0.5);
+      expect(
+        textRect.right,
+        `${contextLabel}: .mobile-cta .button text rect #${index} right (${textRect.right.toFixed(1)}) <= drawer innerRight (${metrics.innerRight.toFixed(1)})`,
+      ).toBeLessThanOrEqual(metrics.innerRight + 0.5);
+    }
+  }
 
   expect(metrics.controls.length, `${contextLabel}: visible drawer controls`).toBeGreaterThan(0);
   for (const control of metrics.controls) {
@@ -1861,11 +1933,15 @@ async function assertMobileDrawerAtRoute(
       await summary.tap();
     }
     await expect(group, `${label}: submenu "${menu.key}" expanded`).toHaveAttribute('open', '');
+    await summary.locator('.chevron').evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((animation) => animation.finished));
+    });
     await assertMobileDrawerGeometry(page, `${label} (submenu "${menu.key}" open)`);
   }
 
   if (site.locales.length > 1) {
-    const langSummary = drawer.locator('.mobile-language > summary.mobile-nav-item');
+    const langDetails = drawer.locator('.mobile-language');
+    const langSummary = langDetails.locator('> summary.mobile-nav-item');
     await expect(langSummary, `${label}: language switcher visible`).toBeVisible();
     if (inputMode === 'keyboard') {
       await langSummary.focus();
@@ -1873,6 +1949,10 @@ async function assertMobileDrawerAtRoute(
     } else {
       await langSummary.tap();
     }
+    await expect(langDetails, `${label}: language switcher expanded`).toHaveAttribute('open', '');
+    await langSummary.locator('.chevron').evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((animation) => animation.finished));
+    });
     await assertMobileDrawerGeometry(page, `${label} (language switcher open)`);
   } else {
     await expect(
@@ -1983,11 +2063,25 @@ test('mobile drawer wraps longer spaced and unbroken localized navigation, langu
     },
   ] as const;
 
-  const rewriteDrawerHtml = (html: string, variant: (typeof variants)[number]) => {
-    let updated = html.replace(
-      /(<a[^>]*class="mobile-nav-item"[^>]*>)[\s\S]*?(<\/a>)/,
-      (_, open: string, close: string) => `${open}${variant.nav}${close}`,
-    );
+  const hasDirectNavLink = site.pages.some(
+    (item) => 'nav' in item && item.nav === 'main' && item.key !== 'contact',
+  );
+
+  const rewriteDrawerHtml = (
+    html: string,
+    variant: (typeof variants)[number],
+    routePath: string,
+  ) => {
+    let updated = hasDirectNavLink
+      ? html.replace(
+          /(<a[^>]*class="mobile-nav-item"[^>]*>)[\s\S]*?(<\/a>)/,
+          (_, open: string, close: string) => `${open}${variant.nav}${close}`,
+        )
+      : html.replace(
+          /(<nav[^>]*id="mobile-navigation"[^>]*>\s*<ul[^>]*>)/,
+          (_, open: string) =>
+            `${open}<li><a class="mobile-nav-item" href="${routePath}" data-test-fixture-nav-link="true">${variant.nav}</a></li>`,
+        );
     updated = updated.replace(
       /(<li[^>]*class="mobile-cta"[^>]*>\s*<a[^>]*class="button"[^>]*>)[\s\S]*?(<\/a>)/,
       (_, open: string, close: string) => `${open}${variant.cta}${close}`,
@@ -2014,7 +2108,7 @@ test('mobile drawer wraps longer spaced and unbroken localized navigation, langu
         const routeHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
           if (route.request().resourceType() !== 'document') return route.continue();
           const response = await route.fetch();
-          const html = rewriteDrawerHtml(await response.text(), variant);
+          const html = rewriteDrawerHtml(await response.text(), variant, routePath);
           await route.fulfill({ response, body: html });
         };
 
