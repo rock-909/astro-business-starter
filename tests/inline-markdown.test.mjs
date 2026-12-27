@@ -16,8 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { stringify as stringifyYaml } from 'yaml';
-import { createServer } from 'vite';
-import { loadSite, testBuildEnv } from './site-config.mjs';
+import { loadSite, loadSsrModule, testBuildEnv } from './site-config.mjs';
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normalizeRoutePath = (pathname) =>
@@ -61,22 +60,8 @@ function pickUnusedDottedPath(dir, stem, ext, usedPaths, locales, localizedPath)
   return candidate;
 }
 
-async function loadRehypeContent() {
-  const server = await createServer({
-    root: process.cwd(),
-    server: { middlewareMode: true },
-    appType: 'custom',
-    logLevel: 'silent',
-  });
-  try {
-    return await server.ssrLoadModule('/src/lib/rehype-content.ts');
-  } finally {
-    await server.close();
-  }
-}
-
 test('resolveMarkdownHref distinguishes registered dotted routes from static files and supports #anchors', async () => {
-  const { resolveMarkdownHref } = await loadRehypeContent();
+  const { resolveMarkdownHref } = await loadSsrModule('/src/lib/rehype-content.ts');
   const { locales, defaultLocale, localizedPath } = await loadSite('.');
   const nonDefault = locales.find((locale) => locale !== defaultLocale);
   const registeredPages = [
