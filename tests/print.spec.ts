@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { experimental_AstroContainer as AstroContainer } from 'astro/container';
 import { getViteConfig } from 'astro/config';
 import { createServer } from 'vite';
+import { contrastRatio, installColorProbe } from './color-contrast';
 import { test, expect, type Page, type Site } from './site-test';
 
 type Locale = Site['locales'][number];
@@ -74,42 +75,6 @@ async function renderStaticContentProbe(siteRoot: string, locale: Locale): Promi
   return task;
 }
 
-declare global {
-  interface Window {
-    printRgba(color: string): number[];
-  }
-}
-
-const installColorProbe = (page: Page) =>
-  page.addInitScript(() => {
-    const context = document
-      .createElement('canvas')
-      .getContext('2d', { willReadFrequently: true })!;
-    window.printRgba = (color: string) => {
-      context.clearRect(0, 0, 1, 1);
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return [...context.getImageData(0, 0, 1, 1).data];
-    };
-  });
-
-const relativeLuminance = ([r, g, b]: readonly [number, number, number]) => {
-  const linear = [r, g, b].map((channel) => {
-    const s = channel / 255;
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-};
-
-const contrastRatio = (
-  fg: readonly [number, number, number],
-  bg: readonly [number, number, number],
-) => {
-  const l1 = relativeLuminance(fg);
-  const l2 = relativeLuminance(bg);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-};
-
 // Injects a synthetic GA ID into document HTML without touching site config or external networks.
 async function routeSyntheticAnalytics(page: Page) {
   await page.route('**/*', async (route) => {
@@ -145,7 +110,7 @@ async function measureContrastOnWhite(page: Page, selector: string) {
     .first()
     .evaluate((element) => {
       const color = getComputedStyle(element).color;
-      return window.printRgba(color);
+      return window.rgba(color);
     });
   return contrastRatio([rgba[0], rgba[1], rgba[2]], WHITE_RGB);
 }
@@ -549,7 +514,7 @@ const SYNTHETIC_SEMANTIC_CANDIDATES: Record<SemanticBrandKey, readonly [string, 
 async function readScreenThemeState(page: Page) {
   return page.evaluate(() => {
     const style = getComputedStyle(document.documentElement);
-    const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+    const readRgba = (prop: string) => window.rgba(style.getPropertyValue(prop).trim());
     return {
       background: readRgba('--background'),
       foreground: readRgba('--foreground'),
@@ -565,7 +530,7 @@ async function readScreenThemeState(page: Page) {
 async function readSemanticBrandTokens(page: Page): Promise<SemanticBrandSnapshot> {
   return page.evaluate(() => {
     const style = getComputedStyle(document.documentElement);
-    const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+    const readRgba = (prop: string) => window.rgba(style.getPropertyValue(prop).trim());
     const primaryButton = document.querySelector<HTMLElement>(
       '.header-cta, .button:not(.outline):not(.ghost)',
     );
@@ -577,7 +542,7 @@ async function readSemanticBrandTokens(page: Page): Promise<SemanticBrandSnapsho
       infoForeground: readRgba('--info-foreground'),
       buttonPrimaryBg: readRgba('--button-primary-bg'),
       primaryButtonComputedBg: primaryButton
-        ? window.printRgba(getComputedStyle(primaryButton).backgroundColor)
+        ? window.rgba(getComputedStyle(primaryButton).backgroundColor)
         : null,
     };
   });
@@ -677,7 +642,7 @@ test('print preserves configured light-screen semantic brand tokens and restores
     await page.emulateMedia({ media: 'print', colorScheme: scenario.colorScheme });
     const inPrint = await page.evaluate(() => {
       const style = getComputedStyle(document.documentElement);
-      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+      const readRgba = (prop: string) => window.rgba(style.getPropertyValue(prop).trim());
       return {
         background: readRgba('--background'),
         logoFilter: style.getPropertyValue('--logo-filter').trim(),
@@ -768,7 +733,7 @@ test('print tracks synthetic light-screen semantic brand tokens rather than hard
       const chosen: Record<string, string> = {};
       for (const { key, cssVar } of tokenSpecs) {
         const picked = candidates[key].find((candidate) => {
-          const rgba = window.printRgba(candidate);
+          const rgba = window.rgba(candidate);
           return !sameRgba(light[key], rgba) && !sameRgba(dark[key], rgba);
         });
         if (!picked) {

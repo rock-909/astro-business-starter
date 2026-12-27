@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import type { Locator } from '@playwright/test';
 import { test, expect, type Page, type Site } from './site-test';
 import { axeViolations, violatedRules } from './axe';
+import { installColorProbe, measureContrast } from './color-contrast';
 import { startHarness } from './harness.mjs';
 import { testBuildEnv } from './site-config.mjs';
 
@@ -258,38 +259,11 @@ test('axe reports a field without a label and text without contrast', async ({ p
   expect(rules).toContain('color-contrast');
 });
 
-async function measureContrast(page: Page, fgColor: string, bgColor: string): Promise<number> {
-  return page.evaluate(
-    ([fg, bg]) => {
-      const toSrgb = (value: string): [number, number, number] => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 1;
-        canvas.height = 1;
-        const ctx = canvas.getContext('2d')!;
-        ctx.fillStyle = value;
-        ctx.fillRect(0, 0, 1, 1);
-        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
-        return [r, g, b];
-      };
-      const luminance = ([r, g, b]: [number, number, number]) => {
-        const [rl, gl, bl] = [r, g, b].map((c) => {
-          const s = c / 255;
-          return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-        });
-        return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
-      };
-      const l1 = luminance(toSrgb(fg));
-      const l2 = luminance(toSrgb(bg));
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-    },
-    [fgColor, bgColor],
-  );
-}
-
 for (const theme of themes) {
   test.describe(`control borders and non-text contrast, ${theme} theme`, () => {
     test.use({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
     test.beforeEach(async ({ page }) => {
+      await installColorProbe(page);
       await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
     });
 

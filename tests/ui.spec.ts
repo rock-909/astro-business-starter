@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { contrastRatio, installColorProbe } from './color-contrast';
 import { replaceExportedArrayInitializer } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite } from './site-config.mjs';
@@ -113,25 +114,6 @@ const themeButton = (page: Page, site: Site, locale: Locale, theme: Theme) =>
 const homeLocale = (site: Site) => site.locales[0];
 const secondLocale = (site: Site) => site.locales[1];
 const contactPath = (site: Site, locale: Locale) => site.pathFor(locale, 'contact');
-declare global {
-  interface Window {
-    /** Any CSS colour (the theme tokens are OKLCH) as sRGB 0-255 channels plus 0-255 alpha. */
-    rgba(color: string): number[];
-  }
-}
-// Computed styles keep OKLCH as written, so colours are read back through a canvas pixel.
-const installColorProbe = (page: Page) =>
-  page.addInitScript(() => {
-    const context = document
-      .createElement('canvas')
-      .getContext('2d', { willReadFrequently: true })!;
-    window.rgba = (color) => {
-      context.clearRect(0, 0, 1, 1);
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return [...context.getImageData(0, 0, 1, 1).data];
-    };
-  });
 // A theme token as the same sRGB channels the probe gives for an element's colour.
 const tokenColor = (page: Page, name: string) =>
   page.evaluate(
@@ -1226,24 +1208,17 @@ test('the sticky header marks the current page, offers contact as a button, and 
     expect((await look(brand)).underline).toBe('none');
   }
 
-  const contrast = (selector: string) =>
-    page.locator(selector).evaluate((element) => {
-      const luminance = (color: string) => {
-        const channels = window
-          .rgba(color)
-          .slice(0, 3)
-          .map((value) => {
-            const channel = Number(value) / 255;
-            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-          });
-        return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-      };
+  const contrast = async (selector: string) => {
+    const { background, fg, bg } = await page.locator(selector).evaluate((element) => {
       const style = getComputedStyle(element);
-      const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort(
-        (a, b) => b - a,
-      );
-      return { background: style.backgroundColor, ratio: (light! + 0.05) / (dark! + 0.05) };
+      return {
+        background: style.backgroundColor,
+        fg: window.rgba(style.color),
+        bg: window.rgba(style.backgroundColor),
+      };
     });
+    return { background, ratio: contrastRatio(fg, bg) };
+  };
   const home = site.pathFor(locale, 'home');
   await page.goto(`${home === '/' ? '' : home}/missing-offering`);
   for (const theme of ['light', 'dark']) {
@@ -1270,17 +1245,6 @@ test('current-page navigation indicators use non-color cues across themes, hover
 }) => {
   const locale = homeLocale(site);
   const t = site.messages(locale);
-  const contrastRatio = (fg: number[], bg: number[]) => {
-    const luminance = (channels: number[]) => {
-      const [r, g, b] = channels.slice(0, 3).map((value) => {
-        const channel = value / 255;
-        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-      });
-      return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
-    };
-    const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
-    return (light! + 0.05) / (dark! + 0.05);
-  };
   const desktopStyle = (locator: ReturnType<Page['locator']>) =>
     locator.evaluate((element) => {
       const style = getComputedStyle(element);
@@ -3445,49 +3409,46 @@ test('dark tokens match for the system preference and the explicit choice; main 
   expect(themes['dark (system)']).toEqual(themes['dark (chosen over a light system)']);
   expect(themes['light (system)']).toEqual(themes['light (chosen over a dark system)']);
   expect(themes['dark (system)']).not.toEqual(themes['light (system)']);
-  const ratios = await page.evaluate(
-    (themes) => {
-      const luminance = (token: string, color: string) => {
-        const values = window.rgba(color);
-        if (values[3]! < 255)
-          throw new Error(
-            `${token} resolves to non-opaque ${color}; contrast needs opaque colours`,
-          );
-        const channels = values.slice(0, 3).map((value) => {
-          const channel = Number(value) / 255;
-          return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-        });
-        return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-      };
-      const ratio = (tokens: Record<string, string>, a: string, b: string) => {
-        const [light, dark] = [luminance(a, tokens[a]!), luminance(b, tokens[b]!)].sort(
-          (x, y) => y - x,
-        );
-        return (light! + 0.05) / (dark! + 0.05);
-      };
-      const pairs = [
-        ['--button-primary-fg', '--button-primary-bg'],
-        ['--button-primary-fg', '--button-primary-hover-bg'],
-        ['--foreground', '--background'],
-        ['--muted-foreground', '--background'],
-        ['--muted-foreground', '--card'],
-        ['--muted-foreground', '--popover'],
-        ['--success-foreground', '--success-muted'],
-        ['--warning-foreground', '--warning-muted'],
-        ['--error-foreground', '--error-muted'],
-        ['--info-foreground', '--info-muted'],
-        ['--theme-switch-icon', '--background'],
-      ];
-      const result = Object.entries(themes).flatMap(([name, tokens]) =>
+  const pairs = [
+    ['--button-primary-fg', '--button-primary-bg'],
+    ['--button-primary-fg', '--button-primary-hover-bg'],
+    ['--foreground', '--background'],
+    ['--muted-foreground', '--background'],
+    ['--muted-foreground', '--card'],
+    ['--muted-foreground', '--popover'],
+    ['--success-foreground', '--success-muted'],
+    ['--warning-foreground', '--warning-muted'],
+    ['--error-foreground', '--error-muted'],
+    ['--info-foreground', '--info-muted'],
+    ['--theme-switch-icon', '--background'],
+  ] as const;
+  const resolved = await page.evaluate(
+    ({ themes, pairs }) =>
+      Object.entries(themes).flatMap(([name, tokens]) =>
         pairs.map(([text, background]) => ({
           pair: `${name} ${text} on ${background}`,
-          ratio: ratio(tokens, text!, background!),
+          text,
+          textColor: tokens[text]!,
+          textRgba: window.rgba(tokens[text]!),
+          background,
+          backgroundColor: tokens[background]!,
+          backgroundRgba: window.rgba(tokens[background]!),
         })),
-      );
-      return result;
-    },
-    { light: themes['light (system)']!, dark: themes['dark (system)']! },
+      ),
+    { themes: { light: themes['light (system)']!, dark: themes['dark (system)']! }, pairs },
   );
+  const opaque = (token: string, color: string, values: number[]) => {
+    if (values[3]! < 255)
+      throw new Error(`${token} resolves to non-opaque ${color}; contrast needs opaque colours`);
+    return values;
+  };
+  const ratios = resolved.map((entry) => ({
+    pair: entry.pair,
+    ratio: contrastRatio(
+      opaque(entry.text, entry.textColor, entry.textRgba),
+      opaque(entry.background, entry.backgroundColor, entry.backgroundRgba),
+    ),
+  }));
   for (const { pair, ratio } of ratios)
     // Theme switcher icons are graphics, so they need 3:1 (WCAG 1.4.11), not text contrast.
     expect(ratio, pair).toBeGreaterThanOrEqual(pair.includes('--theme-switch-icon') ? 3 : 4.5);
@@ -4451,33 +4412,26 @@ test('active inquiry field boundaries have at least 3:1 contrast in both themes'
       await expect(field).toBeEditable();
       await field.fill(name === 'email' ? 'contrast@example.test' : 'Editable');
       await field.clear();
-      const colors = await field.evaluate((element) => {
-        const luminance = (color: string) => {
-          const channels = window
-            .rgba(color)
-            .slice(0, 3)
-            .map((value) => {
-              const channel = value / 255;
-              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-            });
-          return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-        };
+      const raw = await field.evaluate((element) => {
         const style = getComputedStyle(element);
         // The form sits on the page itself, without a card.
         const surface = getComputedStyle(document.body);
-        const border = luminance(style.borderColor);
-        const contrast = (background: string) => {
-          const adjacent = luminance(background);
-          return (Math.max(border, adjacent) + 0.05) / (Math.min(border, adjacent) + 0.05);
-        };
         return {
           border: style.borderColor,
           field: style.backgroundColor,
           page: surface.backgroundColor,
-          fieldRatio: contrast(style.backgroundColor),
-          pageRatio: contrast(surface.backgroundColor),
+          borderRgba: window.rgba(style.borderColor),
+          fieldRgba: window.rgba(style.backgroundColor),
+          pageRgba: window.rgba(surface.backgroundColor),
         };
       });
+      const colors = {
+        border: raw.border,
+        field: raw.field,
+        page: raw.page,
+        fieldRatio: contrastRatio(raw.borderRgba, raw.fieldRgba),
+        pageRatio: contrastRatio(raw.borderRgba, raw.pageRgba),
+      };
       measurements.push({ theme, name, ...colors });
       expect(colors.fieldRatio).toBeGreaterThanOrEqual(3);
       expect(colors.pageRatio).toBeGreaterThanOrEqual(3);
@@ -4982,28 +4936,22 @@ test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear
     for (const theme of ['light', 'dark'] as const) {
       await themeButton(page, site, locale, theme).click();
       await settled(page);
-      const metrics = await submit.evaluate((button) => {
-        const luminance = (color: string) => {
-          const channels = window
-            .rgba(color)
-            .slice(0, 3)
-            .map((value) => {
-              const channel = Number(value) / 255;
-              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-            });
-          return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-        };
+      const raw = await submit.evaluate((button) => {
         const style = getComputedStyle(button);
-        const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort(
-          (a, b) => b - a,
-        );
         return {
-          ratio: (light! + 0.05) / (dark! + 0.05),
+          fg: window.rgba(style.color),
+          bg: window.rgba(style.backgroundColor),
           cursor: style.cursor,
           pointerEvents: style.pointerEvents,
           opacity: Number(style.opacity),
         };
       });
+      const metrics = {
+        ratio: contrastRatio(raw.fg, raw.bg),
+        cursor: raw.cursor,
+        pointerEvents: raw.pointerEvents,
+        opacity: raw.opacity,
+      };
       expect(metrics.ratio, `${locale} ${theme} disabled contrast`).toBeGreaterThanOrEqual(4.5);
       expect(metrics.cursor, `${locale} ${theme} cursor`).toBe('not-allowed');
       expect(metrics.pointerEvents, `${locale} ${theme} pointer-events`).not.toBe('none');
