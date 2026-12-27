@@ -2138,6 +2138,181 @@ test('on standard phone and desktop viewports, header and cookie card stay stick
   }
 });
 
+test('on narrow portrait viewports, cookie card unsticks into flow so contact form and controls stay operable', async ({
+  page,
+  browser,
+  baseURL,
+  site,
+}) => {
+  const width = 320;
+  const height = 568;
+  await page.setViewportSize({ width, height });
+
+  for (const locale of site.locales) {
+    const path = contactPath(site, locale);
+    const { cookie } = site.messages(locale);
+    const labels = form(site, locale);
+    await page.goto(path);
+    await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    await page.reload();
+    await settled(page);
+
+    const banner = page.locator('[data-cookie-banner]');
+    await expect(banner).toBeVisible();
+
+    const metrics = await page.evaluate(() => {
+      const html = getComputedStyle(document.documentElement);
+      const header = getComputedStyle(document.querySelector('.site-header')!);
+      const cardEl = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
+      const card = getComputedStyle(cardEl);
+      const cardRect = cardEl.getBoundingClientRect();
+      return {
+        headerPosition: header.position,
+        scrollPaddingTop: parseFloat(html.scrollPaddingTop),
+        bannerPosition: card.position,
+        bannerMaxHeight: card.maxHeight,
+        bannerOverflowY: card.overflowY,
+        scrollPaddingBottom: html.scrollPaddingBottom,
+        bannerSpace: document.documentElement.style.getPropertyValue('--cookie-banner-space'),
+        bannerWidth: cardRect.width,
+        bannerInternalScroll: cardEl.scrollHeight > cardEl.clientHeight + 1,
+        horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+
+    expect(metrics.headerPosition, `${path} header stays sticky`).toBe('sticky');
+    expect(metrics.scrollPaddingTop, `${path} scroll-padding-top stays active`).toBeGreaterThan(0);
+    expect(metrics.bannerPosition, `${path} banner position`).toBe('static');
+    expect(metrics.bannerMaxHeight, `${path} banner max-height`).toBe('none');
+    expect(metrics.bannerOverflowY, `${path} banner overflow-y`).toBe('visible');
+    expect(metrics.scrollPaddingBottom, `${path} scroll-padding-bottom`).toBe('0px');
+    expect(metrics.bannerSpace, `${path} --cookie-banner-space`).toBe('0px');
+    expect(Math.abs(metrics.bannerWidth - width), `${path} full-width banner`).toBeLessThanOrEqual(
+      1,
+    );
+    expect(metrics.bannerInternalScroll, `${path} collapsed banner has no internal scroll`).toBe(
+      false,
+    );
+    expect(metrics.horizontalOverflow, `${path} no horizontal overflow`).toBe(false);
+
+    const overlapWithBanner = async (selector: string) =>
+      page.evaluate((sel) => {
+        const field = document.querySelector<HTMLElement>(sel)!.getBoundingClientRect();
+        const card = document
+          .querySelector<HTMLElement>('[data-cookie-banner]')!
+          .getBoundingClientRect();
+        return Math.max(0, Math.min(field.bottom, card.bottom) - Math.max(field.top, card.top));
+      }, selector);
+
+    // Contact form fields remain operable with undecided consent (collapsed).
+    const fullName = page.getByLabel(labels.fullName, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    await fullName.click();
+    await fullName.fill('Ada Buyer');
+    expect(await overlapWithBanner('input[name="fullName"]'), `${path} fullName overlap`).toBe(0);
+    await message.focus();
+    await message.fill('Narrow portrait inquiry test');
+    expect(await overlapWithBanner('textarea[name="message"]'), `${path} message overlap`).toBe(0);
+
+    // Expanded cookie options stay in flow without internal scrolling or overlapping the form.
+    const customize = banner.getByRole('button', { name: cookie.customize, exact: true });
+    await customize.click();
+    await settled(page);
+    const expanded = await page.evaluate(() => {
+      const cardEl = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
+      return {
+        internalScroll: cardEl.scrollHeight > cardEl.clientHeight + 1,
+        horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    expect(expanded.internalScroll, `${path} expanded banner has no internal scroll`).toBe(false);
+    expect(expanded.horizontalOverflow, `${path} expanded banner has no horizontal overflow`).toBe(
+      false,
+    );
+    await message.focus();
+    expect(
+      await overlapWithBanner('textarea[name="message"]'),
+      `${path} message overlap when expanded`,
+    ).toBe(0);
+
+    // Enlarged 200% text keeps focused contact fields clear of the cookie banner.
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    await settled(page);
+    await fullName.focus();
+    expect(
+      await overlapWithBanner('input[name="fullName"]'),
+      `${path} 200% text fullName overlap`,
+    ).toBe(0);
+    await message.focus();
+    expect(
+      await overlapWithBanner('textarea[name="message"]'),
+      `${path} 200% text message overlap`,
+    ).toBe(0);
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '';
+    });
+    await settled(page);
+
+    // Every control inside the expanded banner is reachable by keyboard and within the viewport.
+    const controls = [
+      banner.getByRole('link', { name: cookie.learnMore, exact: true }),
+      banner.getByRole('button', { name: cookie.rejectAll, exact: true }),
+      banner.getByRole('button', { name: cookie.acceptAll, exact: true }),
+      customize,
+      banner.getByRole('checkbox', { name: cookie.analytics }),
+      banner.getByRole('checkbox', { name: cookie.advertising }),
+      banner.getByRole('button', { name: cookie.saveChoices, exact: true }),
+    ];
+    for (const control of controls) {
+      await control.focus();
+      await expect(control).toBeFocused();
+      const box = (await control.boundingBox())!;
+      expect(box.y + box.height, `${path} control bottom`).toBeGreaterThan(0);
+      expect(box.y, `${path} control top`).toBeLessThan(height);
+      expect(box.x, `${path} control left`).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width, `${path} control right`).toBeLessThanOrEqual(width + 1);
+    }
+
+    // First-visit choice hides the banner and moves keyboard focus to #main-content.
+    const rejectAll = banner.getByRole('button', { name: cookie.rejectAll, exact: true });
+    await rejectAll.focus();
+    await page.keyboard.press('Enter');
+    await expect(banner).toBeHidden();
+    await expect(page.locator('#main-content')).toBeFocused();
+
+    // Footer "Cookie settings" reopens the banner, focuses Customize, and returns focus on choice.
+    const settingsButton = page.getByRole('button', { name: cookie.settings, exact: true });
+    await settingsButton.click();
+    await expect(banner).toBeVisible();
+    await expect(customize).toBeFocused();
+    await rejectAll.click();
+    await expect(banner).toBeHidden();
+    await expect(settingsButton).toBeFocused();
+  }
+
+  // No-JS at 320x568 keeps [data-cookie-banner] hidden (height 0, non-blocking).
+  const noJsContext = await browser.newContext({
+    javaScriptEnabled: false,
+    baseURL,
+    viewport: { width, height },
+  });
+  try {
+    const noJsPage = await noJsContext.newPage();
+    for (const locale of site.locales) {
+      const path = contactPath(site, locale);
+      await noJsPage.goto(path);
+      const banner = noJsPage.locator('[data-cookie-banner]');
+      await expect(banner, `${path} no-JS banner hidden`).toBeHidden();
+      const bannerHeight = await banner.evaluate((el) => el.getBoundingClientRect().height);
+      expect(bannerHeight, `${path} no-JS banner height`).toBe(0);
+    }
+  } finally {
+    await noJsContext.close();
+  }
+});
+
 test('Customize sits on the left and matches forward Tab order through decisions and expanded options', async ({
   page,
   site,
