@@ -182,12 +182,16 @@ async function renderIsolatedContactMains(
           const prefix = prependContactMarkdown(locale);
           if (!prefix) continue;
           const contactModulePath = join(tempSrc, 'content', locale, `${contactPageKey}.ts`);
-          const origModulePath = join(tempSrc, '__isolated_orig', locale, `${contactPageKey}.ts`);
+          // Keep the original copy in the same locale directory (with .mts so it is excluded from
+          // src/site.ts's `./content/*/*.ts` glob) so sibling imports like `./contact.md?raw` or
+          // `./messages.json` continue resolving at their original relative paths.
+          const origModuleName = `__isolated_orig_${contactPageKey}.mts`;
+          const origModulePath = join(tempSrc, 'content', locale, origModuleName);
           writeOwnedTempFile(tempRealRoot, origModulePath, readFileSync(contactModulePath, 'utf8'));
           writeOwnedTempFile(
             tempRealRoot,
             contactModulePath,
-            `import orig from '../../__isolated_orig/${locale}/${contactPageKey}';\nexport default { ...orig, content: ${JSON.stringify(prefix)} + '\\n\\n' + orig.content };\n`,
+            `import orig from './${origModuleName}';\nexport default { ...orig, content: ${JSON.stringify(prefix)} + '\\n\\n' + orig.content };\n`,
           );
         }
       }
