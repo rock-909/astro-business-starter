@@ -269,439 +269,183 @@ const countPdfPages = (pdf: Buffer) => {
 
 const normalizePdfText = (text: string) => text.replace(/\s+/g, '');
 
-type FontCMap = {
-  map: Map<string, string>;
-  codeLengths: number[];
-};
-
-function decodeUtf16BeHex(hex: string): string {
-  if (hex.length <= 2) return String.fromCharCode(parseInt(hex, 16));
-  const padded = hex.length % 4 === 0 ? hex : hex.padStart(Math.ceil(hex.length / 4) * 4, '0');
-  let out = '';
-  for (let i = 0; i < padded.length; i += 4) {
-    out += String.fromCharCode(parseInt(padded.slice(i, i + 4), 16));
-  }
-  return out;
-}
-
-function parseToUnicodeCMap(cmapText: string): FontCMap {
-  const countMatches = (re: RegExp) => (cmapText.match(re) ?? []).length;
-  if (
-    countMatches(/\bbegincodespacerange\b/g) !== countMatches(/\bendcodespacerange\b/g) ||
-    countMatches(/\bbeginbfchar\b/g) !== countMatches(/\bendbfchar\b/g) ||
-    countMatches(/\bbeginbfrange\b/g) !== countMatches(/\bendbfrange\b/g)
-  ) {
-    throw new Error('Truncated /ToUnicode CMap: unbalanced begin/end block');
-  }
-
-  const map = new Map<string, string>();
-  const lengths = new Set<number>();
-
-  for (const cs of cmapText.matchAll(/begincodespacerange([\s\S]*?)endcodespacerange/g)) {
-    for (const pair of cs[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
-      if (pair[1].length > 0) lengths.add(pair[1].length);
-      if (pair[2].length > 0) lengths.add(pair[2].length);
-    }
-  }
-
-  for (const bfchar of cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    for (const pair of bfchar[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
-      const src = pair[1].toUpperCase();
-      lengths.add(src.length);
-      map.set(src, decodeUtf16BeHex(pair[2]));
-    }
-  }
-
-  // Single combined regex so `[...]` array targets cannot be mis-parsed as `<start> <end> <dst>`.
-  const rangeRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
-  for (const bfrange of cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    for (const entry of bfrange[1].matchAll(rangeRe)) {
-      const start = parseInt(entry[1], 16);
-      const end = parseInt(entry[2], 16);
-      const width = entry[1].length;
-      lengths.add(width);
-
-      if (entry[3] !== undefined) {
-        const dstHex = entry[3];
-        const prefix = dstHex.length > 4 ? decodeUtf16BeHex(dstHex.slice(0, -4)) : '';
-        let lastUnit = parseInt(dstHex.slice(-Math.min(4, dstHex.length)), 16);
-        for (let code = start; code <= end; code++, lastUnit++) {
-          map.set(
-            code.toString(16).toUpperCase().padStart(width, '0'),
-            prefix + String.fromCharCode(lastUnit),
-          );
-        }
-      } else if (entry[4] !== undefined) {
-        const targets = [...entry[4].matchAll(/<([0-9A-Fa-f]+)>/g)].map((item) => item[1]);
-        targets.forEach((dstHex, idx) => {
-          map.set(
-            (start + idx).toString(16).toUpperCase().padStart(width, '0'),
-            decodeUtf16BeHex(dstHex),
-          );
-        });
-      }
-    }
-  }
-
-  const codeLengths = [...lengths].sort((a, b) => b - a);
-  return { map, codeLengths: codeLengths.length > 0 ? codeLengths : [4, 2] };
-}
-
-function extractBalancedPdfDict(text: string, openIndex: number): string {
-  if (text.slice(openIndex, openIndex + 2) !== '<<') return '';
-  let depth = 0;
-  for (let i = openIndex; i < text.length - 1; i++) {
-    const pair = text.slice(i, i + 2);
-    if (pair === '<<') {
-      depth++;
-      i++;
-    } else if (pair === '>>') {
-      depth--;
-      i++;
-      if (depth === 0) return text.slice(openIndex + 2, i - 1);
-    }
-  }
-  return '';
-}
-
-function unescapePdfLiteral(raw: string): string {
-  let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch !== '\\') {
-      out += ch;
-      continue;
-    }
-    i++;
-    if (i >= raw.length) break;
-    const next = raw[i];
-    if (next === '\r') {
-      if (raw[i + 1] === '\n') i++;
-    } else if (next === '\n') {
-      // Line continuation
-    } else if (next === 'n') {
-      out += '\n';
-    } else if (next === 'r') {
-      out += '\r';
-    } else if (next === 't') {
-      out += '\t';
-    } else if (next === 'b') {
-      out += '\b';
-    } else if (next === 'f') {
-      out += '\f';
-    } else if (next >= '0' && next <= '7') {
-      let oct = next;
-      for (let k = 0; k < 2 && i + 1 < raw.length && raw[i + 1] >= '0' && raw[i + 1] <= '7'; k++) {
-        oct += raw[++i];
-      }
-      out += String.fromCharCode(parseInt(oct, 8) & 0xff);
-    } else {
-      out += next;
-    }
-  }
-  return out;
-}
-
-function decodeHexWithFont(rawHex: string, font: FontCMap | null): string {
-  const clean = rawHex.replace(/\s+/g, '').toUpperCase();
-  if (!clean) return '';
-  const hex = clean.length % 2 === 1 ? `${clean}0` : clean;
-  if (!font) {
-    let out = '';
-    for (let i = 0; i < hex.length; i += 2) {
-      out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
-    }
-    return out;
-  }
-  let out = '';
-  let i = 0;
-  while (i < hex.length) {
-    let matched = false;
-    for (const len of font.codeLengths) {
-      if (i + len <= hex.length) {
-        const mapped = font.map.get(hex.slice(i, i + len));
-        if (mapped !== undefined) {
-          out += mapped;
-          i += len;
-          matched = true;
-          break;
-        }
-      }
-    }
-    if (!matched) {
-      const step = font.codeLengths.find((len) => i + len <= hex.length) ?? 2;
-      i += step;
-    }
-  }
-  return out;
-}
-
-// Extracts per-page visible text from Chromium FlateDecode PDFs using each font's ToUnicode CMap.
+// Compact pure-Node extractor for Chromium PDFs: byte-exact /Length slicing, fail-closed Flate/CMap.
 function extractPdfPagesText(pdf: Buffer): string[] {
-  const latin = pdf.toString('latin1');
+  type FontCMap = { map: Map<string, string>; codeLengths: number[] };
+  const refRe = /\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g;
+  const toUtf16 = (h: string) =>
+    h
+      .padStart(Math.max(4, Math.ceil(h.length / 4) * 4), '0')
+      .replace(/.{4}/g, (u) => String.fromCharCode(parseInt(u, 16)));
   const objects = new Map<number, { body: string; bodyStart: number }>();
-  const objRegex = /(\d+)\s+\d+\s+obj\b([\s\S]*?)endobj/g;
-  let match: RegExpExecArray | null;
-  while ((match = objRegex.exec(latin)) !== null) {
-    const bodyStart = match.index + match[0].length - match[2].length - 'endobj'.length;
-    objects.set(Number(match[1]), { body: match[2], bodyStart });
+  for (const m of pdf.toString('latin1').matchAll(/(\d+)\s+\d+\s+obj\b([\s\S]*?)endobj/g)) {
+    objects.set(Number(m[1]), { body: m[2], bodyStart: m.index + m[0].length - m[2].length - 6 });
   }
-
-  const resolveStreamLength = (dictHeader: string, objNum: number): number | null => {
-    const indirect = /\/Length\s+(\d+)\s+\d+\s+R\b/.exec(dictHeader);
-    if (indirect) {
-      const refObjNum = Number(indirect[1]);
-      const refObj = objects.get(refObjNum);
-      if (!refObj) {
-        throw new Error(
-          `PDF stream object ${objNum} references missing /Length object ${refObjNum} 0 R`,
-        );
-      }
-      const intMatch = /^\s*(\d+)\s*$/.exec(refObj.body);
-      if (!intMatch) {
-        throw new Error(`PDF /Length object ${refObjNum} 0 R is not an integer`);
-      }
-      return Number(intMatch[1]);
-    }
-    const direct = /\/Length\s+(\d+)\b/.exec(dictHeader);
-    if (direct) {
-      return Number(direct[1]);
-    }
-    return null;
-  };
-
   const decodeStream = (objNum: number): string => {
     const entry = objects.get(objNum);
-    if (!entry) {
-      throw new Error(`Missing PDF stream object ${objNum} 0 R`);
+    const sm = entry ? /\bstream(?:\r\n|\n)/.exec(entry.body) : null;
+    if (!entry || !sm) throw new Error(`Missing PDF stream object ${objNum} 0 R`);
+    const dict = entry.body.slice(0, sm.index);
+    const start = entry.bodyStart + sm.index + sm[0].length;
+    const ind = /\/Length\s+(\d+)\s+\d+\s+R\b/.exec(dict);
+    const lenStr = ind
+      ? /^\s*(\d+)\s*$/.exec(objects.get(Number(ind[1]))?.body ?? '')?.[1]
+      : /\/Length\s+(\d+)\b/.exec(dict)?.[1];
+    const length = lenStr ? Number(lenStr) : -1;
+    if (length < 0) throw new Error(`PDF stream ${objNum} 0 R has missing or invalid /Length`);
+    if (start + length > pdf.length) {
+      throw new Error(`PDF stream ${objNum} 0 R /Length ${length} out of bounds`);
     }
-    const streamMatch = /\bstream(?:\r\n|\n)/.exec(entry.body);
-    if (!streamMatch) {
-      throw new Error(`PDF object ${objNum} 0 R does not contain a stream`);
+    // Byte-exact slice via resolved /Length with zero trailing CR/LF trimming.
+    const raw = pdf.subarray(start, start + length);
+    const fm = /\/Filter\s*(?:\[([^\]]*)\]|(\/[^\s/<>[\]()]+))/.exec(dict);
+    if (!fm) return Buffer.from(raw).toString('latin1');
+    const filters = fm[1] ? [...fm[1].matchAll(/\/[^\s/<>[\]()]+/g)].map((x) => x[0]) : [fm[2]];
+    if (filters.length !== 1 || filters[0] !== '/FlateDecode') {
+      throw new Error(`Unsupported PDF stream filter in ${objNum} 0 R: ${filters.join(', ')}`);
     }
-    const dictHeader = entry.body.slice(0, streamMatch.index);
-    const streamStart = entry.bodyStart + streamMatch.index + streamMatch[0].length;
-    const declaredLength = resolveStreamLength(dictHeader, objNum);
-
-    let rawBytes: Uint8Array;
-    if (declaredLength !== null) {
-      if (declaredLength < 0 || streamStart + declaredLength > pdf.length) {
-        throw new Error(
-          `PDF stream object ${objNum} 0 R declared /Length ${declaredLength} exceeds buffer bounds`,
-        );
-      }
-      // Preserve stream payload byte-for-byte via resolved /Length without trimming trailing CR/LF.
-      rawBytes = pdf.subarray(streamStart, streamStart + declaredLength);
-    } else {
-      const endStreamIdx = entry.body.lastIndexOf('endstream');
-      if (endStreamIdx < 0 || entry.bodyStart + endStreamIdx < streamStart) {
-        throw new Error(`PDF stream object ${objNum} 0 R is missing endstream`);
-      }
-      let streamEnd = entry.bodyStart + endStreamIdx;
-      // Fallback when /Length is absent: strip at most the single PDF EOL preceding endstream.
-      if (
-        streamEnd >= streamStart + 2 &&
-        pdf[streamEnd - 2] === 0x0d &&
-        pdf[streamEnd - 1] === 0x0a
-      ) {
-        streamEnd -= 2;
-      } else if (
-        streamEnd > streamStart &&
-        (pdf[streamEnd - 1] === 0x0a || pdf[streamEnd - 1] === 0x0d)
-      ) {
-        streamEnd -= 1;
-      }
-      rawBytes = pdf.subarray(streamStart, streamEnd);
+    try {
+      return inflateSync(raw).toString('latin1');
+    } catch (error) {
+      throw new Error(`Failed to inflate FlateDecode stream ${objNum} 0 R: ${String(error)}`, {
+        cause: error,
+      });
     }
-
-    if (/\/Filter\s*(?:\[\s*)?\/FlateDecode\b/.test(dictHeader)) {
-      try {
-        return inflateSync(rawBytes).toString('latin1');
-      } catch (error) {
-        throw new Error(
-          `Failed to inflate FlateDecode stream in PDF object ${objNum} 0 R: ${(error as Error).message}`,
-          { cause: error },
-        );
-      }
-    }
-    return Buffer.from(rawBytes).toString('latin1');
   };
-
+  const parseCMap = (text: string): FontCMap => {
+    const count = (p: string) => (text.match(new RegExp(`\\b${p}\\b`, 'g')) ?? []).length;
+    for (const tag of ['codespacerange', 'bfchar', 'bfrange']) {
+      if (count(`begin${tag}`) !== count(`end${tag}`)) {
+        throw new Error(`Truncated /ToUnicode CMap: unbalanced ${tag}`);
+      }
+    }
+    const map = new Map<string, string>();
+    const lens = new Set<number>();
+    const key = (n: number, w: number) => n.toString(16).toUpperCase().padStart(w, '0');
+    for (const blk of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+      for (const [, src, dst] of blk[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+        lens.add(src.length);
+        map.set(src.toUpperCase(), toUtf16(dst));
+      }
+    }
+    const rng = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
+    for (const blk of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+      for (const [, sHex, eHex, dst, arr] of blk[1].matchAll(rng)) {
+        const [start, end, w] = [parseInt(sHex, 16), parseInt(eHex, 16), sHex.length];
+        lens.add(w);
+        if (dst !== undefined) {
+          const pfx = dst.length > 4 ? toUtf16(dst.slice(0, -4)) : '';
+          let u = parseInt(dst.slice(-Math.min(4, dst.length)), 16);
+          for (let c = start; c <= end; c++, u++) map.set(key(c, w), pfx + String.fromCharCode(u));
+        } else if (arr !== undefined) {
+          [...arr.matchAll(/<([0-9A-Fa-f]+)>/g)].forEach(([, h], i) =>
+            map.set(key(start + i, w), toUtf16(h)),
+          );
+        }
+      }
+    }
+    return { map, codeLengths: [...lens].filter((n) => n > 0).sort((a, b) => b - a) };
+  };
   const fontCMaps = new Map<number, FontCMap>();
   for (const [objNum, entry] of objects) {
-    const toUnicode = /\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(entry.body);
-    if (!toUnicode) continue;
-    const cmapObjNum = Number(toUnicode[1]);
-    const cmapText = decodeStream(cmapObjNum);
-    if (!cmapText.trim()) {
-      throw new Error(
-        `Empty /ToUnicode CMap stream ${cmapObjNum} 0 R referenced by font ${objNum} 0 R`,
-      );
-    }
-    const cmap = parseToUnicodeCMap(cmapText);
-    if (cmap.map.size === 0) {
-      throw new Error(
-        `Parsed empty /ToUnicode CMap stream ${cmapObjNum} 0 R referenced by font ${objNum} 0 R`,
-      );
-    }
+    const tu = /\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(entry.body);
+    if (!tu) continue;
+    const cmap = parseCMap(decodeStream(Number(tu[1])));
+    if (cmap.map.size === 0) throw new Error(`Empty /ToUnicode CMap ${tu[1]} 0 R`);
     fontCMaps.set(objNum, cmap);
   }
-
-  const resolveSubDict = (container: string, key: string): string | null => {
-    const inlineRe = new RegExp(`\\/${key}\\s*<<`);
-    const inlineMatch = inlineRe.exec(container);
-    if (inlineMatch) {
-      return extractBalancedPdfDict(container, inlineMatch.index + inlineMatch[0].length - 2);
+  const subDict = (text: string, key: string): string | null => {
+    const inline = new RegExp(`\\/${key}\\s*<<`).exec(text);
+    if (inline) {
+      let depth = 0;
+      const open = inline.index + inline[0].length - 2;
+      for (let i = open; i < text.length - 1; i++) {
+        const p = text.slice(i, i + 2);
+        if (p === '<<' || p === '>>') {
+          depth += p === '<<' ? 1 : -1;
+          if (depth === 0) return text.slice(open + 2, i);
+          i++;
+        }
+      }
+      return '';
     }
-    const refRe = new RegExp(`\\/${key}\\s+(\\d+)\\s+\\d+\\s+R`);
-    const refMatch = refRe.exec(container);
-    if (refMatch) {
-      return objects.get(Number(refMatch[1]))?.body ?? '';
-    }
-    return null;
+    const ref = new RegExp(`\\/${key}\\s+(\\d+)\\s+\\d+\\s+R`).exec(text);
+    return ref ? (objects.get(Number(ref[1]))?.body ?? '') : null;
   };
-
-  // Per-resource font CMap scoping: an explicit /Resources dictionary starts fresh so parent
-  // font CMaps never leak onto child Form XObjects or pages redefining the same font name.
-  const resolveResourceMaps = (
-    dictBody: string,
-    parentFonts?: Map<string, FontCMap>,
-    parentXObjs?: Map<string, number>,
-  ) => {
-    const resText = resolveSubDict(dictBody, 'Resources');
-    if (resText === null) {
-      return {
-        fontNameToCMap: new Map<string, FontCMap>(parentFonts),
-        xobjMap: new Map<string, number>(parentXObjs),
-      };
+  const resolveRes = (body: string, pF?: Map<string, FontCMap>, pX?: Map<string, number>) => {
+    const res = subDict(body, 'Resources');
+    if (res === null) return { fonts: new Map(pF), xobjs: new Map(pX) };
+    const fonts = new Map<string, FontCMap>();
+    const xobjs = new Map<string, number>();
+    for (const [, name, id] of (subDict(res, 'Font') ?? '').matchAll(refRe)) {
+      const cmap = fontCMaps.get(Number(id));
+      if (cmap) fonts.set(name, cmap);
     }
-    const fontSource = resolveSubDict(resText, 'Font');
-    const xobjSource = resolveSubDict(resText, 'XObject');
-    const fontNameToCMap = new Map<string, FontCMap>();
-    const xobjMap = new Map<string, number>();
-    if (fontSource !== null) {
-      for (const fm of fontSource.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g)) {
-        const cmap = fontCMaps.get(Number(fm[2]));
-        if (cmap) fontNameToCMap.set(fm[1], cmap);
-        else fontNameToCMap.delete(fm[1]);
-      }
+    for (const [, name, id] of (subDict(res, 'XObject') ?? '').matchAll(refRe)) {
+      xobjs.set(name, Number(id));
     }
-    if (xobjSource !== null) {
-      for (const xm of xobjSource.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g)) {
-        xobjMap.set(xm[1], Number(xm[2]));
-      }
-    }
-    return { fontNameToCMap, xobjMap };
+    return { fonts, xobjs };
   };
-
-  const extractFromStream = (
-    streamText: string,
-    fontNameToCMap: Map<string, FontCMap>,
-    xobjMap: Map<string, number>,
-    visited = new Set<number>(),
-  ): string => {
-    let currentFont: FontCMap | null = null;
-    const chunks: string[] = [];
-    let i = 0;
-
-    while (i < streamText.length) {
-      const ch = streamText[i];
-      if (ch === '<') {
-        if (streamText[i + 1] === '<') {
-          i += 2;
-          continue;
-        }
-        const close = streamText.indexOf('>', i + 1);
-        if (close < 0) break;
-        const inner = streamText.slice(i + 1, close);
-        if (/^[0-9A-Fa-f\s]*$/.test(inner)) {
-          chunks.push(decodeHexWithFont(inner, currentFont));
-        }
-        i = close + 1;
-        continue;
-      }
-      if (ch === '(') {
-        let depth = 1;
-        let j = i + 1;
-        while (j < streamText.length && depth > 0) {
-          if (streamText[j] === '\\') {
-            j += 2;
-            continue;
-          }
-          if (streamText[j] === '(') depth++;
-          else if (streamText[j] === ')') depth--;
-          j++;
-        }
-        const unescaped = unescapePdfLiteral(streamText.slice(i + 1, j - 1));
-        if (currentFont) {
-          let hex = '';
-          for (let k = 0; k < unescaped.length; k++) {
-            hex += (unescaped.charCodeAt(k) & 0xff).toString(16).toUpperCase().padStart(2, '0');
-          }
-          chunks.push(decodeHexWithFont(hex, currentFont));
-        } else {
-          chunks.push(unescaped);
-        }
-        i = j;
-        continue;
-      }
-      if (ch === '/') {
-        const slice = streamText.slice(i);
-        const tfMatch =
-          /^\/([^\s/<>[\]()]+)\s+[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s+Tf\b/.exec(slice);
-        if (tfMatch) {
-          currentFont = fontNameToCMap.get(tfMatch[1]) ?? null;
-          i += tfMatch[0].length;
-          continue;
-        }
-        const doMatch = /^\/([^\s/<>[\]()]+)\s+Do\b/.exec(slice);
-        if (doMatch) {
-          const xobjNum = xobjMap.get(doMatch[1]);
-          if (xobjNum && !visited.has(xobjNum)) {
-            visited.add(xobjNum);
-            try {
-              const xBody = objects.get(xobjNum)?.body ?? '';
-              const { fontNameToCMap: xFonts, xobjMap: xObjs } = resolveResourceMaps(
-                xBody,
-                fontNameToCMap,
-                xobjMap,
-              );
-              chunks.push(extractFromStream(decodeStream(xobjNum), xFonts, xObjs, visited));
-            } finally {
-              visited.delete(xobjNum);
-            }
-          }
-          i += doMatch[0].length;
-          continue;
-        }
-      }
-      if (ch === 'T' && streamText[i + 1] === '*') {
-        chunks.push(' ');
-        i += 2;
-        continue;
-      }
-      i++;
+  const decodeHex = (rawHex: string, font: FontCMap | null): string => {
+    const clean = rawHex.replace(/\s+/g, '').toUpperCase();
+    if (!clean) return '';
+    if (!font) throw new Error('Hex text string encountered without /ToUnicode font CMap');
+    const hex = clean.length % 2 === 1 ? `${clean}0` : clean;
+    let out = '';
+    for (let i = 0; i < hex.length;) {
+      const len = font.codeLengths.find(
+        (l) => i + l <= hex.length && font.map.has(hex.slice(i, i + l)),
+      );
+      out += len ? font.map.get(hex.slice(i, i + len))! : '';
+      i += len ?? font.codeLengths.find((l) => i + l <= hex.length) ?? 2;
     }
-    return chunks.join('');
+    return out;
   };
-
+  const escMap: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' };
+  const unescapeLit = (raw: string) =>
+    raw.replace(/\\(\r\n|\r|\n|[nrtbf\\()]|[0-7]{1,3})/g, (_, e: string) =>
+      /^\r|\n$/.test(e)
+        ? ''
+        : (escMap[e] ?? (/^[0-7]/.test(e) ? String.fromCharCode(parseInt(e, 8) & 0xff) : e)),
+    );
+  const tokRe =
+    /\/([^\s/<>[\]()]+)\s+(?:[-+]?(?:\d+\.?\d*|\.\d+)\s+(Tf)|(Do))\b|<([0-9A-Fa-f\s]+)>|\(((?:\\.|[^\\()])*)\)|\b(BT|ET)\b|(T\*)/g;
+  const seen = new Set<number>();
+  const walk = (text: string, fonts: Map<string, FontCMap>, xobjs: Map<string, number>): string => {
+    let font: FontCMap | null = null;
+    let inText = false;
+    const out: string[] = [];
+    for (const [, name, isTf, isDo, hex, lit, btEt, tStar] of text.matchAll(tokRe)) {
+      if (isTf) font = fonts.get(name) ?? null;
+      else if (isDo) {
+        const id = xobjs.get(name);
+        const xBody = id ? (objects.get(id)?.body ?? '') : '';
+        if (id && !seen.has(id) && /\/Subtype\s*\/Form\b/.test(xBody)) {
+          seen.add(id);
+          const c = resolveRes(xBody, fonts, xobjs);
+          out.push(walk(decodeStream(id), c.fonts, c.xobjs));
+          seen.delete(id);
+        }
+      } else if (btEt) inText = btEt === 'BT';
+      else if (inText && hex !== undefined) out.push(decodeHex(hex, font));
+      else if (inText && lit !== undefined) {
+        const s = unescapeLit(lit);
+        const h = [...s]
+          .map((c) => (c.charCodeAt(0) & 0xff).toString(16).padStart(2, '0'))
+          .join('');
+        out.push(font ? decodeHex(h, font) : s);
+      } else if (inText && tStar) out.push(' ');
+    }
+    return out.join('');
+  };
   const pages: string[] = [];
   for (const [, entry] of objects) {
     if (!/\/Type\s*\/Page\b(?!s)/.test(entry.body)) continue;
-    const pageBody = entry.body;
-    const { fontNameToCMap, xobjMap } = resolveResourceMaps(pageBody);
-
-    let streamText = '';
-    const singleContent = /\/Contents\s+(\d+)\s+\d+\s+R/.exec(pageBody);
-    const arrayContent = /\/Contents\s*\[([\s\S]*?)\]/.exec(pageBody);
-    if (singleContent) {
-      streamText = decodeStream(Number(singleContent[1]));
-    } else if (arrayContent) {
-      for (const ref of arrayContent[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
-        streamText += '\n' + decodeStream(Number(ref[1]));
-      }
-    }
-    pages.push(extractFromStream(streamText, fontNameToCMap, xobjMap).replace(/\s+/g, ' ').trim());
+    const { fonts, xobjs } = resolveRes(entry.body);
+    const cm = /\/Contents\s*(?:(\d+\s+\d+\s+R)|\[([\s\S]*?)\])/.exec(entry.body);
+    const refs = cm ? [...(cm[1] ?? cm[2]).matchAll(/(\d+)\s+\d+\s+R/g)] : [];
+    const stream = refs.map((r) => decodeStream(Number(r[1]))).join('\n');
+    pages.push(walk(stream, fonts, xobjs).replace(/\s+/g, ' ').trim());
   }
   return pages;
 }
@@ -2318,4 +2062,34 @@ test('PDF stream extractor preserves trailing 0x0A/0x0D bytes via direct and ind
     () => extractPdfPagesText(corruptPdf),
     'truncated Flate stream must throw instead of silently falling back',
   ).toThrow(/Failed to inflate FlateDecode stream/);
+
+  // Unsupported /Filter must fail closed.
+  const unsupportedFilterPdf = Buffer.from(
+    [
+      '%PDF-1.4',
+      '2 0 obj\n<< /Filter /ASCII85Decode /Length 4 >>\nstream\n~>!!\nendstream\nendobj',
+      '1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj',
+      '%%EOF',
+    ].join('\n'),
+    'latin1',
+  );
+  expect(
+    () => extractPdfPagesText(unsupportedFilterPdf),
+    'unsupported /Filter must throw instead of falling back to raw Latin-1',
+  ).toThrow(/Unsupported PDF stream filter/);
+
+  // Missing /Length must fail closed.
+  const missingLengthPdf = Buffer.from(
+    [
+      '%PDF-1.4',
+      '2 0 obj\n<< /Filter /FlateDecode >>\nstream\nabcd\nendstream\nendobj',
+      '1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj',
+      '%%EOF',
+    ].join('\n'),
+    'latin1',
+  );
+  expect(
+    () => extractPdfPagesText(missingLengthPdf),
+    'missing /Length must throw instead of scanning for endstream',
+  ).toThrow(/missing or invalid \/Length/);
 });
