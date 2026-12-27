@@ -2772,7 +2772,7 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
   // regardless of how the top-level checkout configures brandAssets.logo.
   const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-invert-'));
   try {
-    stageFixtureSite(fixture);
+    const { publicDir } = stageFixtureSite(fixture);
     const fixtureIdentity = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
     const withFixtureLogo = (logo) => ({
       ...fixtureIdentity,
@@ -2780,7 +2780,7 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
     });
     writeOwnedFile(
       fixture,
-      join(fixture, 'public/brand/logo.svg'),
+      join(publicDir, 'brand/logo.svg'),
       '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>\n',
     );
     const buildFixture = (siteData) => {
@@ -3813,6 +3813,7 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
         imports: {
           '#lib/*': './src/lib/*',
           '#site-data': { default: './src/site-data.json' },
+          '#manifest': './package.json',
           '#astro-pkg': 'astro/package.json',
           '#cond-dep': { node: 'astro/package.json', default: './src/lib/banner.mjs' },
           '#array-dep': ['astro/package.json', './src/lib/banner.mjs'],
@@ -3854,6 +3855,7 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
       imports: {
         '#lib/*': './src/lib/*',
         '#site-data': { default: './src/site-data.json' },
+        '#manifest': './package.json',
         '#astro-pkg': 'astro/package.json',
         '#cond-dep': { node: 'astro/package.json', default: './src/lib/banner.mjs' },
         '#array-dep': ['astro/package.json', './src/lib/banner.mjs'],
@@ -3871,6 +3873,10 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
       spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd, encoding: 'utf8' });
     for (const [code, expected] of [
       ["import { label } from '#lib/banner.mjs'; console.log(label);", 'synthetic-alias-ok'],
+      [
+        "import pkg from '#manifest' with { type: 'json' }; console.log(pkg.name + '@' + pkg.version);",
+        'derived-synthetic@1.2.3',
+      ],
       ["import pkg from '#astro-pkg' with { type: 'json' }; console.log(pkg.name);", 'astro'],
       ["import pkg from '#cond-dep' with { type: 'json' }; console.log(pkg.name);", 'astro'],
       ["import pkg from '#array-dep' with { type: 'json' }; console.log(pkg.name);", 'astro'],
@@ -3895,6 +3901,17 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
       assert.equal(stagedRes.stdout.trim(), expected);
       assert.equal(stagedRes.stdout.trim(), realRes.stdout.trim());
     }
+    // `#manifest` resolves to the sanitized staged `package.json` without leaking non-test fields.
+    const stagedManifestRes = runNode(
+      stagedTemplate,
+      "import pkg from '#manifest' with { type: 'json' }; console.log(JSON.stringify({ name: pkg.name, scripts: pkg.scripts ?? null, dependencies: pkg.dependencies ?? null }));",
+    );
+    assert.equal(stagedManifestRes.status, 0, stagedManifestRes.stderr);
+    assert.deepEqual(JSON.parse(stagedManifestRes.stdout.trim()), {
+      name: 'derived-synthetic',
+      scripts: null,
+      dependencies: null,
+    });
     // Unstaged earlier condition must not silently fall through to `default` in the staged tree.
     const condUnsafeRes = runNode(
       stagedTemplate,
@@ -3977,6 +3994,15 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
       join(tempRepo, 'config/settings.json'),
       JSON.stringify({ trailingSlash: 'never' }),
     );
+    writeFileSync(join(tempRepo, 'config/brand.json'), JSON.stringify({ compressHTML: true }));
+    writeFileSync(
+      join(tempRepo, 'config/brand.mjs'),
+      "import brand from './brand.json' with { type: 'json' };\nexport const brandCompressHtml = brand.compressHTML;\n",
+    );
+    writeFileSync(
+      join(tempRepo, 'scripts/config-bridge.mjs'),
+      "export { brandCompressHtml } from '../config/brand.mjs';\n",
+    );
     writeFileSync(
       join(tempRepo, 'config/nested-helper.mjs'),
       "import settings from './settings.json' with { type: 'json' };\nexport const trailingSlashMode = settings.trailingSlash;\n",
@@ -3993,9 +4019,9 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
     writeOwnedFile(
       tempRepo,
       join(tempRepo, 'astro.config.mjs'),
-      `import { trailingSlashMode } from './root-helper.mjs';\n${configSource.replace(
+      `import { trailingSlashMode } from './root-helper.mjs';\nimport { brandCompressHtml } from './scripts/config-bridge.mjs';\n${configSource.replace(
         "trailingSlash: 'never'",
-        'trailingSlash: trailingSlashMode',
+        'trailingSlash: trailingSlashMode,\n  compressHTML: brandCompressHtml',
       )}`,
     );
 
@@ -4018,6 +4044,9 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
       assert.ok(existsSync(join(staged, 'root-helper.mjs')));
       assert.ok(existsSync(join(staged, 'config/nested-helper.mjs')));
       assert.ok(existsSync(join(staged, 'config/settings.json')));
+      assert.ok(existsSync(join(staged, 'scripts/config-bridge.mjs')));
+      assert.ok(existsSync(join(staged, 'config/brand.mjs')));
+      assert.ok(existsSync(join(staged, 'config/brand.json')));
       assert.ok(!existsSync(join(staged, '.env.local')));
       assert.ok(!existsSync(join(staged, 'linked-helper.mjs')));
       const syncRes = runSync(staged);
@@ -4025,11 +4054,16 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
       assert.equal(syncRes.status, 0, `${syncRes.stdout}\n${syncRes.stderr}`);
     }
 
-    // Negative check: symlinked local helper is never staged, so staged `astro sync` fails closed.
+    // Negative check: symlinked local helper (including transitively via scripts/) is never staged,
+    // so staged `astro sync` fails closed.
+    writeFileSync(
+      join(tempRepo, 'scripts/unsafe-bridge.mjs'),
+      "export { leaked } from '../linked-helper.mjs';\n",
+    );
     writeOwnedFile(
       tempRepo,
       join(tempRepo, 'astro.config.mjs'),
-      `import { leaked } from './linked-helper.mjs';\nvoid leaked;\n${configSource}`,
+      `import { leaked } from './scripts/unsafe-bridge.mjs';\nvoid leaked;\n${configSource}`,
     );
     const unsafeStaged = writeTemplateSite(tempRepo);
     assert.ok(!existsSync(join(unsafeStaged, 'linked-helper.mjs')));
@@ -4038,7 +4072,7 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
     assert.notEqual(
       unsafeSync.status,
       0,
-      'symlinked config helper must not resolve in staged root',
+      'symlinked config helper imported via scripts/ must not resolve in staged root',
     );
   } finally {
     rmSync(tempRepo, { recursive: true, force: true });
@@ -4257,6 +4291,60 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
     assert.equal(readFileSync(join(ownerPublicDir, 'root-public-probe.txt'), 'utf8'), probeBytes);
     assert.equal(readFileSync(distSentinelPath, 'utf8'), distSentinelBytes);
     assert.equal(readFileSync(wranglerSentinelPath, 'utf8'), wranglerSentinelBytes);
+
+    // 1b. Keeping BOTH default `public/` AND custom in-root `publicDir: './owner-public'` stages
+    // and emits `./owner-public` in both template and derived builds (ignoring unused `public/`),
+    // and `stageFixtureSite` returns the configured private public directory so Node/UI logo
+    // fixtures target `./owner-public` consistently without mutating source assets.
+    mkdirSync(join(tempRepo, 'public'), { recursive: true });
+    writeFileSync(join(tempRepo, 'public/unused-default-public.txt'), 'unused-default-public\n');
+    const bothPublicRun = runBuildTest();
+    assert.ifError(bothPublicRun.error);
+    assert.equal(bothPublicRun.status, 0, `${bothPublicRun.stdout}\n${bothPublicRun.stderr}`);
+    for (const buildRoot of [templateRoot, derivedRoot]) {
+      assert.equal(
+        readFileSync(join(tempRepo, buildRoot, 'dist/client/root-public-probe.txt'), 'utf8'),
+        probeBytes,
+      );
+      assert.ok(!existsSync(join(tempRepo, buildRoot, 'dist/client/unused-default-public.txt')));
+    }
+    const logoFixture = mkdtempSync(join(tmpdir(), 'astro-custom-public-logo-'));
+    try {
+      const { publicDir: fixturePublicDir } = stageFixtureSite(logoFixture, tempRepo);
+      assert.equal(fixturePublicDir, join(logoFixture, 'owner-public'));
+      const fixtureLogoSvg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><title>custom-public-logo</title></svg>\n';
+      writeOwnedFile(logoFixture, join(fixturePublicDir, 'brand/logo.svg'), fixtureLogoSvg);
+      const fixtureIdentity = JSON.parse(
+        readFileSync(join(logoFixture, 'src/site-data.json'), 'utf8'),
+      );
+      writeOwnedFile(
+        logoFixture,
+        join(logoFixture, 'src/site-data.json'),
+        JSON.stringify(
+          {
+            ...fixtureIdentity,
+            brandAssets: {
+              ...fixtureIdentity.brandAssets,
+              logo: { status: 'ready', horizontal: '/brand/logo.svg', width: 160, height: 40 },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      const logoBuild = runAstroBuild(logoFixture);
+      assert.ifError(logoBuild.error);
+      assert.equal(logoBuild.status, 0, `${logoBuild.stdout}\n${logoBuild.stderr}`);
+      assert.equal(
+        readFileSync(join(logoFixture, 'dist/client/brand/logo.svg'), 'utf8'),
+        fixtureLogoSvg,
+      );
+      assert.ok(!existsSync(join(logoFixture, 'dist/client/unused-default-public.txt')));
+      assert.ok(!existsSync(join(ownerPublicDir, 'brand/logo.svg')));
+    } finally {
+      rmSync(logoFixture, { recursive: true, force: true });
+    }
 
     // 2. Custom harmless in-root `vite.publicDir: './owner-vite-public'` is resolved, safely
     // staged, and emitted into BOTH template and derived client outputs with matching bytes.

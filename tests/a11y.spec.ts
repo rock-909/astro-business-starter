@@ -1,12 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Locator } from '@playwright/test';
 import { test, expect, type Page, type Site } from './site-test';
 import { axeViolations, violatedRules } from './axe';
 import { installColorProbe, measureContrast } from './color-contrast';
-import { astroBuildFlags } from './derived-site.mjs';
+import { astroBuildFlags, stageFixtureSite } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
@@ -1174,21 +1174,7 @@ async function withIsolatedCookieCopyBuild(
   const tempRoot = mkdtempSync(join(tmpdir(), 'astro-cookie-copy-fixture-'));
   let harness: Awaited<ReturnType<typeof startHarness>> | null = null;
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-    ]) {
-      cpSync(resolve('.', name), join(tempRoot, name), { recursive: true });
-    }
-    writeFileSync(
-      join(tempRoot, 'package.json'),
-      JSON.stringify({ type: 'module', private: true }),
-    );
-    symlinkSync(resolve('.', 'node_modules'), join(tempRoot, 'node_modules'), 'dir');
+    stageFixtureSite(tempRoot);
 
     const cookieByLocale: Record<
       string,

@@ -4615,8 +4615,8 @@ async function withBuiltLogoFixture(
   const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-fixture-'));
   let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
   try {
-    stageFixtureSite(fixture);
-    writeOwnedFile(fixture, join(fixture, 'public/brand/logo.svg'), options.svg);
+    const { publicDir } = stageFixtureSite(fixture);
+    writeOwnedFile(fixture, join(publicDir, 'brand/logo.svg'), options.svg);
     const identity = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
     writeOwnedFile(
       fixture,
@@ -7294,7 +7294,7 @@ async function withBuiltHeaderFixture(
   const fixture = mkdtempSync(join(tmpdir(), `${options.prefix}-`));
   let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
   try {
-    stageFixtureSite(fixture);
+    const { publicDir } = stageFixtureSite(fixture);
     const baseSite = await loadSite(fixture);
     const keptLocale = baseSite.defaultLocale;
     const keptLocaleMeta = baseSite.localeTable[keptLocale];
@@ -7317,11 +7317,7 @@ async function withBuiltHeaderFixture(
       };
     }
     if (options.logo) {
-      writeOwnedFile(
-        fixture,
-        join(fixture, 'public/brand', options.logo.filename),
-        options.logo.svg,
-      );
+      writeOwnedFile(fixture, join(publicDir, 'brand', options.logo.filename), options.logo.svg);
       nextIdentity.brandAssets = {
         ...identity.brandAssets,
         logo: {

@@ -39,7 +39,6 @@ export const templateRoot = `${testBuildDir}/template`;
 export const derivedRoot = `${testBuildDir}/derived-site`;
 
 const coreStagedEntries = ['src', 'scripts', 'astro.config.mjs', 'wrangler.jsonc', 'tsconfig.json'];
-const stagedEntries = [...coreStagedEntries, 'public'];
 
 const isPrivateEntry = (source) => {
   const name = basename(source);
@@ -138,7 +137,7 @@ const resolveSafePublicFileSymlink = (source, repoPublic, realPublicRoot) => {
 };
 
 const stagedImportRoots = new Set(['src', 'public', 'scripts']);
-const stagedEntriesSet = new Set(stagedEntries);
+const coreStagedEntriesSet = new Set(coreStagedEntries);
 const excludedConfigImportRoots = new Set([
   testBuildDir,
   'node_modules',
@@ -176,9 +175,9 @@ const ensureWritableOwnedTree = (entryPath) => {
   if (stat.isFile() && (stat.mode & 0o600) !== 0o600) chmodSync(entryPath, stat.mode | 0o600);
 };
 
-const isSafeStagedRelativeTarget = (value, { allowPackageJson = false } = {}) => {
+const isSafeStagedRelativeTarget = (value) => {
   if (typeof value !== 'string' || !value.startsWith('./') || value.includes('\\')) return false;
-  if (allowPackageJson && value === './package.json') return true;
+  if (value === './package.json') return true;
   const segments = value.slice(2).split('/');
   return (
     segments.length >= 2 &&
@@ -247,8 +246,7 @@ const isSafeImportValue = (value) => {
 
 const isSafeExportValue = (value) => {
   if (value === null) return true;
-  if (typeof value === 'string')
-    return isSafeStagedRelativeTarget(value, { allowPackageJson: true });
+  if (typeof value === 'string') return isSafeStagedRelativeTarget(value);
   if (Array.isArray(value))
     return value.length > 0 && value.every((item) => isSafeExportValue(item));
   if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
@@ -390,7 +388,6 @@ const resolveSafeLocalConfigImport = (repoRoot, fromFile, specifier) => {
     const segments = relPath.split(sep);
     if (
       segments.length === 0 ||
-      stagedEntriesSet.has(segments[0]) ||
       excludedConfigImportRoots.has(segments[0]) ||
       segments.some((segment) => isPrivateEntry(segment))
     )
@@ -416,7 +413,12 @@ const resolveSafeLocalConfigImport = (repoRoot, fromFile, specifier) => {
         break;
       }
     }
-    if (safeFile) return { candidate, relPath };
+    if (safeFile)
+      return {
+        candidate,
+        relPath,
+        alreadyStaged: coreStagedEntriesSet.has(segments[0]),
+      };
   }
   return null;
 };
@@ -426,16 +428,22 @@ const stageAstroConfigImports = (repo, root) => {
   const configFile = resolve(repoRoot, 'astro.config.mjs');
   const queue = [configFile];
   const visited = new Set([configFile]);
+  const copied = new Set();
   while (queue.length > 0) {
     const currentFile = queue.shift();
     if (!currentFile || !jsConfigExtensions.has(extname(currentFile))) continue;
     const text = readFileSync(currentFile, 'utf8');
     for (const specifier of extractRelativeSpecifiers(currentFile, text)) {
       const resolved = resolveSafeLocalConfigImport(repoRoot, currentFile, specifier);
-      if (!resolved || visited.has(resolved.candidate)) continue;
-      visited.add(resolved.candidate);
-      writeOwnedFile(root, join(root, resolved.relPath), readFileSync(resolved.candidate));
-      queue.push(resolved.candidate);
+      if (!resolved) continue;
+      if (!resolved.alreadyStaged && !copied.has(resolved.relPath)) {
+        copied.add(resolved.relPath);
+        writeOwnedFile(root, join(root, resolved.relPath), readFileSync(resolved.candidate));
+      }
+      if (!visited.has(resolved.candidate)) {
+        visited.add(resolved.candidate);
+        queue.push(resolved.candidate);
+      }
     }
   }
 };
@@ -807,13 +815,17 @@ export function writeTemplateSite(repo = '.') {
 
 /**
  * Stages an isolated writable copy of a repository into a temporary fixture root using the
- * same allowlist and symlink-safe public staging rules as `writeTemplateSite`.
+ * same allowlist and symlink-safe public staging rules as `writeTemplateSite`, returning the
+ * staged root and its resolved private public directory.
  * @param {string} targetRoot
  * @param {string} [repo='.']
- * @returns {string}
+ * @returns {{ root: string; publicDir: string }}
  */
 export function stageFixtureSite(targetRoot, repo = '.') {
-  return stageSite(repo, targetRoot, { assertTestBuildDir: false });
+  const { root, effectivePublicDirRel } = stageSiteWithMeta(repo, targetRoot, {
+    assertTestBuildDir: false,
+  });
+  return { root, publicDir: join(root, effectivePublicDirRel) };
 }
 
 const createIdentity = (keptLocales) => ({
