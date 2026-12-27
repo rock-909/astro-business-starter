@@ -1,4 +1,6 @@
-import { resolve } from 'node:path';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { experimental_AstroContainer as AstroContainer } from 'astro/container';
 import { getViteConfig } from 'astro/config';
@@ -6,6 +8,7 @@ import { createServer } from 'vite';
 import { test, expect, type Page, type Site } from './site-test';
 
 type Locale = Site['locales'][number];
+type PageKey = Site['pages'][number]['key'];
 type ThemeChoice = 'dark' | 'light';
 
 const SYNTHETIC_GA_ID = 'G-E2ETEST000';
@@ -77,6 +80,76 @@ async function renderStaticContentProbe(
   })();
 
   renderedProbeCache.set(cacheKey, task);
+  return task;
+}
+
+const renderedIsolatedContactCache = new Map<string, Promise<string>>();
+
+async function renderIsolatedContactMain(
+  siteRoot: string,
+  locale: Locale,
+  contactPageKey: PageKey,
+  mutateSiteData: (data: Record<string, unknown>) => void,
+  cacheSuffix: string,
+): Promise<string> {
+  const absoluteRoot = resolve(siteRoot);
+  const cacheKey = `${absoluteRoot}::${locale}::${contactPageKey}::${cacheSuffix}`;
+  const cached = renderedIsolatedContactCache.get(cacheKey);
+  if (cached) return cached;
+
+  const task = (async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'astro-print-contact-'));
+    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    try {
+      cpSync(resolve(absoluteRoot, 'src'), join(tempDir, 'src'), { recursive: true });
+      writeFileSync(
+        join(tempDir, 'package.json'),
+        JSON.stringify({ type: 'module', private: true }),
+      );
+      symlinkSync(resolve('node_modules'), join(tempDir, 'node_modules'), 'dir');
+
+      const siteDataPath = join(tempDir, 'src/site-data.json');
+      const siteData = JSON.parse(readFileSync(siteDataPath, 'utf8')) as Record<string, unknown>;
+      mutateSiteData(siteData);
+      writeFileSync(siteDataPath, JSON.stringify(siteData, null, 2));
+
+      const config = await getViteConfig(
+        {
+          root: tempDir,
+          cacheDir: join(tempDir, '.vite'),
+          logLevel: 'silent',
+          server: { middlewareMode: true, hmr: false },
+        },
+        {
+          root: tempDir,
+          adapter: undefined,
+          output: 'static',
+          configFile: false,
+        },
+      )({ mode: 'production', command: 'serve' });
+      server = await createServer(config);
+      const mod = (await server.ssrLoadModule('/src/pages/[...path].astro')) as unknown as {
+        default: Parameters<Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']>[0];
+      };
+      const container = await AstroContainer.create();
+      const html = await container.renderToString(mod.default, {
+        props: {
+          locale,
+          page: contactPageKey,
+        },
+      });
+      const mainMatch = /<main\b[^>]*>[\s\S]*?<\/main>/.exec(html);
+      if (!mainMatch) {
+        throw new Error(`Isolated contact render did not produce <main> for ${cacheSuffix}`);
+      }
+      return mainMatch[0];
+    } finally {
+      if (server) await server.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  })();
+
+  renderedIsolatedContactCache.set(cacheKey, task);
   return task;
 }
 
@@ -1464,16 +1537,18 @@ test('fixture-owned inquiry draft notice stays hidden while privacy notice links
   }
 });
 
-test('fixture-owned country-only and phone-only contact print channels assert positive PDF text before privacy negatives', async ({
+test('isolated country-only and phone-only site configs render real contact print channels and pass positive A4 PDF checks', async ({
   page,
   site,
+  siteRoot,
 }) => {
-  const locale = site.locales[0] as Locale;
   const contactPage = site.pages.find((entry) => (entry.kind as string) === 'contact');
-  const targetPath = site.pathFor(locale, pickPrintablePageKey(site));
-  const canonicalContactUrl = contactPage
-    ? site.canonical(locale, contactPage.key)
-    : new URL(site.pathFor(locale, site.pages[0].key), site.site.baseUrl).href;
+  test.skip(!contactPage, 'Site has no contact page');
+  if (!contactPage) return;
+
+  const locale = site.locales[0] as Locale;
+  const contactPath = site.pathFor(locale, contactPage.key);
+  const canonicalContactUrl = site.canonical(locale, contactPage.key);
 
   const syntheticLeakStrings = [
     'SYNTH_BUYER_NAME',
@@ -1489,69 +1564,57 @@ test('fixture-owned country-only and phone-only contact print channels assert po
   const scenarios = [
     {
       name: 'country-only',
-      probePath: '/__print-contact-country-only-probe',
-      heading: 'Country Only Contact Fixture',
-      contactMethodsHtml:
-        '<section class="contact-methods"><h2>Direct</h2><address>SynthCountryOnly</address></section>',
-      includePrintUrl: true,
-      privacyText: 'SYNTH_COUNTRY_PRIVACY_NOTICE',
-      requiredPdfTokens: [
-        'CountryOnlyContactFixture',
-        'SynthCountryOnly',
-        normalizePdfText(canonicalContactUrl),
-        'SYNTH_COUNTRY_PRIVACY_NOTICE',
-      ],
+      probePath: '/__print-contact-country-only-real',
+      expectPrintUrl: true,
+      mutateSiteData: (data: Record<string, unknown>) => {
+        data.contact = {};
+        const existingCompany =
+          data.company && typeof data.company === 'object'
+            ? { ...(data.company as Record<string, unknown>) }
+            : {};
+        data.company = {
+          ...existingCompany,
+          location: { country: 'SynthCountryOnly' },
+        };
+      },
+      requiredPdfTokens: ['SynthCountryOnly', normalizePdfText(canonicalContactUrl)],
       forbiddenExtraTokens: [] as string[],
     },
     {
       name: 'phone-only',
-      probePath: '/__print-contact-phone-only-probe',
-      heading: 'Phone Only Contact Fixture',
-      contactMethodsHtml:
-        '<section class="contact-methods"><h2>Direct</h2><a class="text-link" href="tel:+1-555-0199">+1-555-0199</a></section>',
-      includePrintUrl: false,
-      privacyText: 'SYNTH_PHONE_PRIVACY_NOTICE',
-      requiredPdfTokens: ['PhoneOnlyContactFixture', '+1-555-0199', 'SYNTH_PHONE_PRIVACY_NOTICE'],
+      probePath: '/__print-contact-phone-only-real',
+      expectPrintUrl: false,
+      mutateSiteData: (data: Record<string, unknown>) => {
+        data.contact = { phone: '+1-555-0199' };
+        if (data.company && typeof data.company === 'object') {
+          const company = { ...(data.company as Record<string, unknown>) };
+          delete company.location;
+          data.company = company;
+        }
+      },
+      requiredPdfTokens: ['+1-555-0199'],
       forbiddenExtraTokens: [normalizePdfText(canonicalContactUrl)],
     },
   ] as const;
 
   for (const scenario of scenarios) {
+    const renderedMain = await renderIsolatedContactMain(
+      siteRoot,
+      locale,
+      contactPage.key,
+      scenario.mutateSiteData,
+      scenario.name,
+    );
+
     await page.route(`**${scenario.probePath}*`, async (route) => {
       const baseResponse = await route.fetch({
-        url: new URL(targetPath, route.request().url()).href,
+        url: new URL(contactPath, route.request().url()).href,
       });
       const baseHtml = await baseResponse.text();
-      const printUrlHtml = scenario.includePrintUrl
-        ? `<p class="contact-print-url"><a class="text-link" href="${canonicalContactUrl}">${canonicalContactUrl}</a></p>`
-        : '';
-      const probeMain = [
-        '<main id="main-content" tabindex="-1">',
-        '<div class="page-narrow page-split">',
-        '<div class="page-main">',
-        `<header class="page-header"><h1>${scenario.heading}</h1></header>`,
-        scenario.contactMethodsHtml,
-        printUrlHtml,
-        '</div>',
-        '<div class="page-aside">',
-        '<section class="inquiry" id="inquiry" aria-label="Contact form">',
-        '<form data-inquiry-form novalidate>',
-        '<div class="field"><label for="fullName">Name</label><input id="fullName" value="SYNTH_BUYER_NAME" /><p class="field-error" id="fullName-error">SYNTH_FIELD_ERR</p></div>',
-        '<div class="field"><label for="email">Email</label><input id="email" value="synth.buyer@example.invalid" /></div>',
-        '<div class="field"><label for="message">Message</label><textarea id="message">SYNTH_MESSAGE_BODY</textarea></div>',
-        '<div class="form-status" data-form-status data-state="error">Error: SYNTH_FORM_ERR</div>',
-        '<div class="submit-actions"><button type="submit" class="button">Send</button></div>',
-        `<p class="privacy-notice">${scenario.privacyText}</p>`,
-        '</form>',
-        '</section>',
-        '</div>',
-        '</div>',
-        '</main>',
-      ].join('');
       await route.fulfill({
         status: 200,
         contentType: 'text/html; charset=utf-8',
-        body: baseHtml.replace(/<main\b[^>]*>[\s\S]*?<\/main>/, probeMain),
+        body: baseHtml.replace(/<main\b[^>]*>[\s\S]*?<\/main>/, renderedMain),
       });
     });
 
@@ -1561,9 +1624,20 @@ test('fixture-owned country-only and phone-only contact print channels assert po
     );
     expect(response?.status(), scenario.name).toBe(200);
 
-    // Screen preconditions: .contact-methods visible; .contact-print-url hidden on screen if present.
+    const contactHeading = (await page.locator('main h1').textContent())?.trim() ?? '';
+    expect(contactHeading.length, `${scenario.name} non-empty heading`).toBeGreaterThan(0);
+    const privacyNoticeText = (await page.locator('.privacy-notice').textContent())?.trim() ?? '';
+    expect(privacyNoticeText.length, `${scenario.name} non-empty privacy notice`).toBeGreaterThan(
+      0,
+    );
+
+    // Screen preconditions: real rendered .contact-methods visible; .contact-print-url hidden on screen when rendered.
     await expect(page.locator('.contact-methods')).toBeVisible();
-    if (scenario.includePrintUrl) {
+    if (scenario.expectPrintUrl) {
+      expect(
+        await page.locator('.contact-print-url').count(),
+        `${scenario.name} renders .contact-print-url`,
+      ).toBe(1);
       const printUrlScreen = await page.locator('.contact-print-url').evaluate((el) => ({
         display: getComputedStyle(el).display,
         width: el.getBoundingClientRect().width,
@@ -1579,10 +1653,27 @@ test('fixture-owned country-only and phone-only contact print channels assert po
       ).toBe(0);
     }
 
-    // Print media assertions.
+    // Populate real rendered form controls with synthetic buyer values and error probes.
+    await page.fill('#fullName', 'SYNTH_BUYER_NAME');
+    await page.fill('#email', 'synth.buyer@example.invalid');
+    await page.fill('#message', 'SYNTH_MESSAGE_BODY');
+    await page.evaluate(() => {
+      const fieldError = document.querySelector<HTMLElement>('#fullName-error');
+      if (fieldError) {
+        fieldError.textContent = 'SYNTH_FIELD_ERR';
+        fieldError.hidden = false;
+      }
+      const status = document.querySelector<HTMLElement>('[data-form-status]');
+      if (status) {
+        status.dataset.state = 'error';
+        status.textContent = 'Error: SYNTH_FORM_ERR';
+      }
+    });
+
+    // Print media assertions against the real rendered [...path].astro output.
     await page.emulateMedia({ media: 'print', colorScheme: 'light' });
     await expect(page.locator('.contact-methods')).toBeVisible();
-    if (scenario.includePrintUrl) {
+    if (scenario.expectPrintUrl) {
       await expect(page.locator('.contact-print-url')).toBeVisible();
       await expect(page.locator('.contact-print-url a')).toHaveAttribute(
         'href',
@@ -1595,10 +1686,16 @@ test('fixture-owned country-only and phone-only contact print channels assert po
       ).toBe(0);
     }
 
-    // Real A4 PDF: positive known-visible decode assertions MUST run before privacy negatives.
+    // Real A4 PDF: positive non-empty decoder & visible body assertions MUST run before privacy negatives.
     const pdf = await page.pdf({ format: 'A4', printBackground: false });
     const pdfText = normalizePdfText(extractPdfPagesText(pdf).join('\n'));
     expect(pdfText.length, `${scenario.name} PDF decoded text non-empty`).toBeGreaterThan(0);
+    expect(pdfText, `${scenario.name} PDF preserves heading`).toContain(
+      normalizePdfText(contactHeading),
+    );
+    expect(pdfText, `${scenario.name} PDF preserves privacy notice`).toContain(
+      normalizePdfText(privacyNoticeText),
+    );
     for (const required of scenario.requiredPdfTokens) {
       expect(pdfText, `${scenario.name} PDF preserves ${required}`).toContain(required);
     }
