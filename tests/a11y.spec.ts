@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import type { Locator } from '@playwright/test';
 import { test, expect, type Page, type Site } from './site-test';
 import { axeViolations, violatedRules } from './axe';
+import { installColorProbe, measureContrast } from './color-contrast';
 import { startHarness } from './harness.mjs';
 import { testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
@@ -234,6 +235,243 @@ test('inquiry form toggles aria-describedby and clears error text on recovery', 
   }
 });
 
+test('inquiry form keeps #submit-helper and #draft-error live regions mounted in the accessibility tree', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const controllableWidgetScript = `window.turnstile={render(el,options){window.__turnstileOptions=options;el.style.display='block';el.style.width='300px';options.callback('fixture-token');return 'fixture-widget';},reset(){}};`;
+  await page.route(
+    'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
+    (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: controllableWidgetScript,
+      }),
+  );
+
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('DOM.enable');
+  await cdp.send('Accessibility.enable');
+
+  const axLiveNode = async (selector: string) => {
+    const { root } = await cdp.send('DOM.getDocument', { depth: -1 });
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+    if (!nodeId) return null;
+    const { node } = await cdp.send('DOM.describeNode', { nodeId });
+    const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+    const axNode = nodes.find((entry) => entry.backendDOMNodeId === node.backendNodeId);
+    if (!axNode) return null;
+    const live = axNode.properties?.find((prop) => prop.name === 'live')?.value?.value;
+    return {
+      role: axNode.role?.value,
+      ignored: Boolean(axNode.ignored),
+      live: typeof live === 'string' ? live : null,
+    };
+  };
+
+  const liveRegionBox = (selector: string) =>
+    page.locator(selector).evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        hidden: (el as HTMLElement).hidden,
+        display: style.display,
+        marginTop: style.marginTop,
+        height: rect.height,
+      };
+    });
+
+  await page.goto(site.pathFor(site.locales[0], 'home'));
+  await rejectCookies(page, site);
+
+  for (const locale of site.locales) {
+    const f = site.messages(locale).inquiry.form;
+    await page.evaluate(() => sessionStorage.clear());
+    await page.goto(site.pathFor(locale, 'contact'));
+
+    const submit = page.locator('[data-submit]');
+    const submitHelper = page.locator('#submit-helper');
+
+    // No draft, Turnstile ready: #submit-helper is mounted in AX tree with collapsed spacing.
+    await expect(submit).toBeEnabled();
+    await expect(submit).not.toHaveAttribute('aria-describedby');
+    await expect(submitHelper).toHaveText('');
+    expect(await liveRegionBox('#submit-helper'), `${locale} empty submit-helper box`).toEqual({
+      hidden: false,
+      display: 'block',
+      marginTop: '0px',
+      height: 0,
+    });
+    expect(await axLiveNode('#submit-helper'), `${locale} empty submit-helper AX`).toEqual({
+      role: 'status',
+      ignored: false,
+      live: 'polite',
+    });
+
+    if (f.draft) {
+      await expect(page.locator('[data-draft-notice]')).toBeHidden();
+      const hiddenDraftAx = await axLiveNode('#draft-error');
+      expect(
+        hiddenDraftAx === null || hiddenDraftAx.ignored,
+        `${locale} #draft-error hidden while no draft exists`,
+      ).toBe(true);
+    }
+
+    // Populating #submit-helper attaches aria-describedby when helper copy is non-empty;
+    // an empty configured helper omits aria-describedby while keeping #submit-helper in AX.
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'expired-callback'
+      ]!(),
+    );
+    await expect(submit).toBeDisabled();
+    await expect(page.locator('[data-verification-status]')).toHaveText(f.turnstile.expired);
+    if (f.submitHelper.verificationExpired) {
+      await expect(submit).toHaveAttribute('aria-describedby', 'submit-helper');
+    } else {
+      await expect(submit).not.toHaveAttribute('aria-describedby');
+      expect(
+        await liveRegionBox('#submit-helper'),
+        `${locale} empty expired submit-helper box`,
+      ).toEqual({
+        hidden: false,
+        display: 'block',
+        marginTop: '0px',
+        height: 0,
+      });
+    }
+    await expect(submitHelper).toHaveText(f.submitHelper.verificationExpired);
+    expect(await axLiveNode('#submit-helper'), `${locale} expired submit-helper AX`).toEqual({
+      role: 'status',
+      ignored: false,
+      live: 'polite',
+    });
+
+    await page.evaluate(() =>
+      (
+        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+      ).__turnstileOptions.callback('fixture-token'),
+    );
+    await expect(submit).toBeEnabled();
+    await expect(submit).not.toHaveAttribute('aria-describedby');
+    await expect(submitHelper).toHaveText('');
+    expect(await axLiveNode('#submit-helper'), `${locale} cleared submit-helper AX`).toEqual({
+      role: 'status',
+      ignored: false,
+      live: 'polite',
+    });
+
+    // Pending submission keeps #submit-helper mounted and empty without stale aria-describedby.
+    await request.post(controlURL, { data: { delay: 800 } });
+    try {
+      await page.getByLabel(f.fullName, { exact: true }).fill('Clara Mendoza');
+      await page.getByLabel(f.email, { exact: true }).fill('clara.mendoza@northstar.test');
+      await page
+        .getByLabel(`${f.message} (${f.optional})`, { exact: true })
+        .fill('Checking pending live region state.');
+      await submit.click();
+
+      await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'true');
+      await expect(submit).not.toHaveAttribute('aria-describedby');
+      await expect(submitHelper).toHaveText('');
+      expect(await liveRegionBox('#submit-helper'), `${locale} pending submit-helper box`).toEqual({
+        hidden: false,
+        display: 'block',
+        marginTop: '0px',
+        height: 0,
+      });
+      expect(await axLiveNode('#submit-helper'), `${locale} pending submit-helper AX`).toEqual({
+        role: 'status',
+        ignored: false,
+        live: 'polite',
+      });
+      await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'false');
+    } finally {
+      await request.post(controlURL, { data: { delay: 0 } });
+    }
+
+    if (!f.draft) continue;
+
+    // Restored draft: #draft-error is mounted in AX tree BEFORE any discard failure.
+    await page.evaluate(() => {
+      sessionStorage.setItem(
+        'inquiry-draft',
+        JSON.stringify({
+          fullName: 'Clara Mendoza',
+          email: 'clara.mendoza@northstar.test',
+          message: 'Restored draft message.',
+        }),
+      );
+    });
+    await page.reload();
+
+    const notice = page.locator('[data-draft-notice]');
+    const draftError = page.locator('#draft-error');
+    const discard = page.locator('[data-draft-discard]');
+
+    await expect(notice).toBeVisible();
+    await expect(discard).not.toHaveAttribute('aria-describedby');
+    await expect(draftError).toHaveText('');
+    expect(await liveRegionBox('#draft-error'), `${locale} empty draft-error box`).toEqual({
+      hidden: false,
+      display: 'block',
+      marginTop: '0px',
+      height: 0,
+    });
+    expect(await axLiveNode('#draft-error'), `${locale} pre-error draft-error AX`).toEqual({
+      role: 'alert',
+      ignored: false,
+      live: 'assertive',
+    });
+
+    // Trigger discard failure: populates alert and attaches aria-describedby on discard button.
+    await page.evaluate(() => {
+      const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+      w.__origRemoveItem = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key: string) {
+        if (this === window.sessionStorage && key === 'inquiry-draft') {
+          throw new DOMException('Storage removal denied', 'SecurityError');
+        }
+        return w.__origRemoveItem!.call(this, key);
+      };
+    });
+    await discard.click();
+
+    await expect(draftError).toHaveText(
+      `${f.statusPrefix.error} ${f.draft.discardFailed ?? f.draft.discard}`,
+    );
+    await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
+    await expect(discard).toBeFocused();
+    expect(await axLiveNode('#draft-error'), `${locale} failed draft-error AX`).toEqual({
+      role: 'alert',
+      ignored: false,
+      live: 'assertive',
+    });
+
+    // Retry succeeds: notice hides, #draft-error leaves AX tree, aria-describedby clears.
+    await page.evaluate(() => {
+      const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+      if (w.__origRemoveItem) {
+        Storage.prototype.removeItem = w.__origRemoveItem;
+        delete w.__origRemoveItem;
+      }
+    });
+    await page.keyboard.press('Enter');
+
+    await expect(notice).toBeHidden();
+    await expect(draftError).toHaveText('');
+    await expect(discard).not.toHaveAttribute('aria-describedby');
+    const clearedDraftAx = await axLiveNode('#draft-error');
+    expect(
+      clearedDraftAx === null || clearedDraftAx.ignored,
+      `${locale} #draft-error hidden after discard succeeds`,
+    ).toBe(true);
+  }
+});
+
 // The check above is only worth something if it fails: a field that loses its label and
 // text that loses its contrast must both be reported.
 test('axe reports a field without a label and text without contrast', async ({ page, site }) => {
@@ -258,38 +496,11 @@ test('axe reports a field without a label and text without contrast', async ({ p
   expect(rules).toContain('color-contrast');
 });
 
-async function measureContrast(page: Page, fgColor: string, bgColor: string): Promise<number> {
-  return page.evaluate(
-    ([fg, bg]) => {
-      const toSrgb = (value: string): [number, number, number] => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 1;
-        canvas.height = 1;
-        const ctx = canvas.getContext('2d')!;
-        ctx.fillStyle = value;
-        ctx.fillRect(0, 0, 1, 1);
-        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
-        return [r, g, b];
-      };
-      const luminance = ([r, g, b]: [number, number, number]) => {
-        const [rl, gl, bl] = [r, g, b].map((c) => {
-          const s = c / 255;
-          return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-        });
-        return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
-      };
-      const l1 = luminance(toSrgb(fg));
-      const l2 = luminance(toSrgb(bg));
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-    },
-    [fgColor, bgColor],
-  );
-}
-
 for (const theme of themes) {
   test.describe(`control borders and non-text contrast, ${theme} theme`, () => {
     test.use({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
     test.beforeEach(async ({ page }) => {
+      await installColorProbe(page);
       await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
     });
 
