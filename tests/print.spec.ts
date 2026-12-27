@@ -1,3 +1,7 @@
+import { resolve } from 'node:path';
+import { experimental_AstroContainer as AstroContainer } from 'astro/container';
+import { getViteConfig } from 'astro/config';
+import { createServer } from 'vite';
 import { test, expect, type Page, type Site } from './site-test';
 
 type Locale = Site['locales'][number];
@@ -6,6 +10,69 @@ type ThemeChoice = 'dark' | 'light';
 const SYNTHETIC_GA_ID = 'G-E2ETEST000';
 const WHITE_RGB: readonly [number, number, number] = [255, 255, 255];
 const MIN_TEXT_CONTRAST = 4.5;
+
+const PRINT_PROBE_COLUMNS = Array.from({ length: 20 }, (_, index) => `Col${index + 1}`);
+const PRINT_PROBE_MARKDOWN = [
+  '## Scope and definitions',
+  '',
+  'Summary paragraph used to verify print layout behavior independently of site copy.',
+  '',
+  '## Data retention schedule',
+  '',
+  `| ${PRINT_PROBE_COLUMNS.join(' | ')} |`,
+  `| ${PRINT_PROBE_COLUMNS.map(() => '---').join(' | ')} |`,
+  `| ${PRINT_PROBE_COLUMNS.map((_, index) => `Value${index + 1}`).join(' | ')} |`,
+  '',
+  '## Contact and escalation',
+  '',
+  'Closing section so the table of contents renders multiple navigation entries.',
+].join('\n');
+
+const renderedProbeCache = new Map<string, Promise<string>>();
+
+async function renderStaticContentProbe(siteRoot: string, locale: Locale): Promise<string> {
+  const absoluteRoot = resolve(siteRoot);
+  const cacheKey = `${absoluteRoot}::${locale}`;
+  const cached = renderedProbeCache.get(cacheKey);
+  if (cached) return cached;
+
+  const task = (async () => {
+    const config = await getViteConfig(
+      {
+        root: absoluteRoot,
+        logLevel: 'silent',
+        server: { middlewareMode: true, hmr: false },
+      },
+      {
+        root: absoluteRoot,
+        adapter: undefined,
+        output: 'static',
+        configFile: false,
+      },
+    )({ mode: 'production', command: 'serve' });
+    const server = await createServer(config);
+    try {
+      const mod = (await server.ssrLoadModule(
+        '/src/components/content/StaticContent.astro',
+      )) as unknown as {
+        default: Parameters<Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']>[0];
+      };
+      const container = await AstroContainer.create();
+      return await container.renderToString(mod.default, {
+        props: {
+          content: PRINT_PROBE_MARKDOWN,
+          locale,
+          showToc: true,
+        },
+      });
+    } finally {
+      await server.close();
+    }
+  })();
+
+  renderedProbeCache.set(cacheKey, task);
+  return task;
+}
 
 declare global {
   interface Window {
@@ -128,6 +195,56 @@ test('print media enforces high contrast on white paper, hides interactive chrom
         await expect(page.locator(`[data-language-suggestion="${otherLocale}"]`)).toBeVisible();
       }
 
+      const hasHeaderNav =
+        site.pages.some(
+          (entry) => 'nav' in entry && entry.nav === 'main' && entry.key !== 'contact',
+        ) || site.navMenus.length > 0;
+      const requiredChromeSelectors = [
+        '[data-cookie-banner]',
+        '.theme-switcher',
+        '.skip-link',
+        '.header-right',
+        ...(hasHeaderNav ? ['.header-nav'] : []),
+        ...(otherLocale ? [`[data-language-suggestion="${otherLocale}"]`] : []),
+      ];
+      const conditionalChromeSelectors = [
+        ...(otherLocale ? [] : ['[data-language-suggestion]']),
+        '.experiment-strip',
+        '.mobile-menu',
+        '[data-open-consent-item]',
+      ];
+
+      // Precondition: every required chrome control exists and has positive screen geometry before print.
+      for (const selector of requiredChromeSelectors) {
+        const locator = page.locator(selector);
+        const count = await locator.count();
+        expect(count, `${targetPath} (${theme}) required screen ${selector} count`).toBeGreaterThan(
+          0,
+        );
+        for (let index = 0; index < count; index++) {
+          const metrics = await locator.nth(index).evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return {
+              display: getComputedStyle(element).display,
+              width: rect.width,
+              height: rect.height,
+            };
+          });
+          expect(
+            metrics.display,
+            `${targetPath} (${theme}) screen ${selector}[${index}] display`,
+          ).not.toBe('none');
+          expect(
+            metrics.width,
+            `${targetPath} (${theme}) screen ${selector}[${index}] width`,
+          ).toBeGreaterThan(0);
+          expect(
+            metrics.height,
+            `${targetPath} (${theme}) screen ${selector}[${index}] height`,
+          ).toBeGreaterThan(0);
+        }
+      }
+
       // Switch to print media and verify print contract.
       await page.emulateMedia({ media: 'print', colorScheme: theme });
 
@@ -207,17 +324,28 @@ test('print media enforces high contrast on white paper, hides interactive chrom
       expect(pendingBannerDisplay, `${targetPath} (${theme}) pending cookie banner`).toBe('none');
 
       // 4. Interactive / preference / chrome UI hidden in print.
-      for (const selector of [
-        '[data-cookie-banner]',
-        '[data-language-suggestion]',
-        '.theme-switcher',
-        '.skip-link',
-        '.experiment-strip',
-        '.mobile-menu',
-        '.header-nav',
-        '.header-right',
-        '[data-open-consent-item]',
-      ]) {
+      for (const selector of requiredChromeSelectors) {
+        const locator = page.locator(selector);
+        const count = await locator.count();
+        expect(count, `${targetPath} (${theme}) required print ${selector} count`).toBeGreaterThan(
+          0,
+        );
+        for (let index = 0; index < count; index++) {
+          const metrics = await locator.nth(index).evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return {
+              display: getComputedStyle(element).display,
+              width: rect.width,
+              height: rect.height,
+            };
+          });
+          expect(metrics.display, `${targetPath} (${theme}) ${selector}[${index}]`).toBe('none');
+          expect(metrics.width, `${targetPath} (${theme}) ${selector}[${index}] width`).toBe(0);
+          expect(metrics.height, `${targetPath} (${theme}) ${selector}[${index}] height`).toBe(0);
+        }
+      }
+
+      for (const selector of conditionalChromeSelectors) {
         const count = await page.locator(selector).count();
         for (let index = 0; index < count; index++) {
           const display = await page
@@ -291,19 +419,221 @@ test('real A4 PDF export (printBackground: false) succeeds cleanly for configure
   }
 });
 
-test('print inherits non-template top :root brand tokens and restores dark, light, and system-dark screen themes', async ({
+test('real StaticContent.astro print probe hides visible TOC, ungrids has-toc, and unclips overflowing tables', async ({
+  page,
+  site,
+  siteRoot,
+}) => {
+  const locale = site.locales[0] as Locale;
+  const pageKey = pickPrintablePageKey(site);
+  const targetPath = site.pathFor(locale, pageKey);
+  const probePath = '/__print-static-content-probe';
+  const renderedStaticContent = await renderStaticContentProbe(siteRoot, locale);
+
+  // Serve a loopback temporary document that reuses the built page's real stylesheet and shell
+  // while replacing <main> with real StaticContent.astro output (multi-## TOC + wide table).
+  await page.route(`**${probePath}`, async (route) => {
+    const baseResponse = await route.fetch({
+      url: new URL(targetPath, route.request().url()).href,
+    });
+    const baseHtml = await baseResponse.text();
+    const probeMain = [
+      '<main id="main-content" tabindex="-1">',
+      '<div class="page-narrow">',
+      '<div class="page-main">',
+      '<header class="page-header"><h1>Print Layout Probe</h1></header>',
+      renderedStaticContent,
+      '</div>',
+      '</div>',
+      '</main>',
+    ].join('');
+    const probeHtml = baseHtml.replace(/<main\b[^>]*>[\s\S]*?<\/main>/, probeMain);
+    expect(probeHtml, 'probe document replaced <main>').not.toBe(baseHtml);
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: probeHtml,
+    });
+  });
+
+  await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
+  const response = await page.goto(probePath);
+  expect(response?.status(), probePath).toBe(200);
+
+  // Screen preconditions: TOC is visible with positive geometry, layout is grid, table overflows.
+  const screenProbe = await page.evaluate(() => {
+    const wrapper = document.querySelector<HTMLElement>('.static-content.has-toc');
+    const toc = document.querySelector<HTMLElement>('.content-toc');
+    const table = document.querySelector<HTMLElement>('.content-table');
+    const wrapperRect = wrapper?.getBoundingClientRect();
+    const tocRect = toc?.getBoundingClientRect();
+    return {
+      hasWrapper: !!wrapper,
+      wrapperDisplay: wrapper ? getComputedStyle(wrapper).display : null,
+      wrapperWidth: wrapperRect?.width ?? 0,
+      wrapperHeight: wrapperRect?.height ?? 0,
+      hasToc: !!toc,
+      tocDisplay: toc ? getComputedStyle(toc).display : null,
+      tocWidth: tocRect?.width ?? 0,
+      tocHeight: tocRect?.height ?? 0,
+      hasTable: !!table,
+      tableOverflowX: table ? getComputedStyle(table).overflowX : null,
+      tableScrollWidth: table?.scrollWidth ?? 0,
+      tableClientWidth: table?.clientWidth ?? 0,
+    };
+  });
+
+  expect(screenProbe.hasWrapper, 'screen .static-content.has-toc exists').toBe(true);
+  expect(screenProbe.wrapperDisplay, 'screen .static-content.has-toc display').toBe('grid');
+  expect(screenProbe.wrapperWidth, 'screen .static-content.has-toc width').toBeGreaterThan(0);
+  expect(screenProbe.wrapperHeight, 'screen .static-content.has-toc height').toBeGreaterThan(0);
+  expect(screenProbe.hasToc, 'screen .content-toc exists').toBe(true);
+  expect(screenProbe.tocDisplay, 'screen .content-toc display').not.toBe('none');
+  expect(screenProbe.tocWidth, 'screen .content-toc width').toBeGreaterThan(0);
+  expect(screenProbe.tocHeight, 'screen .content-toc height').toBeGreaterThan(0);
+  expect(screenProbe.hasTable, 'screen .content-table exists').toBe(true);
+  expect(screenProbe.tableOverflowX, 'screen .content-table overflow-x').toBe('auto');
+  expect(
+    screenProbe.tableScrollWidth,
+    'screen .content-table actually overflows horizontally',
+  ).toBeGreaterThan(screenProbe.tableClientWidth);
+
+  // Print assertions: TOC hidden with zero geometry, has-toc switches to block, table unclips.
+  await page.emulateMedia({ media: 'print', colorScheme: 'light' });
+  const printProbe = await page.evaluate(() => {
+    const wrapper = document.querySelector<HTMLElement>('.static-content.has-toc');
+    const toc = document.querySelector<HTMLElement>('.content-toc');
+    const table = document.querySelector<HTMLElement>('.content-table');
+    const tocRect = toc?.getBoundingClientRect();
+    return {
+      wrapperDisplay: wrapper ? getComputedStyle(wrapper).display : null,
+      tocDisplay: toc ? getComputedStyle(toc).display : null,
+      tocWidth: tocRect?.width ?? -1,
+      tocHeight: tocRect?.height ?? -1,
+      tableOverflowX: table ? getComputedStyle(table).overflowX : null,
+    };
+  });
+
+  expect(printProbe.tocDisplay, 'print .content-toc display').toBe('none');
+  expect(printProbe.tocWidth, 'print .content-toc width').toBe(0);
+  expect(printProbe.tocHeight, 'print .content-toc height').toBe(0);
+  expect(printProbe.wrapperDisplay, 'print .static-content.has-toc display').toBe('block');
+  expect(printProbe.tableOverflowX, 'print .content-table overflow-x').toBe('visible');
+});
+
+test('print preserves effective light-screen semantic brand tokens across all non-print :root rules and restores screen themes', async ({
   page,
   site,
 }) => {
   const pageKey = pickPrintablePageKey(site);
   const targetPath = site.pathFor(site.locales[0] as Locale, pageKey);
-  // Distinct non-template emerald brand tokens applied only to the top :root block (DESIGN.md entry).
+  // Distinct non-template emerald brand scale applied across all non-@media print :root rules.
   const customBrand = {
     '--brand-3': 'oklch(0.94 0.04 150)',
     '--brand-7': 'oklch(0.75 0.11 150)',
+    '--brand-9': 'oklch(0.62 0.16 150)',
+    '--brand-10': 'oklch(0.55 0.15 150)',
     '--brand-11': 'oklch(0.42 0.14 150)',
     '--brand-12': 'oklch(0.28 0.09 150)',
   } as const;
+
+  const patchNonPrintRootRules = async (tokens: Record<string, string>) =>
+    page.evaluate((brandTokens) => {
+      let patchedCount = 0;
+      const walk = (rules: CSSRuleList) => {
+        for (const rule of rules) {
+          if (rule instanceof CSSMediaRule) {
+            const mediaText = rule.conditionText || rule.media.mediaText || '';
+            if (
+              /\bprint\b/i.test(mediaText) ||
+              /prefers-color-scheme\s*:\s*dark/i.test(mediaText)
+            ) {
+              continue;
+            }
+            walk(rule.cssRules);
+            continue;
+          }
+          if (rule instanceof CSSStyleRule) {
+            const selectors = rule.selectorText.split(',').map((part) => part.trim());
+            if (selectors.includes(':root') && !selectors.some((part) => part.includes('dark'))) {
+              for (const [name, value] of Object.entries(brandTokens)) {
+                rule.style.setProperty(name, value);
+              }
+              patchedCount += 1;
+            }
+          }
+        }
+      };
+
+      for (const sheet of document.styleSheets) {
+        let rules: CSSRuleList;
+        try {
+          rules = sheet.cssRules;
+        } catch {
+          continue;
+        }
+        walk(rules);
+      }
+      return patchedCount;
+    }, tokens);
+
+  const readSemanticTokens = async () =>
+    page.evaluate(() => {
+      const style = getComputedStyle(document.documentElement);
+      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+      const primaryButton = document.querySelector<HTMLElement>(
+        '.header-cta, .button:not(.outline):not(.ghost)',
+      );
+      return {
+        primaryText: readRgba('--primary-text'),
+        accent: readRgba('--accent'),
+        accentForeground: readRgba('--accent-foreground'),
+        infoBorder: readRgba('--info-border'),
+        infoForeground: readRgba('--info-foreground'),
+        buttonPrimaryBg: readRgba('--button-primary-bg'),
+        primaryButtonComputedBg: primaryButton
+          ? window.printRgba(getComputedStyle(primaryButton).backgroundColor)
+          : null,
+      };
+    });
+
+  // First sample light-screen effective semantic tokens BEFORE and AFTER patching to establish
+  // the dynamic expected baseline (without forcing any specific --brand-* scale index).
+  await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
+  await page.addInitScript(() => {
+    localStorage.setItem('theme', 'light');
+  });
+  const baselineResponse = await page.goto(targetPath);
+  expect(baselineResponse?.status(), `${targetPath} (light baseline)`).toBe(200);
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+  const beforePatchLight = await readSemanticTokens();
+  const baselinePatchedCount = await patchNonPrintRootRules(customBrand);
+  expect(baselinePatchedCount, 'patched non-print :root rules').toBeGreaterThan(0);
+  const expectedLightBaseline = await readSemanticTokens();
+
+  const semanticKeys = [
+    'primaryText',
+    'accent',
+    'accentForeground',
+    'infoBorder',
+    'infoForeground',
+    'buttonPrimaryBg',
+  ] as const;
+  const changedKeys = semanticKeys.filter(
+    (key) => JSON.stringify(expectedLightBaseline[key]) !== JSON.stringify(beforePatchLight[key]),
+  );
+  expect(
+    changedKeys.length,
+    'patching non-print :root brand tokens must change effective light-screen semantic colors',
+  ).toBeGreaterThan(0);
+  if (expectedLightBaseline.primaryButtonComputedBg) {
+    await expect
+      .poll(async () => (await readSemanticTokens()).primaryButtonComputedBg, {
+        message: 'primary button background matches --button-primary-bg on light screen',
+      })
+      .toEqual(expectedLightBaseline.buttonPrimaryBg);
+  }
 
   const scenarios: readonly {
     label: string;
@@ -326,44 +656,23 @@ test('print inherits non-template top :root brand tokens and restores dark, ligh
     const response = await page.goto(targetPath);
     expect(response?.status(), `${targetPath} (${scenario.label})`).toBe(200);
 
-    // Mutate only the top-level :root rule (before any media-scoped rules), mirroring a derived site.
-    const beforeScreen = await page.evaluate((tokens) => {
-      let topRootRule: CSSStyleRule | null = null;
-      for (const sheet of document.styleSheets) {
-        for (const rule of sheet.cssRules) {
-          if (rule instanceof CSSStyleRule && rule.selectorText === ':root') {
-            topRootRule = rule;
-            break;
-          }
-        }
-        if (topRootRule) break;
-      }
-      if (!topRootRule) throw new Error('Top :root rule not found');
-      for (const [name, value] of Object.entries(tokens)) {
-        topRootRule.style.setProperty(name, value);
-      }
+    const patchedCount = await patchNonPrintRootRules(customBrand);
+    expect(patchedCount, `${scenario.label} patched non-print :root rules`).toBeGreaterThan(0);
 
+    const beforeScreen = await page.evaluate(() => {
       const style = getComputedStyle(document.documentElement);
       const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
       return {
-        expected: {
-          brand3: window.printRgba(tokens['--brand-3']),
-          brand7: window.printRgba(tokens['--brand-7']),
-          brand11: window.printRgba(tokens['--brand-11']),
-          brand12: window.printRgba(tokens['--brand-12']),
-        },
-        screen: {
-          background: readRgba('--background'),
-          foreground: readRgba('--foreground'),
-          primaryText: readRgba('--primary-text'),
-          accent: readRgba('--accent'),
-          logoFilter: style.getPropertyValue('--logo-filter').trim(),
-          dataTheme: document.documentElement.getAttribute('data-theme'),
-        },
+        background: readRgba('--background'),
+        foreground: readRgba('--foreground'),
+        primaryText: readRgba('--primary-text'),
+        accent: readRgba('--accent'),
+        logoFilter: style.getPropertyValue('--logo-filter').trim(),
+        dataTheme: document.documentElement.getAttribute('data-theme'),
       };
-    }, customBrand);
+    });
 
-    // Switch to print media: all screen themes must inherit the derived site's top :root brand tokens.
+    // Switch to print media: all screen themes must match the effective light-screen semantic baseline.
     await page.emulateMedia({ media: 'print', colorScheme: scenario.colorScheme });
     const inPrint = await page.evaluate(() => {
       const style = getComputedStyle(document.documentElement);
@@ -384,22 +693,22 @@ test('print inherits non-template top :root brand tokens and restores dark, ligh
       255, 255, 255,
     ]);
     expect(inPrint.primaryText, `${scenario.label} print --primary-text`).toEqual(
-      beforeScreen.expected.brand11,
+      expectedLightBaseline.primaryText,
     );
     expect(inPrint.accent, `${scenario.label} print --accent`).toEqual(
-      beforeScreen.expected.brand3,
+      expectedLightBaseline.accent,
     );
     expect(inPrint.accentForeground, `${scenario.label} print --accent-foreground`).toEqual(
-      beforeScreen.expected.brand12,
+      expectedLightBaseline.accentForeground,
     );
     expect(inPrint.infoBorder, `${scenario.label} print --info-border`).toEqual(
-      beforeScreen.expected.brand7,
+      expectedLightBaseline.infoBorder,
     );
     expect(inPrint.infoForeground, `${scenario.label} print --info-foreground`).toEqual(
-      beforeScreen.expected.brand12,
+      expectedLightBaseline.infoForeground,
     );
     expect(inPrint.buttonPrimaryBg, `${scenario.label} print --button-primary-bg`).toEqual(
-      beforeScreen.expected.brand11,
+      expectedLightBaseline.buttonPrimaryBg,
     );
     expect(inPrint.logoFilter, `${scenario.label} print --logo-filter`).toBe('none');
 
@@ -418,12 +727,12 @@ test('print inherits non-template top :root brand tokens and restores dark, ligh
       };
     });
 
-    expect(afterScreen, `${scenario.label} screen restoration`).toEqual(beforeScreen.screen);
+    expect(afterScreen, `${scenario.label} screen restoration`).toEqual(beforeScreen);
     if (scenario.expectDarkScreen) {
       expect(afterScreen.logoFilter, `${scenario.label} dark logo filter`).toBe('invert(1)');
     } else {
       expect(afterScreen.primaryText, `${scenario.label} light brand`).toEqual(
-        beforeScreen.expected.brand11,
+        expectedLightBaseline.primaryText,
       );
       expect(afterScreen.logoFilter, `${scenario.label} light logo filter`).toBe('none');
     }
