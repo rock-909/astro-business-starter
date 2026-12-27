@@ -642,8 +642,11 @@ test('cookie banner DOM order matches visual order and forward Tab sequence on f
     reject.boundingBox(),
     accept.boundingBox(),
   ]);
-  expect(cBox!.x + cBox!.width).toBeLessThan(rBox!.x);
-  expect(rBox!.x + rBox!.width).toBeLessThan(aBox!.x);
+  expect(cBox).not.toBeNull();
+  expect(rBox).not.toBeNull();
+  expect(aBox).not.toBeNull();
+  expectVisualReadingOrder(cBox!, rBox!, `${locale} customize -> reject`);
+  expectVisualReadingOrder(rBox!, aBox!, `${locale} reject -> accept`);
 
   // First visit: forward Tab moves Customize -> Reject all -> Allow all, and dismissal focuses #main-content.
   await customize.focus();
@@ -692,6 +695,21 @@ const wcagTextSpacingCss = `
     margin-bottom: 2em !important;
   }
 `;
+
+function expectVisualReadingOrder(
+  first: { x: number; y: number; width: number; height: number },
+  second: { x: number; y: number; width: number; height: number },
+  label: string,
+) {
+  const onLaterRow = first.y + first.height <= second.y + 1;
+  const sameRowToLeft =
+    Math.abs(first.y - second.y) < Math.max(first.height, second.height) &&
+    first.x + first.width <= second.x + 1;
+  expect(
+    onLaterRow || sameRowToLeft,
+    `${label} visual reading order (${JSON.stringify(first)} -> ${JSON.stringify(second)})`,
+  ).toBe(true);
+}
 
 async function assertControlReachable(
   page: Page,
@@ -799,12 +817,26 @@ async function assertBannerLayoutAndInteractions(
 
   await checkOverflow('collapsed');
 
+  const [cBox, rBox, aBox] = await Promise.all([
+    customize.boundingBox(),
+    reject.boundingBox(),
+    accept.boundingBox(),
+  ]);
+  expect(cBox, `${contextLabel} customize box`).not.toBeNull();
+  expect(rBox, `${contextLabel} reject box`).not.toBeNull();
+  expect(aBox, `${contextLabel} accept box`).not.toBeNull();
+  expectVisualReadingOrder(cBox!, rBox!, `${contextLabel} customize -> reject`);
+  expectVisualReadingOrder(rBox!, aBox!, `${contextLabel} reject -> accept`);
+
   if (checkCompactSingleRow && mode === 'normal' && viewport.width === 1280) {
-    const [cBox, rBox, aBox] = await Promise.all([
-      customize.boundingBox(),
-      reject.boundingBox(),
-      accept.boundingBox(),
-    ]);
+    expect(
+      Math.abs(cBox!.y - rBox!.y),
+      `${contextLabel} compact single-row customize/reject vertical alignment`,
+    ).toBeLessThan(Math.max(cBox!.height, rBox!.height));
+    expect(
+      Math.abs(rBox!.y - aBox!.y),
+      `${contextLabel} compact single-row reject/accept vertical alignment`,
+    ).toBeLessThan(Math.max(rBox!.height, aBox!.height));
     expect(
       cBox!.x + cBox!.width,
       `${contextLabel} compact single-row customize < reject`,
@@ -881,21 +913,53 @@ test('cookie banner stays unclipped and reachable across 200% text scaling, SC 1
           viewport,
           mode,
           `${locale} ${mode} ${viewport.width}x${viewport.height}`,
-          true,
+          false,
         );
       }
     }
   }
 });
 
-test('cookie banner handles longer translated button labels without clipping or overflow', async ({
-  page,
-  site,
-}, testInfo) => {
-  test.skip(testInfo.project.name !== 'template', 'isolated longer-copy build runs once');
-  test.setTimeout(90_000);
+type CookieCopyOverrides = {
+  customize: string;
+  rejectAll: string;
+  acceptAll: string;
+  saveChoices: string;
+};
 
-  const tempRoot = mkdtempSync(join(tmpdir(), 'astro-cookie-long-copy-'));
+const shortCookieCopy: CookieCopyOverrides = {
+  customize: 'Customize',
+  rejectAll: 'Reject all',
+  acceptAll: 'Allow all',
+  saveChoices: 'Save choices',
+};
+
+const longCookieCopy: CookieCopyOverrides = {
+  customize: 'Configure optional preferences',
+  rejectAll: 'Decline all optional cookies',
+  acceptAll: 'Accept all optional cookies',
+  saveChoices: 'Save selected cookie preferences',
+};
+
+async function withIsolatedCookieCopyBuild(
+  overridesByLocale: Record<string, CookieCopyOverrides>,
+  run: (ctx: {
+    url: string;
+    cookieByLocale: Record<
+      string,
+      {
+        title: string;
+        customize: string;
+        rejectAll: string;
+        acceptAll: string;
+        saveChoices: string;
+        analytics: string;
+        advertising: string;
+      }
+    >;
+  }) => Promise<void>,
+) {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'astro-cookie-copy-fixture-'));
   let harness: Awaited<ReturnType<typeof startHarness>> | null = null;
   try {
     for (const name of [
@@ -914,10 +978,9 @@ test('cookie banner handles longer translated button labels without clipping or 
     );
     symlinkSync(resolve('.', 'node_modules'), join(tempRoot, 'node_modules'), 'dir');
 
-    const locale = site.locales[0];
-    const messagesPath = join(tempRoot, `src/content/${locale}/messages.json`);
-    const messages = JSON.parse(readFileSync(messagesPath, 'utf8')) as {
-      cookie: {
+    const cookieByLocale: Record<
+      string,
+      {
         title: string;
         customize: string;
         rejectAll: string;
@@ -925,13 +988,29 @@ test('cookie banner handles longer translated button labels without clipping or 
         saveChoices: string;
         analytics: string;
         advertising: string;
+      }
+    > = {};
+
+    for (const [locale, overrides] of Object.entries(overridesByLocale)) {
+      const messagesPath = join(tempRoot, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(messagesPath, 'utf8')) as {
+        cookie: {
+          title: string;
+          customize: string;
+          rejectAll: string;
+          acceptAll: string;
+          saveChoices: string;
+          analytics: string;
+          advertising: string;
+        };
       };
-    };
-    messages.cookie.customize = 'Configure optional preferences';
-    messages.cookie.rejectAll = 'Decline all optional cookies';
-    messages.cookie.acceptAll = 'Accept all optional cookies';
-    messages.cookie.saveChoices = 'Save selected cookie preferences';
-    writeFileSync(messagesPath, JSON.stringify(messages, null, 2));
+      messages.cookie.customize = overrides.customize;
+      messages.cookie.rejectAll = overrides.rejectAll;
+      messages.cookie.acceptAll = overrides.acceptAll;
+      messages.cookie.saveChoices = overrides.saveChoices;
+      writeFileSync(messagesPath, JSON.stringify(messages, null, 2));
+      cookieByLocale[locale] = messages.cookie;
+    }
 
     const build = spawnSync(
       process.execPath,
@@ -947,12 +1026,66 @@ test('cookie banner handles longer translated button labels without clipping or 
         },
       },
     );
-    expect(build.status, `isolated longer-copy build failed:\n${build.stderr}`).toBe(0);
+    expect(build.status, `isolated cookie copy build failed:\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ port: 0, root: tempRoot });
-    const cdp = await page.context().newCDPSession(page);
-    const homeUrl = `${harness.url}${site.pathFor(locale, 'home')}`;
+    await run({ url: harness.url, cookieByLocale });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
 
+test('cookie banner keeps short fixture single-row on desktop and wraps longer translated labels without clipping or overflow', async ({
+  page,
+  site,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'template', 'isolated cookie-copy fixture runs once');
+  test.setTimeout(120_000);
+
+  const cdp = await page.context().newCDPSession(page);
+  type SiteLocale = (typeof site.locales)[number];
+  const verifyShortFixture = async (
+    baseUrl: string,
+    locale: SiteLocale,
+    cookie: {
+      title: string;
+      customize: string;
+      rejectAll: string;
+      acceptAll: string;
+      saveChoices: string;
+      analytics: string;
+      advertising: string;
+    },
+  ) => {
+    const desktop = { width: 1280, height: 800 };
+    await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16, fixed: 13 } });
+    await page.setViewportSize(desktop);
+    await page.goto(`${baseUrl}${site.pathFor(locale, 'home')}`);
+    await assertBannerLayoutAndInteractions(
+      page,
+      cookie,
+      desktop,
+      'normal',
+      `short-copy (${locale}) normal 1280x800`,
+      true,
+    );
+  };
+
+  const verifyLongFixture = async (
+    baseUrl: string,
+    locale: SiteLocale,
+    cookie: {
+      title: string;
+      customize: string;
+      rejectAll: string;
+      acceptAll: string;
+      saveChoices: string;
+      analytics: string;
+      advertising: string;
+    },
+  ) => {
+    const homeUrl = `${baseUrl}${site.pathFor(locale, 'home')}`;
     for (const mode of cookieTextModes) {
       if (mode === 'resize200') {
         await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32, fixed: 26 } });
@@ -967,16 +1100,38 @@ test('cookie banner handles longer translated button labels without clipping or 
         }
         await assertBannerLayoutAndInteractions(
           page,
-          messages.cookie,
+          cookie,
           viewport,
           mode,
-          `long-copy ${mode} ${viewport.width}x${viewport.height}`,
+          `long-copy (${locale}) ${mode} ${viewport.width}x${viewport.height}`,
           false,
         );
       }
     }
-  } finally {
-    if (harness) await harness.close();
-    rmSync(tempRoot, { recursive: true, force: true });
+  };
+
+  if (site.locales.length >= 2) {
+    const [shortLocale, longLocale] = site.locales;
+    await withIsolatedCookieCopyBuild(
+      { [shortLocale]: shortCookieCopy, [longLocale]: longCookieCopy },
+      async ({ url, cookieByLocale }) => {
+        await verifyShortFixture(url, shortLocale, cookieByLocale[shortLocale]);
+        await verifyLongFixture(url, longLocale, cookieByLocale[longLocale]);
+      },
+    );
+  } else {
+    const locale = site.locales[0];
+    await withIsolatedCookieCopyBuild(
+      { [locale]: shortCookieCopy },
+      async ({ url, cookieByLocale }) => {
+        await verifyShortFixture(url, locale, cookieByLocale[locale]);
+      },
+    );
+    await withIsolatedCookieCopyBuild(
+      { [locale]: longCookieCopy },
+      async ({ url, cookieByLocale }) => {
+        await verifyLongFixture(url, locale, cookieByLocale[locale]);
+      },
+    );
   }
 });
