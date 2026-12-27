@@ -371,10 +371,12 @@ a.brand:is(:hover, :active) {
   opacity: 0.8;
 }
 /* Header, after the reference site: sticky, 64px, translucent with a blur, 1080px wide.
-   Below 840px the navigation and language menu move into the phone drawer. */
+   Below 52.5em (840px at 16px) the navigation and language menu move into the phone drawer. */
 html {
   /* Anchors and focused controls scroll clear of the sticky header (WCAG 2.4.11). */
-  scroll-padding-top: calc(var(--header-height) + env(safe-area-inset-top, 0px) + 8px);
+  scroll-padding-top: calc(
+    var(--header-offset, calc(var(--header-height) + env(safe-area-inset-top, 0px))) + 8px
+  );
 }
 :root {
   --header-height: 4rem;
@@ -395,15 +397,17 @@ html {
   background: var(--background);
 }
 .header-inner {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  display: flex;
   align-items: center;
-  max-width: 1080px;
-  height: var(--header-height);
+  justify-content: space-between;
+  max-width: 67.5rem;
+  min-height: var(--header-height);
   margin-inline: auto;
-  padding-inline: 24px;
+  padding: 8px 24px;
 }
 .header-left {
+  position: relative;
+  z-index: 1;
   grid-column: 1;
   display: flex;
   align-items: center;
@@ -413,16 +417,26 @@ html {
   padding: 0 12px 0 4px;
   overflow-x: clip;
 }
+.header-left:empty {
+  margin-left: 0;
+  padding: 0;
+}
 .site-header .brand {
+  display: inline-flex;
+  align-items: center;
   max-width: 100%;
-  min-width: 0;
+  min-width: 24px;
+  min-height: 32px;
   border-radius: 2px;
   transition: opacity var(--transition-colors);
 }
 .site-header .brand img {
   display: block;
+  max-width: 100%;
   width: auto;
-  height: 32px;
+  height: auto;
+  max-height: 32px;
+  object-fit: contain;
   filter: var(--logo-filter);
 }
 .site-header .brand img[data-invert-in-dark='false'] {
@@ -445,7 +459,14 @@ html {
 }
 .header-nav > ul {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
+  max-width: 100%;
+}
+.header-nav > ul > li {
+  min-width: 0;
+  max-width: 100%;
 }
 @media (min-width: 1200px) {
   .header-nav > ul {
@@ -453,6 +474,8 @@ html {
   }
 }
 .header-right {
+  position: relative;
+  z-index: 1;
   grid-column: 3;
   display: flex;
   align-items: center;
@@ -464,18 +487,23 @@ html {
    The current page keeps a 2px bottom underline and semibold weight even when another
    item is hovered or expanded (WCAG 1.4.1 / 1.4.11). */
 .header-nav-item {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: var(--control-height-sm);
-  padding: 0 12px;
+  max-width: 100%;
+  min-height: var(--control-height-sm);
+  padding: 4px 12px;
   border: 0;
   border-radius: var(--control-radius);
   background: none;
   color: var(--muted-foreground);
   font-size: 0.875rem;
   font-weight: 500;
-  white-space: nowrap;
+  line-height: 1.25;
+  text-align: start;
+  overflow-wrap: break-word;
 }
 .header-nav-item[aria-current='page'] {
   font-weight: 600;
@@ -551,11 +579,15 @@ summary::-webkit-details-marker {
   display: flex;
   flex-wrap: wrap;
   gap: 24px 16px;
-  max-width: 1080px;
+  max-width: 67.5rem;
   max-height: max(
     0px,
     calc(
-      100dvh - var(--nav-panel-offset, calc(var(--header-height) + env(safe-area-inset-top, 0px))) -
+      100dvh -
+        var(
+          --nav-panel-offset,
+          var(--header-offset, calc(var(--header-height) + env(safe-area-inset-top, 0px)))
+        ) -
         env(safe-area-inset-bottom, 0px) - 1px
     )
   );
@@ -612,6 +644,7 @@ summary::-webkit-details-marker {
 }
 .language-menu > summary {
   gap: 6px;
+  white-space: nowrap;
 }
 .language-menu > summary .chevron {
   width: 16px;
@@ -680,8 +713,19 @@ summary::-webkit-details-marker {
 .header-cta {
   display: inline-flex;
 }
+.site-header .header-cta.button {
+  flex-shrink: 1;
+  min-width: 0;
+  height: auto;
+  min-height: var(--button-height-sm);
+  padding: 4px 12px;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
 .mobile-menu {
   position: relative;
+  flex-shrink: 0;
   width: 40px;
   height: 40px;
 }
@@ -912,17 +956,43 @@ html.drawer-open {
     width: 360px;
   }
 }
-@media (min-width: 840px) {
+@media (min-width: 52.5em) {
   .header-inner {
+    display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
     column-gap: 16px;
+  }
+  .header-inner:has(.brand) {
+    grid-template-columns: minmax(48px, 1fr) auto minmax(max-content, 1fr);
+  }
+  .header-left {
+    padding-right: 0;
   }
   .header-nav,
   .language-menu {
     display: flex;
   }
+  .site-header .header-cta.button {
+    flex-shrink: 0;
+    height: var(--button-height-sm);
+    padding: 0 12px;
+    white-space: nowrap;
+  }
   .mobile-menu {
     display: none;
+  }
+  /* Without the script on desktop, keep the header in normal flow and let an open submenu
+     panel expand to its full height so wrapped multi-row headers never push the last link
+     below the viewport. */
+  html:has(.site-header:not([data-nav-enhanced]) .nav-menu) {
+    scroll-padding-top: 0;
+  }
+  .site-header:not([data-nav-enhanced]):has(.nav-menu) {
+    position: relative;
+  }
+  .site-header:not([data-nav-enhanced]) .nav-panel-inner {
+    max-height: none;
+    overflow-y: visible;
   }
 }
 h1,
