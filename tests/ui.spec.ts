@@ -2313,6 +2313,111 @@ test('on narrow portrait viewports, cookie card unsticks into flow so contact fo
   }
 });
 
+test('resizing the same page across the narrow portrait breakpoint syncs banner scroll padding and keeps Tab targets unobscured', async ({
+  page,
+  site,
+}) => {
+  const readBannerMetrics = () =>
+    page.evaluate(() => {
+      const html = getComputedStyle(document.documentElement);
+      const cardEl = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
+      const card = getComputedStyle(cardEl);
+      return {
+        bannerPosition: card.position,
+        bannerOffsetHeight: cardEl.offsetHeight,
+        bannerSpace: document.documentElement.style.getPropertyValue('--cookie-banner-space'),
+        scrollPaddingBottom: html.scrollPaddingBottom,
+      };
+    });
+
+  for (const locale of site.locales) {
+    const path = contactPath(site, locale);
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto(path);
+    await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    await page.reload();
+    await settled(page);
+
+    const banner = page.locator('[data-cookie-banner]');
+    await expect(banner).toBeVisible();
+
+    const initialStatic = await readBannerMetrics();
+    expect(initialStatic.bannerPosition, `${path} initial 320x568 position`).toBe('static');
+    expect(initialStatic.bannerSpace, `${path} initial 320x568 --cookie-banner-space`).toBe('0px');
+    expect(initialStatic.scrollPaddingBottom, `${path} initial 320x568 scroll-padding-bottom`).toBe(
+      '0px',
+    );
+
+    // Resize the same page taller without reloading: banner returns to sticky and must publish
+    // offsetHeight + 24px scroll-padding-bottom even when its natural height did not change.
+    await page.setViewportSize({ width: 320, height: 640 });
+    await settled(page);
+
+    const stickyMetrics = await readBannerMetrics();
+    const expectedSpace = `${stickyMetrics.bannerOffsetHeight + 24}px`;
+    expect(stickyMetrics.bannerPosition, `${path} resized 320x640 position`).toBe('sticky');
+    expect(stickyMetrics.bannerSpace, `${path} resized 320x640 --cookie-banner-space`).toBe(
+      expectedSpace,
+    );
+    expect(stickyMetrics.scrollPaddingBottom, `${path} resized 320x640 scroll-padding-bottom`).toBe(
+      expectedSpace,
+    );
+
+    // Tabbing through header, main, and footer at 320x640 keeps every focused target unobscured.
+    const maxSteps = await focusableTabBudget(page);
+    const obscured: string[] = [];
+    let reachedMain = false;
+    let reachedFooterEnd = false;
+    for (let step = 0; step < maxSteps; step++) {
+      await page.keyboard.press('Tab');
+      const stop = await page.evaluate(() => {
+        const focused = document.activeElement as HTMLElement | null;
+        if (!focused || focused === document.body) return null;
+        if (focused.closest('[data-cookie-banner]')) return { inCard: true } as const;
+        const rects = Array.from(focused.getClientRects());
+        const boxes = rects.length > 0 ? rects : [focused.getBoundingClientRect()];
+        const unoccluded = boxes.some((rect) => {
+          const left = Math.max(rect.left, 0);
+          const right = Math.min(rect.right, window.innerWidth);
+          const top = Math.max(rect.top, 0);
+          const bottom = Math.min(rect.bottom, window.innerHeight);
+          if (right - left < 1 || bottom - top < 1) return false;
+          const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+          return hit !== null && focused.contains(hit);
+        });
+        return {
+          inCard: false,
+          inMain: !!focused.closest('main'),
+          name: `${focused.tagName} ${focused.getAttribute('aria-label') || focused.getAttribute('name') || focused.textContent?.trim()}`,
+          obscured: !unoccluded,
+        } as const;
+      });
+      if (!stop) continue;
+      if (stop.inCard) break;
+      if (stop.inMain) reachedMain = true;
+      reachedFooterEnd = stop.name === `BUTTON ${site.messages(locale).theme.dark}`;
+      if (stop.obscured) obscured.push(stop.name);
+    }
+    expect(reachedMain, `${path} at 320x640 Tab reached main`).toBe(true);
+    expect(reachedFooterEnd, `${path} at 320x640 Tab reached footer theme switcher`).toBe(true);
+    expect(obscured, `${path} at 320x640 obscured focus stops`).toEqual([]);
+
+    // Resize the same page back to 320x568 without reloading: banner returns to static and 0px.
+    await page.setViewportSize({ width: 320, height: 568 });
+    await settled(page);
+
+    const returnedStatic = await readBannerMetrics();
+    expect(returnedStatic.bannerPosition, `${path} returned 320x568 position`).toBe('static');
+    expect(returnedStatic.bannerSpace, `${path} returned 320x568 --cookie-banner-space`).toBe(
+      '0px',
+    );
+    expect(
+      returnedStatic.scrollPaddingBottom,
+      `${path} returned 320x568 scroll-padding-bottom`,
+    ).toBe('0px');
+  }
+});
+
 test('Customize sits on the left and matches forward Tab order through decisions and expanded options', async ({
   page,
   site,

@@ -194,7 +194,9 @@ function syncBannerSpace() {
   );
 }
 new ResizeObserver(syncBannerSpace).observe(banner);
-window.matchMedia('(max-height: 480px)').addEventListener('change', syncBannerSpace);
+for (const query of ['(max-height: 480px)', '(max-width: 359.98px) and (max-height: 600px)']) {
+  window.matchMedia(query).addEventListener('change', syncBannerSpace);
+}
 
 const themeSwitcher = document.querySelector<HTMLElement>('[data-theme-switcher]')!;
 const themeButtons = [...themeSwitcher.querySelectorAll<HTMLButtonElement>('[data-theme-choice]')];
