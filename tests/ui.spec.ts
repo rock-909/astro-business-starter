@@ -132,6 +132,17 @@ const installColorProbe = (page: Page) =>
       return [...context.getImageData(0, 0, 1, 1).data];
     };
   });
+const contrastRatio = (fg: number[], bg: number[]) => {
+  const luminance = (channels: number[]) => {
+    const [r, g, b] = channels.slice(0, 3).map((value) => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
+  };
+  const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
+  return (light! + 0.05) / (dark! + 0.05);
+};
 // A theme token as the same sRGB channels the probe gives for an element's colour.
 const tokenColor = (page: Page, name: string) =>
   page.evaluate(
@@ -1270,17 +1281,6 @@ test('current-page navigation indicators use non-color cues across themes, hover
 }) => {
   const locale = homeLocale(site);
   const t = site.messages(locale);
-  const contrastRatio = (fg: number[], bg: number[]) => {
-    const luminance = (channels: number[]) => {
-      const [r, g, b] = channels.slice(0, 3).map((value) => {
-        const channel = value / 255;
-        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-      });
-      return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
-    };
-    const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
-    return (light! + 0.05) / (dark! + 0.05);
-  };
   const desktopStyle = (locator: ReturnType<Page['locator']>) =>
     locator.evaluate((element) => {
       const style = getComputedStyle(element);
@@ -7820,7 +7820,7 @@ test('inquiry form marks required fields visibly and programmatically with JS on
 
     // Verify required marker text-to-background contrast in light and dark themes
     // (valid derived themes may reuse a single color that meets contrast on both surfaces).
-    const measureMarkerContrast = (marker: ReturnType<Page['locator']>) =>
+    const measureMarkerColors = (marker: ReturnType<Page['locator']>) =>
       marker.evaluate((el) => {
         const blend = (fg: number[], bg: number[]) => {
           const alpha = fg[3]! / 255;
@@ -7847,27 +7847,19 @@ test('inquiry form marks required fields visibly and programmatically with JS on
         const rawFg = window.rgba(style.color);
         const effectiveFgAlpha = rawFg[3]! * Number(style.opacity);
         const fg = blend([rawFg[0]!, rawFg[1]!, rawFg[2]!, effectiveFgAlpha], surface);
-        const luminance = (channels: number[]) => {
-          const [r, g, b] = channels.slice(0, 3).map((value) => {
-            const channel = value / 255;
-            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-          });
-          return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
-        };
-        const [light, dark] = [luminance(fg), luminance(surface)].sort((a, b) => b - a);
-        return {
-          alpha: effectiveFgAlpha,
-          ratio: (light! + 0.05) / (dark! + 0.05),
-        };
+        return { alpha: effectiveFgAlpha, fg, bg: surface };
       });
 
     for (const theme of ['light', 'dark'] as const) {
       await themeButton(page, site, locale, theme).click();
       await settled(page);
       for (const marker of markers) {
-        const metrics = await measureMarkerContrast(marker);
+        const metrics = await measureMarkerColors(marker);
         expect(metrics.alpha, `${locale} ${theme} marker alpha`).toBeGreaterThan(0);
-        expect(metrics.ratio, `${locale} ${theme} marker contrast`).toBeGreaterThanOrEqual(4.5);
+        expect(
+          contrastRatio(metrics.fg, metrics.bg),
+          `${locale} ${theme} marker contrast`,
+        ).toBeGreaterThanOrEqual(4.5);
       }
     }
 
