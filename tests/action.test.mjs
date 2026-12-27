@@ -842,7 +842,8 @@ function assertBrandAssetResponse(path, contentType, bytes, baseUrl) {
 // copy) run the same Worker paths; expectations come from each build's own site config.
 for (const root of ['.', derivedRoot]) {
   test(`static assets, SEO endpoints, health, 404 and client secret boundary (${root})`, async () => {
-    const { site, locales, defaultLocale, pages, pathFor, canonical } = await loadSite(root);
+    const { site, locales, defaultLocale, pages, pathFor, canonical, pageContent } =
+      await loadSite(root);
     const h = await startHarness({ root });
     const get = (path, init) => h.mf.dispatchFetch(`http://localhost${path}`, init);
     try {
@@ -903,6 +904,18 @@ for (const root of ['.', derivedRoot]) {
             continue;
           }
           assert.ok(entry, `${locale} ${key} is listed`);
+          assert.ok(!entry.includes('<lastmod></lastmod>'), `${locale} ${key} no empty lastmod`);
+          if (key === 'home') {
+            assert.ok(!entry.includes('<lastmod>'), `${locale} home omits lastmod`);
+          } else {
+            const updatedAt = pageContent(locale, key).metadata.updatedAt?.trim() ?? '';
+            if (/^\d{4}(?:-\d{2}(?:-\d{2})?)?$/.test(updatedAt)) {
+              assert.ok(
+                entry.includes(`<lastmod>${xmlEscape(updatedAt)}</lastmod>`),
+                `${locale} ${key} preserves valid lastmod ${updatedAt}`,
+              );
+            }
+          }
           // Every listed URL names all of its language versions and x-default targets defaultLocale.
           for (const language of locales)
             assert.ok(
