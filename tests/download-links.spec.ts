@@ -1,19 +1,19 @@
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { APIRequestContext, BrowserContext } from '@playwright/test';
+import type { BrowserContext } from '@playwright/test';
 import { startHarness } from './harness.mjs';
 import { test, expect, type Page, type Site } from './site-test';
 
-type ProbeResponse = {
-  status(): number;
-  headers(): Record<string, string>;
+type ProbeHopResult = {
+  status: number;
+  contentType: string;
+  location: string | null;
 };
 
-type ProbeRequest = {
-  head(url: string, options?: Parameters<APIRequestContext['head']>[1]): Promise<ProbeResponse>;
-  get(url: string, options?: Parameters<APIRequestContext['get']>[1]): Promise<ProbeResponse>;
-};
+type ProbeFetch = (input: string, init: RequestInit) => Promise<Response>;
 
 type SiteRoutes = {
   pages: readonly { path: string }[];
@@ -104,17 +104,51 @@ function classifyLocalDownload(
   return { url: resolved, expectsNonHtml };
 }
 
-async function probeDownloadHop(request: ProbeRequest, url: string) {
-  const head = await request.head(url, { maxRedirects: 0 });
-  if (head.status() !== 405 && head.status() !== 501) return head;
-  return request.get(url, { maxRedirects: 0, headers: { range: 'bytes=0-0' } });
+function assertSameOriginLoopback(targetUrl: URL, originUrl: URL): void {
+  if (
+    (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') ||
+    targetUrl.origin !== originUrl.origin ||
+    !isLoopbackHost(targetUrl.hostname)
+  ) {
+    throw new Error(`Refused non-loopback or cross-origin probe: ${targetUrl.href}`);
+  }
+}
+
+async function probeOnce(
+  probeFetch: ProbeFetch,
+  targetUrl: URL,
+  originUrl: URL,
+  method: 'HEAD' | 'GET',
+  headers?: Record<string, string>,
+): Promise<ProbeHopResult> {
+  assertSameOriginLoopback(targetUrl, originUrl);
+  const res = await probeFetch(targetUrl.href, {
+    method,
+    redirect: 'manual',
+    ...(headers ? { headers } : {}),
+  });
+  const status = res.status;
+  const contentType = (res.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
+  const location = res.headers.get('location');
+  await res.body?.cancel();
+  return { status, contentType, location };
+}
+
+async function probeDownloadHop(
+  targetUrl: URL,
+  originUrl: URL,
+  probeFetch: ProbeFetch = fetch,
+): Promise<ProbeHopResult> {
+  const head = await probeOnce(probeFetch, targetUrl, originUrl, 'HEAD');
+  if (head.status !== 405 && head.status !== 501) return head;
+  return probeOnce(probeFetch, targetUrl, originUrl, 'GET', { range: 'bytes=0-0' });
 }
 
 async function checkLocalDownloadTarget(
-  request: ProbeRequest,
   targetUrl: URL,
   originUrl: URL,
   expectsNonHtml: boolean,
+  probeFetch: ProbeFetch = fetch,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   let current = new URL(targetUrl.href);
   const visited = new Set<string>();
@@ -128,24 +162,20 @@ async function checkLocalDownloadTarget(
     }
     visited.add(current.href);
 
-    const response = await probeDownloadHop(request, current.href);
-    const status = response.status();
+    const response = await probeDownloadHop(current, originUrl, probeFetch);
+    const { status } = response;
     const redirected =
       current.pathname !== targetUrl.pathname ? ` via redirect to ${current.pathname}` : '';
 
     if (status === 200 || status === 206) {
-      const contentType = (response.headers()['content-type'] ?? '')
-        .split(';', 1)[0]
-        .trim()
-        .toLowerCase();
-      if (expectsNonHtml && HTML_CONTENT_TYPES.has(contentType)) {
-        return { ok: false, reason: `unexpected ${contentType} response${redirected}` };
+      if (expectsNonHtml && HTML_CONTENT_TYPES.has(response.contentType)) {
+        return { ok: false, reason: `unexpected ${response.contentType} response${redirected}` };
       }
       return { ok: true };
     }
 
     if (REDIRECT_STATUSES.has(status)) {
-      const location = response.headers()['location'];
+      const { location } = response;
       if (!location) return { ok: false, reason: `status ${status} without Location header` };
       const next = new URL(location, current);
       if (next.origin !== originUrl.origin || !isLoopbackHost(next.hostname)) {
@@ -165,9 +195,9 @@ async function checkLocalDownloadTarget(
 
 async function collectBrokenLocalDownloads(
   page: Page,
-  request: ProbeRequest,
   site: SiteRoutes,
   sourcePage: string,
+  probeFetch: ProbeFetch = fetch,
 ): Promise<string[]> {
   const pageUrl = new URL(page.url());
   const registeredPaths = new Set(site.pages.map((entry) => normalizeRoutePath(entry.path)));
@@ -190,10 +220,10 @@ async function collectBrokenLocalDownloads(
     seen.add(dedupeKey);
 
     const outcome = await checkLocalDownloadTarget(
-      request,
       target.url,
       pageUrl,
       target.expectsNonHtml,
+      probeFetch,
     );
     if (!outcome.ok) {
       issues.push(`${sourcePage}: broken local download link "${href}" (${outcome.reason})`);
@@ -205,9 +235,9 @@ async function collectBrokenLocalDownloads(
 
 async function collectSiteBrokenLocalDownloads(
   page: Page,
-  request: ProbeRequest,
   site: SiteTraversal,
   origin = '',
+  probeFetch: ProbeFetch = fetch,
 ): Promise<string[]> {
   const issues: string[] = [];
 
@@ -216,7 +246,7 @@ async function collectSiteBrokenLocalDownloads(
       const pagePath = site.pathFor(locale, key);
       const response = await page.goto(`${origin}${pagePath}`);
       expect(response?.status(), pagePath).toBe(200);
-      issues.push(...(await collectBrokenLocalDownloads(page, request, site, pagePath)));
+      issues.push(...(await collectBrokenLocalDownloads(page, site, pagePath, probeFetch)));
     }
   }
 
@@ -234,7 +264,7 @@ test('visited pages emit no broken local download links', async ({
   const network = await isolateContextToOrigin(page.context(), allowedOrigin);
   await request.post(controlURL, { data: { reset: true } });
 
-  const issues = await collectSiteBrokenLocalDownloads(page, request, site);
+  const issues = await collectSiteBrokenLocalDownloads(page, site);
 
   expect(issues).toEqual([]);
   expect(network.escaped).toEqual([]);
@@ -244,7 +274,6 @@ test('visited pages emit no broken local download links', async ({
 
 test('local download link check passes valid controls and flags missing, 204/205, or HTML-redirected files', async ({
   page,
-  request,
   site,
   siteRoot,
 }) => {
@@ -318,18 +347,17 @@ test('local download link check passes valid controls and flags missing, 204/205
       }),
     );
 
-    const redirectProbe = await request.head(`${loopbackOrigin}/downloads/moved.pdf`, {
-      maxRedirects: 0,
-    });
-    expect(redirectProbe.status(), 'document redirect control returns 308').toBe(308);
+    const redirectProbe = await probeDownloadHop(
+      new URL('/downloads/moved.pdf', loopbackOrigin),
+      new URL(loopbackOrigin),
+    );
+    expect(redirectProbe.status, 'document redirect control returns 308').toBe(308);
 
     // Green controls: real file with spaces/Unicode & query, real document redirect to
     // application/octet-stream, localized registered HTML page under /downloads/, legitimate
     // HTML downloads, cross-origin redirect without external probe, dotted routes, and ordinary links.
     await page.goto(controlUrl);
-    expect(
-      await collectBrokenLocalDownloads(page, request, siteWithDownloadsPage, homePath),
-    ).toEqual([]);
+    expect(await collectBrokenLocalDownloads(page, siteWithDownloadsPage, homePath)).toEqual([]);
     expect(network.blocked).toContain(externalWidgetUrl);
     expect(network.escaped).toEqual([]);
     expect(harness.state.calls).toEqual([]);
@@ -345,9 +373,7 @@ test('local download link check passes valid controls and flags missing, 204/205
       '</main>',
     ].join('');
     await page.goto(controlUrl);
-    expect(
-      await collectBrokenLocalDownloads(page, request, siteWithDownloadsPage, homePath),
-    ).toEqual([
+    expect(await collectBrokenLocalDownloads(page, siteWithDownloadsPage, homePath)).toEqual([
       `${homePath}: broken local download link "/downloads/missing-brochure.pdf" (status 404)`,
       `${homePath}: broken local download link "/files/valve%20spec%20missing.pdf?v=2#page=3" (status 404)`,
       `${homePath}: broken local download link "/files/missing-export" (status 404)`,
@@ -372,16 +398,14 @@ test('local download link check passes valid controls and flags missing, 204/205
         pathFor: site.pathFor,
         unlocalizedPath: site.unlocalizedPath,
       };
-      expect(
-        await collectSiteBrokenLocalDownloads(page, request, localizedSite, loopbackOrigin),
-      ).toEqual([
+      expect(await collectSiteBrokenLocalDownloads(page, localizedSite, loopbackOrigin)).toEqual([
         `${localizedSourcePath}: broken local download link "/downloads/localized-missing.pdf" (status 404)`,
       ]);
     }
 
-    // Edge HTTP controls (no node:http fixture server): direct 204, 302 -> 204, and direct 205
-    // fail with traceable source page + href; 405 on HEAD falls back to lightweight Range GET;
-    // cross-origin redirect stops without probing the external URL.
+    // Edge HTTP controls: direct 204, 302 -> 204, and direct 205 fail with traceable source page
+    // + href; 405 on HEAD falls back to lightweight Range GET; cross-origin redirect stops without
+    // probing the external URL.
     syntheticMain = [
       '<main>',
       '<a href="/downloads/head-disabled.zip">HEAD fallback zip</a>',
@@ -394,42 +418,44 @@ test('local download link check passes valid controls and flags missing, 204/205
     await page.goto(controlUrl);
 
     const probeLog: string[] = [];
-    const reply = (status: number, headers: Record<string, string> = {}): ProbeResponse => ({
-      status: () => status,
-      headers: () => headers,
-    });
-    const edgeProbe = async (
-      method: 'HEAD' | 'GET',
-      url: string,
-      options?: { headers?: Record<string, string> },
-    ): Promise<ProbeResponse> => {
+    const edgeFetch: ProbeFetch = async (url, init) => {
       const parsed = new URL(url);
-      probeLog.push(`${method}:${parsed.pathname}:${options?.headers?.range ?? ''}`);
-      if (parsed.pathname === '/downloads/no-content.pdf') return reply(204);
+      const method = (init.method ?? 'GET').toUpperCase();
+      const range = new Headers(init.headers).get('range') ?? '';
+      probeLog.push(`${method}:${parsed.pathname}:${range}`);
+      if (parsed.pathname === '/downloads/no-content.pdf')
+        return new Response(null, { status: 204 });
       if (parsed.pathname === '/downloads/redirect-to-204.pdf') {
-        return reply(302, { location: '/downloads/no-content.pdf' });
+        return new Response(null, {
+          status: 302,
+          headers: { location: '/downloads/no-content.pdf' },
+        });
       }
-      if (parsed.pathname === '/downloads/reset-content.pdf') return reply(205);
+      if (parsed.pathname === '/downloads/reset-content.pdf') {
+        return new Response(null, { status: 205 });
+      }
       if (parsed.pathname === '/downloads/external.pdf') {
-        return reply(302, { location: 'https://example.invalid/brochure.pdf' });
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://example.invalid/brochure.pdf' },
+        });
       }
       if (parsed.pathname === '/downloads/head-disabled.zip') {
         return method === 'HEAD'
-          ? reply(405)
-          : reply(206, {
-              'content-type': 'application/octet-stream',
-              'content-range': 'bytes 0-0/4',
+          ? new Response(null, { status: 405 })
+          : new Response('x', {
+              status: 206,
+              headers: {
+                'content-type': 'application/octet-stream',
+                'content-range': 'bytes 0-0/4',
+              },
             });
       }
-      return reply(404);
-    };
-    const edgeRequest: ProbeRequest = {
-      head: (url, options) => edgeProbe('HEAD', url, options),
-      get: (url, options) => edgeProbe('GET', url, options),
+      return new Response(null, { status: 404 });
     };
 
     expect(
-      await collectBrokenLocalDownloads(page, edgeRequest, siteWithDownloadsPage, homePath),
+      await collectBrokenLocalDownloads(page, siteWithDownloadsPage, homePath, edgeFetch),
     ).toEqual([
       `${homePath}: broken local download link "/downloads/no-content.pdf" (status 204)`,
       `${homePath}: broken local download link "/downloads/redirect-to-204.pdf" (status 204 via redirect to /downloads/no-content.pdf)`,
@@ -448,5 +474,96 @@ test('local download link check passes valid controls and flags missing, 204/205
   } finally {
     await harness.close();
     rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('HEAD 405 fallback to GET cancels chunked/delayed 200 body right after headers', async () => {
+  const requests: string[] = [];
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  let fullBodySent = false;
+  let resolveClosedEarly!: () => void;
+  const closedEarly = new Promise<void>((resolvePromise) => {
+    resolveClosedEarly = resolvePromise;
+  });
+
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    requests.push(`${req.method ?? ''}:${pathname}:${req.headers.range ?? ''}`);
+
+    if (pathname !== '/downloads/streamed-ignore-range.pdf') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+
+    // Ignore Range and stream a 200 chunked response with a delayed full body.
+    res.writeHead(200, { 'content-type': 'application/pdf' });
+    res.flushHeaders();
+
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (!res.destroyed && !res.writableEnded) {
+        res.end(Buffer.alloc(1024 * 1024, 0x41));
+        fullBodySent = true;
+      }
+    }, 5000);
+    timers.add(timer);
+
+    res.on('close', () => {
+      clearTimeout(timer);
+      timers.delete(timer);
+      if (!res.writableEnded) {
+        resolveClosedEarly();
+      }
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const originUrl = new URL(`http://127.0.0.1:${port}`);
+    const targetUrl = new URL('/downloads/streamed-ignore-range.pdf', originUrl);
+
+    const startedAt = Date.now();
+    const outcome = await checkLocalDownloadTarget(targetUrl, originUrl, true);
+    const elapsedMs = Date.now() - startedAt;
+
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        closedEarly,
+        new Promise<never>((_, reject) => {
+          guard = setTimeout(() => {
+            reject(new Error('Expected response stream to close right after headers'));
+          }, 2000);
+          timers.add(guard);
+        }),
+      ]);
+    } finally {
+      if (guard !== undefined) {
+        clearTimeout(guard);
+        timers.delete(guard);
+      }
+    }
+
+    expect(outcome).toEqual({ ok: true });
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(fullBodySent).toBe(false);
+    expect(requests).toEqual([
+      'HEAD:/downloads/streamed-ignore-range.pdf:',
+      'GET:/downloads/streamed-ignore-range.pdf:bytes=0-0',
+    ]);
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    server.closeAllConnections();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
   }
 });
