@@ -1031,7 +1031,11 @@ for (const root of ['.', derivedRoot]) {
 }
 
 test('workerd /sitemap.xml omits 2026-02-30 and retains 2024-02-29 on a derived site', async () => {
-  const { fixture, outDir } = createSitemapFixture({ prefix: 'astro-workerd-sitemap-lastmod-' });
+  const siteUrl = fixtureEnv.PUBLIC_SITE_URL;
+  const { fixture, outDir } = createSitemapFixture({
+    prefix: 'astro-workerd-sitemap-lastmod-',
+    siteUrl,
+  });
   let h;
   try {
     mkdirSync(join(fixture, 'public/brand'), { recursive: true });
@@ -1290,7 +1294,7 @@ export function unlocalizedPath(pathname: string): string {
     const env = {
       ...process.env,
       PUBLIC_APP_ENV: 'experiment',
-      PUBLIC_SITE_URL: fixtureEnv.PUBLIC_SITE_URL,
+      PUBLIC_SITE_URL: siteUrl,
       ...testOfflineEnv,
     };
     buildSitemapFixture(fixture, { env, outDir });
@@ -1305,14 +1309,14 @@ export function unlocalizedPath(pathname: string): string {
       { key: validPageKey, path: `/${validPageKey}`, sitemap: true },
     ];
     const canonical = createFixtureCanonical({
-      baseUrl: env.PUBLIC_SITE_URL,
+      baseUrl: siteUrl,
       defaultLocale: fixtureLocales[0],
       pages: fixturePages,
     });
     const fixturePageContent = (_locale, key) => ({
       metadata: { updatedAt: pageUpdatedAt.get(key) },
     });
-    h = await startHarness({ root: fixture });
+    h = await startHarness({ root: fixture, bindings: { PUBLIC_SITE_URL: siteUrl } });
     const response = await h.mf.dispatchFetch('http://localhost/sitemap.xml');
     assert.equal(response.status, 200);
     const sitemap = await response.text();

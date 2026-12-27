@@ -1,14 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  lstatSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { cpSync, lstatSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
@@ -57,12 +49,14 @@ export function formatBuildFailure(result) {
 
 /**
  * Creates an isolated temporary Astro + Cloudflare fixture for sitemap `<lastmod>` tests.
- * Materializes `src/` from its real path, excludes checkout `public/` and `astro.config.mjs`,
- * and writes a deterministic test-owned `astro.config.mjs` whose outputs and caches stay
- * inside the private fixture directory (safe with read-only `node_modules` and symlinks).
- * @param {{ prefix: string }} options
+ * Materializes `src/` from its real path, excludes checkout `public/`, `astro.config.mjs`,
+ * and `wrangler.jsonc`, and writes deterministic test-owned `astro.config.mjs` and
+ * `wrangler.jsonc` files whose outputs, caches, and origin stay isolated inside the private
+ * fixture directory (safe with read-only `node_modules`, symlinks, and differing owner hosts).
+ * @param {{ prefix: string, siteUrl: string }} options
  */
-export function createSitemapFixture({ prefix }) {
+export function createSitemapFixture({ prefix, siteUrl }) {
+  assert.ok(typeof siteUrl === 'string' && siteUrl.trim(), 'fixture siteUrl is required');
   const fixture = mkdtempSync(join(tmpdir(), prefix));
   const fixtureRealRoot = realpathSync(fixture);
   const srcSource = realpathSync(resolve('src'));
@@ -85,7 +79,30 @@ export function createSitemapFixture({ prefix }) {
   );
 
   cpSync(realpathSync(resolve('tsconfig.json')), join(fixture, 'tsconfig.json'));
-  writeFileSync(join(fixture, 'wrangler.jsonc'), readFileSync(resolve('wrangler.jsonc'), 'utf8'));
+  writeFileSync(
+    join(fixture, 'wrangler.jsonc'),
+    `${JSON.stringify(
+      {
+        name: 'astro-sitemap-fixture',
+        compatibility_date: '2026-10-19',
+        compatibility_flags: ['nodejs_compat'],
+        assets: { html_handling: 'drop-trailing-slash' },
+        ratelimits: [
+          {
+            name: 'INQUIRY_RATE_LIMITER',
+            namespace_id: '1001',
+            simple: { limit: 10, period: 60 },
+          },
+        ],
+        vars: {
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: siteUrl,
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
   writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
   symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
 

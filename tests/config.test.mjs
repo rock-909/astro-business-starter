@@ -3627,7 +3627,11 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
     },
   ];
   const extraCases = [...invalidCases, ...validCases];
-  const { fixture, outDir } = createSitemapFixture({ prefix: 'astro-sitemap-lastmod-' });
+  const siteUrl = 'https://supplier.co.uk';
+  const { fixture, outDir } = createSitemapFixture({
+    prefix: 'astro-sitemap-lastmod-',
+    siteUrl,
+  });
   try {
     writeFileSync(
       join(fixture, 'src/site-routes.ts'),
@@ -3678,7 +3682,7 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
     const env = {
       ...process.env,
       PUBLIC_APP_ENV: 'experiment',
-      PUBLIC_SITE_URL: 'https://supplier.co.uk',
+      PUBLIC_SITE_URL: siteUrl,
       ...testOfflineEnv,
     };
     buildSitemapFixture(fixture, { env, outDir });
@@ -3698,7 +3702,7 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
       ...extraCases.map(({ key }) => ({ key, path: `/${key}`, sitemap: true })),
     ];
     const canonical = createFixtureCanonical({
-      baseUrl: env.PUBLIC_SITE_URL,
+      baseUrl: siteUrl,
       defaultLocale,
       pages: fixturePages,
     });
