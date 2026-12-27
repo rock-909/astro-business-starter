@@ -7176,6 +7176,325 @@ test('single-locale 4 long nav items, CTA, and logo fit cleanly at 1680/1920 @ 3
   });
 });
 
+async function withBuiltMultilineLongSubmenuFixture(
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    termsUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+    longMenuKey: string;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-multiline-long-submenu-fixture-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    for (const entry of [
+      'astro.config.mjs',
+      'package.json',
+      'tsconfig.json',
+      'public',
+      'scripts',
+      'src',
+    ]) {
+      cpSync(resolve(entry), join(fixture, entry), { recursive: true });
+    }
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'));
+
+    const longMenuKey = 'fixture-product-catalog';
+    const externalLinks = Array.from({ length: 15 }, (_, index) => ({
+      key: `series-${index + 1}`,
+      href: `https://catalog.example.invalid/series-${index + 1}`,
+      external: true as const,
+    }));
+    const siblingCategories = [
+      { key: 'fixture-cat-2', label: 'Industrial Control Valves' },
+      { key: 'fixture-cat-3', label: 'Process Flow Metering' },
+      { key: 'fixture-cat-4', label: 'Pressure Regulators' },
+      { key: 'fixture-cat-5', label: 'Thermal Sensor Arrays' },
+      { key: 'fixture-cat-6', label: 'Safety Relief Systems' },
+      { key: 'fixture-cat-7', label: 'Electric Actuator Drives' },
+      { key: 'fixture-cat-8', label: 'Global Field Services' },
+    ];
+    const fixtureMenus = [
+      {
+        key: longMenuKey,
+        groups: [
+          {
+            key: 'catalog',
+            links: [...externalLinks, { page: 'terms' }],
+          },
+        ],
+      },
+      ...siblingCategories.map((cat) => ({
+        key: cat.key,
+        groups: [{ key: 'overview', links: [{ page: 'privacy' }] }],
+      })),
+    ];
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    const routesSource = readFileSync(routesPath, 'utf8');
+    writeFileSync(
+      routesPath,
+      replaceExportedArrayInitializer(
+        routesPath,
+        routesSource,
+        'navMenus',
+        JSON.stringify(fixtureMenus, null, 2),
+      ),
+    );
+
+    const baseSite = await loadSite(resolve('.'));
+    const linkLabels = Object.fromEntries(
+      externalLinks.map((link, index) => [link.key, `Product Line ${index + 1}`]),
+    );
+    for (const locale of baseSite.locales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      const existingMenus =
+        messages.navigation.menus && typeof messages.navigation.menus === 'object'
+          ? messages.navigation.menus
+          : {};
+      const addedMenus: Record<string, unknown> = {
+        [longMenuKey]: {
+          label: 'Product Systems',
+          groups: { catalog: 'System Catalog' },
+          links: linkLabels,
+        },
+      };
+      for (const cat of siblingCategories) {
+        addedMenus[cat.key] = {
+          label: cat.label,
+          groups: { overview: cat.label },
+        };
+      }
+      messages.navigation.menus = { ...existingMenus, ...addedMenus };
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = new URL(fixtureSite.pathFor(locale, 'home'), harness.url).toString();
+    const termsUrl = new URL(fixtureSite.pathFor(locale, 'terms'), harness.url).toString();
+    await run({ fixtureSite, homeUrl, termsUrl, locale, longMenuKey });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+test('multiline wrapped header long submenu stays scrollable and clickable to its last item at 840x530 with JS off and JS on', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'derived',
+    'isolated multiline wrapped header long-submenu fixture runs once',
+  );
+  test.setTimeout(120_000);
+
+  await withBuiltMultilineLongSubmenuFixture(async ({ homeUrl, termsUrl, longMenuKey }) => {
+    const termsUrlPattern = new RegExp(`^${termsUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?$`);
+    const checkLastLinkHit = (targetPage: Page) =>
+      targetPage.evaluate((key) => {
+        const panel = document.getElementById(`header-nav-panel-${key}`)!;
+        const links = [...panel.querySelectorAll<HTMLAnchorElement>('.nav-sub-link')];
+        const last = links.at(-1)!;
+        const rect = last.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const inViewport =
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.top >= 0 &&
+          rect.bottom <= window.innerHeight &&
+          rect.left >= 0 &&
+          rect.right <= window.innerWidth;
+        const topEl = inViewport ? document.elementFromPoint(cx, cy) : null;
+        const stackFirst = inViewport ? document.elementsFromPoint(cx, cy)[0] : null;
+        return {
+          inViewport,
+          top: Math.round(rect.top),
+          bottom: Math.round(rect.bottom),
+          viewportHeight: window.innerHeight,
+          topHitsSelf: Boolean(topEl && (topEl === last || last.contains(topEl))),
+          stackHitsSelfFirst: Boolean(
+            stackFirst && (stackFirst === last || last.contains(stackFirst)),
+          ),
+        };
+      }, longMenuKey);
+
+    // 1. JS-off at 840x530 @ 16px: wrapped multi-row header + 16-item dropdown must reach and click last link.
+    const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const noJsPage = await noJsContext.newPage();
+      const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+      await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+      await noJsPage.setViewportSize({ width: 840, height: 530 });
+      await noJsPage.goto(homeUrl);
+
+      const trigger = noJsPage.locator(`[data-nav-trigger="${longMenuKey}"]`);
+      await trigger.focus();
+
+      const headerAndPanel = await noJsPage.evaluate((key) => {
+        const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+        const panel = document.getElementById(`header-nav-panel-${key}`)!;
+        const hRect = header.getBoundingClientRect();
+        const pRect = panel.getBoundingClientRect();
+        return {
+          headerHeight: Math.round(hRect.height),
+          panelVisible: panel.checkVisibility(),
+          panelBelowHeader: pRect.top >= hRect.bottom - 1,
+        };
+      }, longMenuKey);
+      expect(
+        headerAndPanel.headerHeight,
+        'JS-off 840x530 header wraps to multiple rows (>= 130px)',
+      ).toBeGreaterThanOrEqual(130);
+      expect(headerAndPanel.panelVisible, 'JS-off submenu panel visible on focus-within').toBe(
+        true,
+      );
+      expect(headerAndPanel.panelBelowHeader, 'JS-off submenu panel starts below header').toBe(
+        true,
+      );
+
+      // Tab sequentially from the trigger to the 16th (last) submenu link without manual scroll helpers.
+      for (let step = 0; step < 16; step += 1) {
+        await noJsPage.keyboard.press('Tab');
+      }
+      const noJsLastLink = noJsPage
+        .locator(`#header-nav-panel-${longMenuKey} .nav-sub-link`)
+        .last();
+      await expect(
+        noJsLastLink,
+        'JS-off Tab navigation reaches the last submenu link',
+      ).toBeFocused();
+
+      const noJsTabHit = await checkLastLinkHit(noJsPage);
+      expect(
+        noJsTabHit.inViewport,
+        `JS-off Tab-focused last link in viewport (top=${noJsTabHit.top}, bottom=${noJsTabHit.bottom}, vh=${noJsTabHit.viewportHeight})`,
+      ).toBe(true);
+      expect(
+        noJsTabHit.topHitsSelf,
+        'JS-off Tab-focused last link elementFromPoint hits link',
+      ).toBe(true);
+      expect(
+        noJsTabHit.stackHitsSelfFirst,
+        'JS-off Tab-focused last link elementsFromPoint hits link first',
+      ).toBe(true);
+
+      // Also verify scrolling from the top down to the end of the submenu keeps the last link hit-testable and clickable.
+      await noJsPage.evaluate(() => window.scrollTo(0, 0));
+      await trigger.focus();
+      await noJsPage.evaluate((key) => {
+        const panel = document.getElementById(`header-nav-panel-${key}`)!;
+        const inner = panel.querySelector<HTMLElement>('.nav-panel-inner')!;
+        inner.scrollTop = inner.scrollHeight;
+        const panelBottomDoc = panel.getBoundingClientRect().bottom + window.scrollY;
+        window.scrollTo(0, Math.max(0, panelBottomDoc - window.innerHeight + 16));
+      }, longMenuKey);
+      const noJsScrollHit = await checkLastLinkHit(noJsPage);
+      expect(
+        noJsScrollHit.inViewport,
+        `JS-off scrolled last link in viewport (top=${noJsScrollHit.top}, bottom=${noJsScrollHit.bottom}, vh=${noJsScrollHit.viewportHeight})`,
+      ).toBe(true);
+      expect(
+        noJsScrollHit.topHitsSelf,
+        'JS-off scrolled last link elementFromPoint hits link',
+      ).toBe(true);
+      expect(
+        noJsScrollHit.stackHitsSelfFirst,
+        'JS-off scrolled last link elementsFromPoint hits link first',
+      ).toBe(true);
+
+      await noJsLastLink.click({ timeout: 5_000 });
+      await expect(noJsPage).toHaveURL(termsUrlPattern);
+    } finally {
+      await noJsContext.close();
+    }
+
+    // 2. JS-on at 840x530 @ 16px: sticky header + dynamic --header-offset keeps panel scrollable within viewport.
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+    await page.setViewportSize({ width: 840, height: 530 });
+    await page.goto(homeUrl);
+
+    const jsTrigger = page.locator(`[data-nav-trigger="${longMenuKey}"]`);
+    await jsTrigger.click();
+
+    const jsMetrics = await page.evaluate((key) => {
+      const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+      const panel = document.getElementById(`header-nav-panel-${key}`)!;
+      const inner = panel.querySelector<HTMLElement>('.nav-panel-inner')!;
+      const hRect = header.getBoundingClientRect();
+      const pRect = panel.getBoundingClientRect();
+      return {
+        headerPosition: getComputedStyle(header).position,
+        headerHeight: Math.round(hRect.height),
+        headerOffset: parseFloat(
+          getComputedStyle(document.documentElement).getPropertyValue('--header-offset'),
+        ),
+        panelBottom: Math.round(pRect.bottom),
+        scrollHeight: inner.scrollHeight,
+        clientHeight: inner.clientHeight,
+      };
+    }, longMenuKey);
+    expect(jsMetrics.headerPosition, 'JS-on header remains sticky').toBe('sticky');
+    expect(
+      jsMetrics.headerHeight,
+      'JS-on 840x530 header wraps to multiple rows',
+    ).toBeGreaterThanOrEqual(130);
+    expect(
+      jsMetrics.headerOffset,
+      'JS-on --header-offset tracks wrapped header height',
+    ).toBeGreaterThanOrEqual(jsMetrics.headerHeight - 1);
+    expect(
+      jsMetrics.panelBottom,
+      'JS-on panel bottom fits within 530px viewport',
+    ).toBeLessThanOrEqual(531);
+    expect(jsMetrics.scrollHeight, 'JS-on panel scrolls internally').toBeGreaterThan(
+      jsMetrics.clientHeight,
+    );
+
+    await page.evaluate((key) => {
+      const inner = document.querySelector<HTMLElement>(
+        `#header-nav-panel-${key} .nav-panel-inner`,
+      )!;
+      inner.scrollTop = inner.scrollHeight;
+    }, longMenuKey);
+    const jsHit = await checkLastLinkHit(page);
+    expect(jsHit.inViewport, 'JS-on last link in viewport after scroll').toBe(true);
+    expect(jsHit.topHitsSelf, 'JS-on last link elementFromPoint hits link').toBe(true);
+    expect(jsHit.stackHitsSelfFirst, 'JS-on last link elementsFromPoint hits link first').toBe(
+      true,
+    );
+
+    await page.locator(`#header-nav-panel-${longMenuKey} .nav-sub-link`).last().click({
+      timeout: 5_000,
+    });
+    await expect(page).toHaveURL(termsUrlPattern);
+  });
+});
+
 async function withBuiltLongSubmenuFixture(
   run: (ctx: {
     fixtureSite: Awaited<ReturnType<typeof loadSite>>;

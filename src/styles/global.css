@@ -981,6 +981,19 @@ html.drawer-open {
   .mobile-menu {
     display: none;
   }
+  /* Without the script on desktop, keep the header in normal flow and let an open submenu
+     panel expand to its full height so wrapped multi-row headers never push the last link
+     below the viewport. */
+  html:has(.site-header:not([data-nav-enhanced]):has(.nav-menu)) {
+    scroll-padding-top: 0;
+  }
+  .site-header:not([data-nav-enhanced]):has(.nav-menu) {
+    position: relative;
+  }
+  .site-header:not([data-nav-enhanced]) .nav-panel-inner {
+    max-height: none;
+    overflow-y: visible;
+  }
 }
 h1,
 h2,
