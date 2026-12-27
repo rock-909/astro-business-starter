@@ -7818,19 +7818,64 @@ test('inquiry form marks required fields visibly and programmatically with JS on
     }
     await expect(page.locator('.field:has(#message) .required-marker')).toHaveCount(0);
 
-    // Verify visible marker color in light, dark, and forced-colors modes.
-    const lightColor = await markers[0].evaluate((el) => getComputedStyle(el).color);
-    expect(lightColor).not.toBe('rgba(0, 0, 0, 0)');
+    // Verify required marker text-to-background contrast in light and dark themes
+    // (valid derived themes may reuse a single color that meets contrast on both surfaces).
+    const measureMarkerContrast = (marker: ReturnType<Page['locator']>) =>
+      marker.evaluate((el) => {
+        const blend = (fg: number[], bg: number[]) => {
+          const alpha = fg[3]! / 255;
+          return [
+            fg[0]! * alpha + bg[0]! * (1 - alpha),
+            fg[1]! * alpha + bg[1]! * (1 - alpha),
+            fg[2]! * alpha + bg[2]! * (1 - alpha),
+            255,
+          ];
+        };
+        const layers: number[][] = [];
+        for (let node: Element | null = el; node; node = node.parentElement) {
+          const bg = window.rgba(getComputedStyle(node).backgroundColor);
+          if (bg[3]! > 0) {
+            layers.push(bg);
+            if (bg[3] === 255) break;
+          }
+        }
+        let surface = [255, 255, 255, 255];
+        for (let i = layers.length - 1; i >= 0; i -= 1) {
+          surface = blend(layers[i]!, surface);
+        }
+        const style = getComputedStyle(el);
+        const rawFg = window.rgba(style.color);
+        const effectiveFgAlpha = rawFg[3]! * Number(style.opacity);
+        const fg = blend([rawFg[0]!, rawFg[1]!, rawFg[2]!, effectiveFgAlpha], surface);
+        const luminance = (channels: number[]) => {
+          const [r, g, b] = channels.slice(0, 3).map((value) => {
+            const channel = value / 255;
+            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+          });
+          return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
+        };
+        const [light, dark] = [luminance(fg), luminance(surface)].sort((a, b) => b - a);
+        return {
+          alpha: effectiveFgAlpha,
+          ratio: (light! + 0.05) / (dark! + 0.05),
+        };
+      });
 
-    await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
-    const darkColor = await markers[0].evaluate((el) => getComputedStyle(el).color);
-    expect(darkColor).not.toBe('rgba(0, 0, 0, 0)');
-    expect(darkColor).not.toBe(lightColor);
-    await page.evaluate(() => document.documentElement.removeAttribute('data-theme'));
+    for (const theme of ['light', 'dark'] as const) {
+      await themeButton(page, site, locale, theme).click();
+      await settled(page);
+      for (const marker of markers) {
+        const metrics = await measureMarkerContrast(marker);
+        expect(metrics.alpha, `${locale} ${theme} marker alpha`).toBeGreaterThan(0);
+        expect(metrics.ratio, `${locale} ${theme} marker contrast`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
 
     await page.emulateMedia({ forcedColors: 'active' });
-    const forcedColor = await markers[0].evaluate((el) => getComputedStyle(el).color);
-    expect(forcedColor).not.toBe('rgba(0, 0, 0, 0)');
+    for (const marker of markers) {
+      const forcedColor = await marker.evaluate((el) => getComputedStyle(el).color);
+      expect(forcedColor).not.toBe('rgba(0, 0, 0, 0)');
+    }
     await page.emulateMedia({ forcedColors: 'none' });
 
     // JS off: required controls stay visibly and programmatically marked, and <noscript> stays intact.
