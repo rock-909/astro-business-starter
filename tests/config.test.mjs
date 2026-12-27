@@ -3315,17 +3315,20 @@ test('custom footer navigation and support labels are preserved, fall back when 
 
 test('writeTemplateSite isolates working-copy staging without touching dist, wrangler deploy config, or secrets', () => {
   const repo = mkdtempSync(join(tmpdir(), 'astro-template-stage-'));
+  const externalDir = mkdtempSync(join(tmpdir(), 'astro-template-external-'));
+  const externalSentinel = join(externalDir, 'shared-config.txt');
+  const externalSentinelBytes = 'external-sentinel-original-bytes\n';
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-    ])
-      cpSync(resolve(name), join(repo, name), { recursive: true });
-    symlinkSync(resolve('node_modules'), join(repo, 'node_modules'), 'dir');
+    // Build a minimal synthetic checkout from scratch (never copying the live workspace).
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'public'), { recursive: true });
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    mkdirSync(join(repo, 'node_modules'), { recursive: true });
+    writeFileSync(join(repo, 'src/index.ts'), 'export const page = "v1";\n');
+    writeFileSync(join(repo, 'scripts/check.mjs'), '// synthetic script\n');
+    writeFileSync(join(repo, 'astro.config.mjs'), 'export default {};\n');
+    writeFileSync(join(repo, 'wrangler.jsonc'), '{"name":"synthetic-site"}\n');
+    writeFileSync(join(repo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
 
     // Synthetic production output, wrangler redirect, and private dotfiles in the checkout.
     mkdirSync(join(repo, 'dist/client'), { recursive: true });
@@ -3341,7 +3344,10 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
     writeFileSync(join(repo, '.dev.vars'), 'AIRTABLE_API_KEY=top-secret-dev-vars\n');
     writeFileSync(join(repo, '.git/HEAD'), 'ref: refs/heads/main\n');
     writeFileSync(join(repo, '.astro/types.d.ts'), '// synthetic\n');
-    writeFileSync(join(repo, 'src/.env.local'), 'SECRET=nested-secret\n');
+    // Symlink a nested private file to an external non-sensitive sentinel to verify
+    // staging excludes it without mutating or following through to the external target.
+    writeFileSync(externalSentinel, externalSentinelBytes);
+    symlinkSync(externalSentinel, join(repo, 'src/.env.local'), 'file');
 
     // Uncommitted new asset and modified content in the working copy.
     const uncommittedAsset = join(repo, 'public/uncommitted-check.txt');
@@ -3349,10 +3355,18 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
 
     const staged = writeTemplateSite(repo);
     assert.equal(staged, resolve(repo, templateRoot));
+    assert.equal(readFileSync(join(staged, 'src/index.ts'), 'utf8'), 'export const page = "v1";\n');
     assert.equal(
       readFileSync(join(staged, 'public/uncommitted-check.txt'), 'utf8'),
       'working-copy-v1\n',
     );
+    assert.equal(readFileSync(join(staged, 'scripts/check.mjs'), 'utf8'), '// synthetic script\n');
+    assert.equal(readFileSync(join(staged, 'astro.config.mjs'), 'utf8'), 'export default {};\n');
+    assert.equal(
+      readFileSync(join(staged, 'wrangler.jsonc'), 'utf8'),
+      '{"name":"synthetic-site"}\n',
+    );
+    assert.equal(readFileSync(join(staged, 'tsconfig.json'), 'utf8'), '{"compilerOptions":{}}\n');
     for (const forbidden of [
       '.env',
       '.env.production',
@@ -3368,23 +3382,39 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
         !existsSync(join(staged, forbidden)),
         `${forbidden} must not be copied into ${templateRoot}`,
       );
+    assert.ok(
+      !readdirSync(join(staged, 'src')).includes('.env.local'),
+      'symlinked src/.env.local must not be staged',
+    );
 
     // Re-staging reflects working-copy updates/deletions without stale reuse or recursion.
+    writeFileSync(join(repo, 'src/index.ts'), 'export const page = "v2";\n');
     rmSync(uncommittedAsset);
     writeFileSync(join(staged, 'stale-marker.txt'), 'stale\n');
     const restaged = writeTemplateSite(repo);
     assert.equal(restaged, staged);
+    assert.equal(
+      readFileSync(join(restaged, 'src/index.ts'), 'utf8'),
+      'export const page = "v2";\n',
+    );
     assert.ok(!existsSync(join(restaged, 'public/uncommitted-check.txt')));
     assert.ok(!existsSync(join(restaged, 'stale-marker.txt')));
     assert.ok(!existsSync(join(restaged, '.test-build')));
+    assert.ok(!readdirSync(join(restaged, 'src')).includes('.env.local'));
 
-    // Checkout dist/ and .wrangler/deploy/config.json remain byte-for-byte untouched.
+    // Checkout dist/, .wrangler/deploy/config.json, and external sentinel remain byte-for-byte untouched.
     assert.equal(readFileSync(join(repo, 'dist/client/index.html'), 'utf8'), distSentinel);
     assert.equal(
       readFileSync(join(repo, '.wrangler/deploy/config.json'), 'utf8'),
       wranglerSentinel,
     );
+    assert.equal(readFileSync(externalSentinel, 'utf8'), externalSentinelBytes);
+
+    // Removing the staged checkout temp dir also leaves the external sentinel untouched.
+    rmSync(repo, { recursive: true, force: true });
+    assert.equal(readFileSync(externalSentinel, 'utf8'), externalSentinelBytes);
   } finally {
     rmSync(repo, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
   }
 });
