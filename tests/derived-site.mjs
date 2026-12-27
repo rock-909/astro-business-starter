@@ -86,14 +86,29 @@ const writeOwnedFile = (root, filePath, content) => {
   writeFileSync(filePath, content);
 };
 
+const assertOwnedTestBuildDir = (repo) => {
+  const buildDir = resolve(repo, testBuildDir);
+  let stat;
+  try {
+    stat = lstatSync(buildDir);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSymbolicLink())
+    throw new Error(`Refusing to clean or stage inside symlinked ${testBuildDir}: ${buildDir}`);
+};
+
 // Clears only the two test output roots owned by `npm run build:test` without removing
 // unrelated files that may exist directly under `.test-build/`.
 export function clearTestBuildRoots(repo = '.') {
+  assertOwnedTestBuildDir(repo);
   rmSync(resolve(repo, templateRoot), { recursive: true, force: true });
   rmSync(resolve(repo, derivedRoot), { recursive: true, force: true });
 }
 
 function stageSite(repo, targetRoot, { filter } = {}) {
+  assertOwnedTestBuildDir(repo);
   const root = resolve(repo, targetRoot);
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
@@ -405,6 +420,7 @@ const setPath = (object, path, value) => {
 // Recreates the fixture source tree from the current checkout; its build lands in
 // `${derivedRoot}/dist`.
 export function writeDerivedSite(repo = '.') {
+  assertOwnedTestBuildDir(repo);
   const sourceRoutes = resolve(repo, 'src/site-routes.ts');
   const registry = readFileSync(sourceRoutes, 'utf8');
   const sourceFile = ts.createSourceFile(

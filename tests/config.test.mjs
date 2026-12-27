@@ -5,6 +5,7 @@ import { createServer as createHttpServer } from 'node:http';
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -3432,5 +3433,83 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
   } finally {
     rmSync(repo, { recursive: true, force: true });
     rmSync(externalDir, { recursive: true, force: true });
+  }
+});
+
+test('test build helpers reject symlinked .test-build parent and detach symlinked public/brand during derived staging', () => {
+  const linkedRepo = mkdtempSync(join(tmpdir(), 'astro-linked-build-repo-'));
+  const externalBuildDir = mkdtempSync(join(tmpdir(), 'astro-external-build-dir-'));
+  const brandRepo = mkdtempSync(join(tmpdir(), 'astro-linked-brand-repo-'));
+  const externalBrandDir = mkdtempSync(join(tmpdir(), 'astro-external-brand-dir-'));
+  try {
+    // 1. Symlinked `.test-build` parent pointing outside the workspace must fail early
+    // without removing or modifying anything in the external target directory.
+    mkdirSync(join(externalBuildDir, 'template'), { recursive: true });
+    mkdirSync(join(externalBuildDir, 'derived-site'), { recursive: true });
+    const extTemplateBytes = 'external-template-sentinel\n';
+    const extDerivedBytes = 'external-derived-sentinel\n';
+    const extSiblingBytes = 'external-sibling-sentinel\n';
+    writeFileSync(join(externalBuildDir, 'template/keep.txt'), extTemplateBytes);
+    writeFileSync(join(externalBuildDir, 'derived-site/keep.txt'), extDerivedBytes);
+    writeFileSync(join(externalBuildDir, 'sibling.txt'), extSiblingBytes);
+    symlinkSync(externalBuildDir, join(linkedRepo, testBuildDir), 'dir');
+
+    assert.throws(() => clearTestBuildRoots(linkedRepo), /symlinked \.test-build/);
+    assert.throws(() => writeTemplateSite(linkedRepo), /symlinked \.test-build/);
+    assert.throws(() => writeDerivedSite(linkedRepo), /symlinked \.test-build/);
+
+    assert.equal(lstatSync(join(linkedRepo, testBuildDir)).isSymbolicLink(), true);
+    assert.deepEqual(readdirSync(externalBuildDir).sort(), [
+      'derived-site',
+      'sibling.txt',
+      'template',
+    ]);
+    assert.deepEqual(readdirSync(join(externalBuildDir, 'template')), ['keep.txt']);
+    assert.deepEqual(readdirSync(join(externalBuildDir, 'derived-site')), ['keep.txt']);
+    assert.equal(
+      readFileSync(join(externalBuildDir, 'template/keep.txt'), 'utf8'),
+      extTemplateBytes,
+    );
+    assert.equal(
+      readFileSync(join(externalBuildDir, 'derived-site/keep.txt'), 'utf8'),
+      extDerivedBytes,
+    );
+    assert.equal(readFileSync(join(externalBuildDir, 'sibling.txt'), 'utf8'), extSiblingBytes);
+
+    // 2. Symlinked `public/brand` parent directory in a synthetic checkout must be detached
+    // before derived brand fixtures are written so external shared assets remain untouched.
+    const extLogoBytes = '<svg>external-shared-brand-sentinel</svg>\n';
+    writeFileSync(join(externalBrandDir, 'logo.svg'), extLogoBytes);
+    mkdirSync(join(brandRepo, 'src/content/fr'), { recursive: true });
+    mkdirSync(join(brandRepo, 'public'), { recursive: true });
+    mkdirSync(join(brandRepo, 'scripts'), { recursive: true });
+    mkdirSync(join(brandRepo, 'node_modules'), { recursive: true });
+    writeFileSync(
+      join(brandRepo, 'src/site-routes.ts'),
+      "export const localeTable = { fr: { label: 'Français' } } as const;\nexport const pages = [] as const;\nexport const navMenus = [] as const;\n",
+    );
+    writeFileSync(
+      join(brandRepo, 'src/content/fr/messages.json'),
+      JSON.stringify({ navigation: { menus: {} } }),
+    );
+    writeFileSync(join(brandRepo, 'astro.config.mjs'), 'export default {};\n');
+    writeFileSync(join(brandRepo, 'wrangler.jsonc'), '{"name":"synthetic-brand-site"}\n');
+    writeFileSync(join(brandRepo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
+    symlinkSync(externalBrandDir, join(brandRepo, 'public/brand'), 'dir');
+
+    const stagedDerived = writeDerivedSite(brandRepo);
+    assert.equal(lstatSync(join(stagedDerived, 'public/brand')).isSymbolicLink(), false);
+    assert.ok(
+      readFileSync(join(stagedDerived, 'public/brand/logo.svg'), 'utf8').includes('Northwind'),
+    );
+    assert.ok(existsSync(join(stagedDerived, 'public/brand/favicon.svg')));
+    assert.ok(existsSync(join(stagedDerived, 'public/brand/share.png')));
+    assert.deepEqual(readdirSync(externalBrandDir), ['logo.svg']);
+    assert.equal(readFileSync(join(externalBrandDir, 'logo.svg'), 'utf8'), extLogoBytes);
+  } finally {
+    rmSync(linkedRepo, { recursive: true, force: true });
+    rmSync(externalBuildDir, { recursive: true, force: true });
+    rmSync(brandRepo, { recursive: true, force: true });
+    rmSync(externalBrandDir, { recursive: true, force: true });
   }
 });
