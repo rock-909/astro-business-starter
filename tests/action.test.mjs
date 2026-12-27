@@ -1,22 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parse } from 'devalue';
-import {
-  cpSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import {
   startHarness,
   action,
@@ -27,7 +14,8 @@ import {
   defaultState,
 } from './harness.mjs';
 import { derivedRoot, minimalPng } from './derived-site.mjs';
-import { loadSite, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
+import { loadSite, testOfflineEnv } from './site-config.mjs';
+import { buildSitemapFixture, createSitemapFixture } from './sitemap-fixture.mjs';
 import { readinessIssues } from '../scripts/readiness.mjs';
 import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import {
@@ -1039,38 +1027,9 @@ for (const root of ['.', derivedRoot]) {
 }
 
 test('workerd /sitemap.xml omits 2026-02-30 and retains 2024-02-29 on a derived site', async () => {
-  const fixture = mkdtempSync(join(tmpdir(), 'astro-workerd-sitemap-lastmod-'));
+  const { fixture, outDir } = createSitemapFixture({ prefix: 'astro-workerd-sitemap-lastmod-' });
   let h;
   try {
-    // Build a self-contained fixture with deterministic routes, copy, and owned public/ assets
-    // so this test is completely independent of owner page counts, sitemap choices, copy, and
-    // checkout symlinks (including a top-level src symlink).
-    const srcSource = realpathSync(resolve('src'));
-    const excludedSrcPaths = new Set([
-      join(srcSource, 'content'),
-      join(srcSource, 'site-routes.ts'),
-      join(srcSource, 'site-data.json'),
-    ]);
-    const fixtureSrc = join(fixture, 'src');
-    cpSync(srcSource, fixtureSrc, {
-      recursive: true,
-      filter: (source) => !excludedSrcPaths.has(source),
-    });
-    const fixtureRealRoot = realpathSync(fixture);
-    const fixtureSrcStat = lstatSync(fixtureSrc);
-    assert.ok(
-      fixtureSrcStat.isDirectory() &&
-        !fixtureSrcStat.isSymbolicLink() &&
-        realpathSync(fixtureSrc) === join(fixtureRealRoot, 'src'),
-      'fixture src must be a real directory inside the temporary fixture',
-    );
-    for (const name of ['scripts', 'astro.config.mjs', 'tsconfig.json']) {
-      cpSync(realpathSync(resolve(name)), join(fixture, name), { recursive: true });
-    }
-    writeFileSync(join(fixture, 'wrangler.jsonc'), readFileSync(resolve('wrangler.jsonc'), 'utf8'));
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
-
     mkdirSync(join(fixture, 'public/brand'), { recursive: true });
     writeFileSync(join(fixture, 'public/brand/share.png'), minimalPng);
     writeFileSync(
@@ -1328,19 +1287,7 @@ export function unlocalizedPath(pathname: string): string {
       PUBLIC_SITE_URL: fixtureEnv.PUBLIC_SITE_URL,
       ...testOfflineEnv,
     };
-    const outDir = join(fixture, 'dist');
-    const result = spawnSync(
-      process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', outDir],
-      {
-        cwd: fixture,
-        env,
-        encoding: 'utf8',
-        ...testBuildSpawnOptions,
-      },
-    );
-    assert.ifError(result.error);
-    assert.equal(result.status, 0, result.stdout + result.stderr);
+    buildSitemapFixture(fixture, { env, outDir });
 
     const builtSite = await loadSite(fixture, env);
     h = await startHarness({ root: fixture });
