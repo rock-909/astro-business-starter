@@ -13,7 +13,8 @@ const HTML_TYPES = new Set(['text/html', 'application/xhtml+xml']);
 const DOWNLOAD_SUFFIX =
   /\.(?:pdf|zip|csv|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|tar|gz|tgz|bz2|xz|7z|rar|st(?:ep|p)|ig(?:es|s)|dxf|dwg)$/i;
 
-const normPath = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p);
+const normPath = (p: string) =>
+  (p.length > 1 ? p.replace(/\/+$/, '') : p).replace(/%[0-9a-f]{2}/gi, (m) => m.toUpperCase());
 const isSameLoopback = (u: URL, o: URL) =>
   (u.protocol === 'http:' || u.protocol === 'https:') &&
   u.origin === o.origin &&
@@ -167,12 +168,24 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
   const contactPath = site.pathFor(site.locales[0], 'contact');
   const otherLocale = site.locales.find((l) => l !== site.locales[0]);
   const guidesRawPath = '/downloads/guías';
+  const guidesSlashPath = '/downloads/gu/ías';
   const guidesPath = otherLocale ? `/${otherLocale}${guidesRawPath}` : guidesRawPath;
   const guidesEncoded = new URL(guidesPath, origin).pathname;
+  const guidesSlashEncoded = new URL(guidesSlashPath, origin).pathname;
+  const guideVariants = [
+    guidesRawPath,
+    '/downloads/gu%C3%ADas',
+    '/downloads/gu%c3%adas?v=lower#part',
+  ].flatMap((p) => (otherLocale ? [p, `/${otherLocale}${p}`] : [p]));
   const baseSite: SiteLike = {
     locales: [site.locales[0]],
-    pages: [homePage, { key: 'contact', path: guidesRawPath }],
-    pathFor: (l, k) => (k === 'contact' ? guidesPath : site.pathFor(l, k)),
+    pages: [
+      homePage,
+      { key: 'contact', path: guidesRawPath },
+      { key: 'privacy', path: guidesSlashPath },
+    ],
+    pathFor: (l, k) =>
+      k === 'contact' ? guidesPath : k === 'privacy' ? guidesSlashPath : site.pathFor(l, k),
     unlocalizedPath: site.unlocalizedPath,
   };
   const r = (status: number, headers?: Record<string, string>): ResponseInit => ({
@@ -184,8 +197,8 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
     '/downloads/a%20%E6%89%8B%E5%86%8C.pdf': r(200, { 'content-type': 'application/pdf' }),
     '/downloads/moved.pdf': r(308, { location: '/downloads/a.bin' }),
     '/downloads/a.bin': r(200, { 'content-type': 'application/octet-stream' }),
-    [new URL(guidesRawPath, origin).pathname]: html200,
     [guidesEncoded]: html200,
+    '/downloads/gu%2F%C3%ADas': html200,
     '/downloads/guide.html': html200,
     [contactPath]: html200,
     [`${contactPath}/`]: r(301, { location: contactPath }),
@@ -218,12 +231,12 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
   const err = (p: string, href: string, why: string) =>
     `${p}: broken local download link "${href}" (${why})`;
 
-  const rawGuideLink = otherLocale ? `<a href="${guidesRawPath}">RU</a>` : '';
   pages = {
     [normPath(homePath)]: main(
-      `<a href="/downloads/a%20手册.pdf?v=1#p=2">U</a><a href="/downloads/moved.pdf">308</a>${rawGuideLink}<a href="${guidesPath}">R</a><a href="${guidesPath}" download>RD</a><a href="/downloads/guide.html">H</a><a href="${contactPath}/" download>DL</a><a href="/downloads/ext.pdf">E302</a><a href="/downloads/hd.zip">405</a><a href="/docs/v2.0">Dot</a><a href="${contactPath}">O</a><a href="#s">H</a><a href="https://example.invalid/a.pdf">E</a><a href="//cdn.example.invalid/a.pdf">P</a><a href="mailto:a@example.invalid">M</a><a href="tel:+1234">T</a>`,
+      `<a href="/downloads/a%20手册.pdf?v=1#p=2">U</a><a href="/downloads/moved.pdf">308</a>${guideVariants.map((h) => `<a href="${h}">R</a>`).join('')}<a href="${guidesPath}" download>RD</a><a href="/downloads/guide.html">H</a><a href="${contactPath}/" download>DL</a><a href="/downloads/ext.pdf">E302</a><a href="/downloads/hd.zip">405</a><a href="/docs/v2.0">Dot</a><a href="${contactPath}">O</a><a href="#s">H</a><a href="https://example.invalid/a.pdf">E</a><a href="//cdn.example.invalid/a.pdf">P</a><a href="mailto:a@example.invalid">M</a><a href="tel:+1234">T</a>`,
     ),
     [normPath(guidesEncoded)]: main('<p>Zero downloads</p>'),
+    [normPath(guidesSlashEncoded)]: main('<p>Zero downloads</p>'),
   };
   expect(await collectBrokenLocalDownloads(page, baseSite, origin, stubFetch)).toEqual([]);
   expect(rangeCanceled).toBe(true);
@@ -241,10 +254,12 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
   ]);
 
   pages[normPath(homePath)] = main(
-    '<a href="/downloads/missing.pdf">404</a><a href="/downloads/old.pdf">302H</a><a href="/downloads/204.pdf">204</a><a href="/downloads/r204.pdf">r204</a><a href="/downloads/205.pdf">205</a>',
+    '<a href="/downloads/missing.pdf">404</a><a href="/downloads/gu%2fías">SL</a><a href="/downloads/gu%2Fías">SU</a><a href="/downloads/old.pdf">302H</a><a href="/downloads/204.pdf">204</a><a href="/downloads/r204.pdf">r204</a><a href="/downloads/205.pdf">205</a>',
   );
   expect(await collectBrokenLocalDownloads(page, baseSite, origin, stubFetch)).toEqual([
     err(homePath, '/downloads/missing.pdf', 'status 404'),
+    err(homePath, '/downloads/gu%2fías', 'status 404'),
+    err(homePath, '/downloads/gu%2Fías', 'unexpected text/html response'),
     err(
       homePath,
       '/downloads/old.pdf',
