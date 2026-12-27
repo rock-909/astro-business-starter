@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import type { Locator } from '@playwright/test';
 import { test, expect, type Page, type Site } from './site-test';
 import { axeViolations, violatedRules } from './axe';
+import { installColorProbe, measureContrast } from './color-contrast';
 import { startHarness } from './harness.mjs';
 import { testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
@@ -234,6 +235,243 @@ test('inquiry form toggles aria-describedby and clears error text on recovery', 
   }
 });
 
+test('inquiry form keeps #submit-helper and #draft-error live regions mounted in the accessibility tree', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const controllableWidgetScript = `window.turnstile={render(el,options){window.__turnstileOptions=options;el.style.display='block';el.style.width='300px';options.callback('fixture-token');return 'fixture-widget';},reset(){}};`;
+  await page.route(
+    'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
+    (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: controllableWidgetScript,
+      }),
+  );
+
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('DOM.enable');
+  await cdp.send('Accessibility.enable');
+
+  const axLiveNode = async (selector: string) => {
+    const { root } = await cdp.send('DOM.getDocument', { depth: -1 });
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+    if (!nodeId) return null;
+    const { node } = await cdp.send('DOM.describeNode', { nodeId });
+    const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+    const axNode = nodes.find((entry) => entry.backendDOMNodeId === node.backendNodeId);
+    if (!axNode) return null;
+    const live = axNode.properties?.find((prop) => prop.name === 'live')?.value?.value;
+    return {
+      role: axNode.role?.value,
+      ignored: Boolean(axNode.ignored),
+      live: typeof live === 'string' ? live : null,
+    };
+  };
+
+  const liveRegionBox = (selector: string) =>
+    page.locator(selector).evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        hidden: (el as HTMLElement).hidden,
+        display: style.display,
+        marginTop: style.marginTop,
+        height: rect.height,
+      };
+    });
+
+  await page.goto(site.pathFor(site.locales[0], 'home'));
+  await rejectCookies(page, site);
+
+  for (const locale of site.locales) {
+    const f = site.messages(locale).inquiry.form;
+    await page.evaluate(() => sessionStorage.clear());
+    await page.goto(site.pathFor(locale, 'contact'));
+
+    const submit = page.locator('[data-submit]');
+    const submitHelper = page.locator('#submit-helper');
+
+    // No draft, Turnstile ready: #submit-helper is mounted in AX tree with collapsed spacing.
+    await expect(submit).toBeEnabled();
+    await expect(submit).not.toHaveAttribute('aria-describedby');
+    await expect(submitHelper).toHaveText('');
+    expect(await liveRegionBox('#submit-helper'), `${locale} empty submit-helper box`).toEqual({
+      hidden: false,
+      display: 'block',
+      marginTop: '0px',
+      height: 0,
+    });
+    expect(await axLiveNode('#submit-helper'), `${locale} empty submit-helper AX`).toEqual({
+      role: 'status',
+      ignored: false,
+      live: 'polite',
+    });
+
+    if (f.draft) {
+      await expect(page.locator('[data-draft-notice]')).toBeHidden();
+      const hiddenDraftAx = await axLiveNode('#draft-error');
+      expect(
+        hiddenDraftAx === null || hiddenDraftAx.ignored,
+        `${locale} #draft-error hidden while no draft exists`,
+      ).toBe(true);
+    }
+
+    // Populating #submit-helper attaches aria-describedby when helper copy is non-empty;
+    // an empty configured helper omits aria-describedby while keeping #submit-helper in AX.
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'expired-callback'
+      ]!(),
+    );
+    await expect(submit).toBeDisabled();
+    await expect(page.locator('[data-verification-status]')).toHaveText(f.turnstile.expired);
+    if (f.submitHelper.verificationExpired) {
+      await expect(submit).toHaveAttribute('aria-describedby', 'submit-helper');
+    } else {
+      await expect(submit).not.toHaveAttribute('aria-describedby');
+      expect(
+        await liveRegionBox('#submit-helper'),
+        `${locale} empty expired submit-helper box`,
+      ).toEqual({
+        hidden: false,
+        display: 'block',
+        marginTop: '0px',
+        height: 0,
+      });
+    }
+    await expect(submitHelper).toHaveText(f.submitHelper.verificationExpired);
+    expect(await axLiveNode('#submit-helper'), `${locale} expired submit-helper AX`).toEqual({
+      role: 'status',
+      ignored: false,
+      live: 'polite',
+    });
+
+    await page.evaluate(() =>
+      (
+        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+      ).__turnstileOptions.callback('fixture-token'),
+    );
+    await expect(submit).toBeEnabled();
+    await expect(submit).not.toHaveAttribute('aria-describedby');
+    await expect(submitHelper).toHaveText('');
+    expect(await axLiveNode('#submit-helper'), `${locale} cleared submit-helper AX`).toEqual({
+      role: 'status',
+      ignored: false,
+      live: 'polite',
+    });
+
+    // Pending submission keeps #submit-helper mounted and empty without stale aria-describedby.
+    await request.post(controlURL, { data: { delay: 800 } });
+    try {
+      await page.getByLabel(f.fullName, { exact: true }).fill('Clara Mendoza');
+      await page.getByLabel(f.email, { exact: true }).fill('clara.mendoza@northstar.test');
+      await page
+        .getByLabel(`${f.message} (${f.optional})`, { exact: true })
+        .fill('Checking pending live region state.');
+      await submit.click();
+
+      await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'true');
+      await expect(submit).not.toHaveAttribute('aria-describedby');
+      await expect(submitHelper).toHaveText('');
+      expect(await liveRegionBox('#submit-helper'), `${locale} pending submit-helper box`).toEqual({
+        hidden: false,
+        display: 'block',
+        marginTop: '0px',
+        height: 0,
+      });
+      expect(await axLiveNode('#submit-helper'), `${locale} pending submit-helper AX`).toEqual({
+        role: 'status',
+        ignored: false,
+        live: 'polite',
+      });
+      await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'false');
+    } finally {
+      await request.post(controlURL, { data: { delay: 0 } });
+    }
+
+    if (!f.draft) continue;
+
+    // Restored draft: #draft-error is mounted in AX tree BEFORE any discard failure.
+    await page.evaluate(() => {
+      sessionStorage.setItem(
+        'inquiry-draft',
+        JSON.stringify({
+          fullName: 'Clara Mendoza',
+          email: 'clara.mendoza@northstar.test',
+          message: 'Restored draft message.',
+        }),
+      );
+    });
+    await page.reload();
+
+    const notice = page.locator('[data-draft-notice]');
+    const draftError = page.locator('#draft-error');
+    const discard = page.locator('[data-draft-discard]');
+
+    await expect(notice).toBeVisible();
+    await expect(discard).not.toHaveAttribute('aria-describedby');
+    await expect(draftError).toHaveText('');
+    expect(await liveRegionBox('#draft-error'), `${locale} empty draft-error box`).toEqual({
+      hidden: false,
+      display: 'block',
+      marginTop: '0px',
+      height: 0,
+    });
+    expect(await axLiveNode('#draft-error'), `${locale} pre-error draft-error AX`).toEqual({
+      role: 'alert',
+      ignored: false,
+      live: 'assertive',
+    });
+
+    // Trigger discard failure: populates alert and attaches aria-describedby on discard button.
+    await page.evaluate(() => {
+      const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+      w.__origRemoveItem = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key: string) {
+        if (this === window.sessionStorage && key === 'inquiry-draft') {
+          throw new DOMException('Storage removal denied', 'SecurityError');
+        }
+        return w.__origRemoveItem!.call(this, key);
+      };
+    });
+    await discard.click();
+
+    await expect(draftError).toHaveText(
+      `${f.statusPrefix.error} ${f.draft.discardFailed ?? f.draft.discard}`,
+    );
+    await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
+    await expect(discard).toBeFocused();
+    expect(await axLiveNode('#draft-error'), `${locale} failed draft-error AX`).toEqual({
+      role: 'alert',
+      ignored: false,
+      live: 'assertive',
+    });
+
+    // Retry succeeds: notice hides, #draft-error leaves AX tree, aria-describedby clears.
+    await page.evaluate(() => {
+      const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+      if (w.__origRemoveItem) {
+        Storage.prototype.removeItem = w.__origRemoveItem;
+        delete w.__origRemoveItem;
+      }
+    });
+    await page.keyboard.press('Enter');
+
+    await expect(notice).toBeHidden();
+    await expect(draftError).toHaveText('');
+    await expect(discard).not.toHaveAttribute('aria-describedby');
+    const clearedDraftAx = await axLiveNode('#draft-error');
+    expect(
+      clearedDraftAx === null || clearedDraftAx.ignored,
+      `${locale} #draft-error hidden after discard succeeds`,
+    ).toBe(true);
+  }
+});
+
 // The check above is only worth something if it fails: a field that loses its label and
 // text that loses its contrast must both be reported.
 test('axe reports a field without a label and text without contrast', async ({ page, site }) => {
@@ -258,38 +496,11 @@ test('axe reports a field without a label and text without contrast', async ({ p
   expect(rules).toContain('color-contrast');
 });
 
-async function measureContrast(page: Page, fgColor: string, bgColor: string): Promise<number> {
-  return page.evaluate(
-    ([fg, bg]) => {
-      const toSrgb = (value: string): [number, number, number] => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 1;
-        canvas.height = 1;
-        const ctx = canvas.getContext('2d')!;
-        ctx.fillStyle = value;
-        ctx.fillRect(0, 0, 1, 1);
-        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
-        return [r, g, b];
-      };
-      const luminance = ([r, g, b]: [number, number, number]) => {
-        const [rl, gl, bl] = [r, g, b].map((c) => {
-          const s = c / 255;
-          return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-        });
-        return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
-      };
-      const l1 = luminance(toSrgb(fg));
-      const l2 = luminance(toSrgb(bg));
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-    },
-    [fgColor, bgColor],
-  );
-}
-
 for (const theme of themes) {
   test.describe(`control borders and non-text contrast, ${theme} theme`, () => {
     test.use({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
     test.beforeEach(async ({ page }) => {
+      await installColorProbe(page);
       await page.addInitScript((value) => localStorage.setItem('theme', value), theme);
     });
 
@@ -1134,5 +1345,391 @@ test('cookie banner keeps short fixture single-row on desktop and wraps longer t
         await verifyLongFixture(url, locale, cookieByLocale[locale]);
       },
     );
+  }
+});
+
+test('footer columns and cookie settings control stay within visualViewport across 200% text scaling, viewports, and long localized copy', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  test.setTimeout(90_000);
+  const context = await browser.newContext({
+    baseURL,
+    hasTouch: true,
+    viewport: { width: 320, height: 568 },
+  });
+  try {
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+
+    const setRootFontPx = async (px: number) => {
+      await cdp.send('Page.setFontSizes', {
+        fontSizes: { standard: px, fixed: Math.round(px * 0.8125) },
+      });
+    };
+
+    const readFooterMetrics = async () =>
+      page.evaluate(() => {
+        const vv = window.visualViewport!;
+        const footer = document.querySelector<HTMLElement>('.site-footer')!;
+        const footerTop = footer.querySelector<HTMLElement>('.footer-top')!;
+        const footerColumns = footer.querySelector<HTMLElement>('.footer-columns')!;
+        const columns = [...footerColumns.querySelectorAll<HTMLElement>(':scope > div')].map(
+          (col) => {
+            const r = col.getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width };
+          },
+        );
+        const controls = [...footer.querySelectorAll<HTMLElement>('.footer-link, .footer-title')]
+          .filter((el) => getComputedStyle(el).display !== 'none')
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            const col = el.closest<HTMLElement>('.footer-columns > div');
+            const colRect = col?.getBoundingClientRect() ?? null;
+            return {
+              text: el.textContent?.trim() ?? '',
+              isConsentTrigger: el.hasAttribute('data-open-consent'),
+              left: r.left,
+              right: r.right,
+              width: r.width,
+              height: r.height,
+              columnRight: colRect ? colRect.right : null,
+            };
+          });
+        return {
+          rootFontSize: getComputedStyle(document.documentElement).fontSize,
+          scrollWidth: document.documentElement.scrollWidth,
+          visualViewportWidth: vv.width,
+          visualViewportScale: vv.scale,
+          footerScrollWidth: footer.scrollWidth,
+          footerTopDirection: getComputedStyle(footerTop).flexDirection,
+          gridTrackCount: getComputedStyle(footerColumns).gridTemplateColumns.split(' ').length,
+          columns,
+          controls,
+        };
+      });
+
+    const assertNoFooterOverflow = async (
+      viewport: { width: number; height: number },
+      rootPx: number,
+      label: string,
+      expectedConsentLabel?: string,
+    ) => {
+      const m = await readFooterMetrics();
+      expect(m.rootFontSize, `${label} root font size`).toBe(`${rootPx}px`);
+      expect(m.visualViewportWidth, `${label} visualViewport.width`).toBe(viewport.width);
+      expect(m.visualViewportScale, `${label} visualViewport.scale`).toBe(1);
+      expect(
+        m.scrollWidth,
+        `${label} documentElement.scrollWidth <= visualViewport.width`,
+      ).toBeLessThanOrEqual(m.visualViewportWidth);
+      expect(
+        m.footerScrollWidth,
+        `${label} .site-footer scrollWidth <= visualViewport.width`,
+      ).toBeLessThanOrEqual(m.visualViewportWidth);
+
+      const consentControl = m.controls.find((c) => c.isConsentTrigger);
+      expect(consentControl, `${label} [data-open-consent] rendered`).toBeDefined();
+      if (expectedConsentLabel) {
+        expect(consentControl!.text, `${label} [data-open-consent] label`).toBe(
+          expectedConsentLabel,
+        );
+      }
+
+      for (const control of m.controls) {
+        expect(control.width, `${label} "${control.text}" width > 0`).toBeGreaterThan(0);
+        expect(control.height, `${label} "${control.text}" height > 0`).toBeGreaterThan(0);
+        expect(control.left, `${label} "${control.text}" left >= 0`).toBeGreaterThanOrEqual(-0.5);
+        expect(
+          control.right,
+          `${label} "${control.text}" right <= visualViewport.width`,
+        ).toBeLessThanOrEqual(m.visualViewportWidth + 0.5);
+        if (control.columnRight !== null) {
+          expect(
+            control.right,
+            `${label} "${control.text}" stays inside its column track`,
+          ).toBeLessThanOrEqual(control.columnRight + 0.5);
+        }
+      }
+      return m;
+    };
+
+    const assertBothBannerStates = async (
+      locale: Site['locales'][number],
+      viewport: { width: number; height: number },
+      rootPx: number,
+      label: string,
+      expectedConsentLabel?: string,
+    ) => {
+      const { cookie } = site.messages(locale);
+      const banner = page.getByRole('region', { name: cookie.title });
+      await expect(banner, `${label} cookie banner visible`).toBeVisible();
+      const collapsed = await assertNoFooterOverflow(
+        viewport,
+        rootPx,
+        `${label} (collapsed banner)`,
+        expectedConsentLabel,
+      );
+
+      const customize = banner.locator('[data-consent-customize]');
+      await customize.click();
+      await expect(customize).toHaveAttribute('aria-expanded', 'true');
+      await assertNoFooterOverflow(
+        viewport,
+        rootPx,
+        `${label} (expanded banner)`,
+        expectedConsentLabel,
+      );
+      return collapsed;
+    };
+
+    const tabToFooterConsentTrigger = async (label: string) => {
+      const firstFooterLink = page.locator('.footer-columns .footer-link').first();
+      await firstFooterLink.focus();
+
+      const maxTabs = await page.evaluate(() => {
+        const footerColumns = document.querySelector('.footer-columns');
+        if (!footerColumns) return 0;
+        const focusables = footerColumns.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        return focusables.length + 1;
+      });
+
+      const readFocusState = async () =>
+        page.evaluate(() => {
+          const footerColumns = document.querySelector('.footer-columns');
+          const active = document.activeElement;
+          const isConsent =
+            active instanceof HTMLElement &&
+            active.hasAttribute('data-open-consent') &&
+            active.tabIndex >= 0;
+          const inFooterColumns = Boolean(
+            footerColumns && active && footerColumns.contains(active),
+          );
+          const isFirstFooterLink = active === footerColumns?.querySelector('.footer-link');
+          return { isConsent, inFooterColumns, isFirstFooterLink };
+        });
+
+      const initial = await readFocusState();
+      let reachedConsent = initial.isConsent;
+
+      if (!reachedConsent) {
+        for (let step = 0; step < maxTabs; step += 1) {
+          await page.keyboard.press('Tab');
+          const state = await readFocusState();
+          if (state.isConsent) {
+            reachedConsent = true;
+            break;
+          }
+          if (!state.inFooterColumns || state.isFirstFooterLink) {
+            break;
+          }
+        }
+      }
+
+      expect(reachedConsent, `${label} Tab reaches [data-open-consent]`).toBe(true);
+    };
+
+    for (const locale of site.locales) {
+      const { cookie } = site.messages(locale);
+      const homeUrl = site.pathFor(locale, 'home');
+
+      // 320x568 at 200% text (32px root): stacks cleanly to 1 column, zero overflow.
+      await setRootFontPx(32);
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.goto(homeUrl);
+      const narrow200 = await assertBothBannerStates(
+        locale,
+        { width: 320, height: 568 },
+        32,
+        `${locale} 320x568 @200%`,
+        cookie.settings,
+      );
+      if (narrow200.columns.length >= 2) {
+        expect(
+          narrow200.columns[1].top,
+          `${locale} 320x568 @200% footer columns stack vertically`,
+        ).toBeGreaterThanOrEqual(narrow200.columns[0].bottom - 0.5);
+      }
+
+      // Real Tab/Enter keyboard focus on footer cookie settings control at 320x568 @200%.
+      await page.getByRole('button', { name: cookie.rejectAll, exact: true }).click();
+      const banner = page.getByRole('region', { name: cookie.title });
+      await expect(banner).toBeHidden();
+      await tabToFooterConsentTrigger(`${locale} 320x568 @200%`);
+      await assertNoFooterOverflow(
+        { width: 320, height: 568 },
+        32,
+        `${locale} 320x568 @200% focused [data-open-consent]`,
+        cookie.settings,
+      );
+      await page.keyboard.press('Enter');
+      await expect(banner, `${locale} Enter on [data-open-consent] opens banner`).toBeVisible();
+      await expect(banner.locator('[data-consent-customize]')).toBeFocused();
+      await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+
+      // 320x568 at 100% text (16px root): preserves 2-column mobile footer alignment.
+      await setRootFontPx(16);
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.goto(homeUrl);
+      const narrow100 = await assertBothBannerStates(
+        locale,
+        { width: 320, height: 568 },
+        16,
+        `${locale} 320x568 @100%`,
+        cookie.settings,
+      );
+      if (narrow100.columns.length >= 2) {
+        expect(
+          Math.abs(narrow100.columns[0].top - narrow100.columns[1].top),
+          `${locale} 320x568 @100% keeps 2 columns side-by-side`,
+        ).toBeLessThan(2);
+        expect(narrow100.columns[1].left).toBeGreaterThanOrEqual(narrow100.columns[0].right - 0.5);
+      }
+
+      // 390x844 at 100% (2 columns) and 200% (stacked, zero overflow).
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(homeUrl);
+      const phone100 = await assertNoFooterOverflow(
+        { width: 390, height: 844 },
+        16,
+        `${locale} 390x844 @100%`,
+        cookie.settings,
+      );
+      if (phone100.columns.length >= 2) {
+        expect(
+          Math.abs(phone100.columns[0].top - phone100.columns[1].top),
+          `${locale} 390x844 @100% keeps 2 columns side-by-side`,
+        ).toBeLessThan(2);
+      }
+      await setRootFontPx(32);
+      await page.goto(homeUrl);
+      await assertNoFooterOverflow(
+        { width: 390, height: 844 },
+        32,
+        `${locale} 390x844 @200%`,
+        cookie.settings,
+      );
+
+      // 1280x800 desktop at 100% (3-column grid, row footer-top) and 200% (zero overflow).
+      await setRootFontPx(16);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(homeUrl);
+      const desktop100 = await assertNoFooterOverflow(
+        { width: 1280, height: 800 },
+        16,
+        `${locale} 1280x800 @100%`,
+        cookie.settings,
+      );
+      expect(desktop100.footerTopDirection, `${locale} desktop footer-top row`).toBe('row');
+      expect(desktop100.gridTrackCount, `${locale} desktop 3-column footer`).toBe(3);
+
+      await setRootFontPx(32);
+      await page.goto(homeUrl);
+      await assertNoFooterOverflow(
+        { width: 1280, height: 800 },
+        32,
+        `${locale} 1280x800 @200%`,
+        cookie.settings,
+      );
+    }
+
+    // Long localized wording + analytics vs no-analytics configuration check (derived-site safe).
+    const primaryLocale = site.locales[0];
+    const primaryHome = site.pathFor(primaryLocale, 'home');
+    await setRootFontPx(32);
+    await page.setViewportSize({ width: 320, height: 568 });
+
+    for (const variant of [
+      {
+        name: 'long-spanish-copy no-analytics',
+        label: 'Configuración de cookies',
+        gaId: '',
+      },
+      {
+        name: 'long-unbroken-copy with-analytics',
+        label: 'DatenschutzeinstellungenFürCookies',
+        gaId: 'G-TEST123456',
+      },
+    ]) {
+      const routeHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        if (route.request().resourceType() !== 'document') return route.continue();
+        const response = await route.fetch();
+        let html = await response.text();
+        html = html.replace(/data-ga-id(?:="[^"]*")?/, `data-ga-id="${variant.gaId}"`);
+        html = html.replace(
+          /(<button[^>]*data-open-consent[^>]*>)[\s\S]*?(<\/button>)/,
+          `$1${variant.label}$2`,
+        );
+        await route.fulfill({ response, body: html });
+      };
+      await page.route((url) => url.pathname === primaryHome, routeHandler);
+      try {
+        await page.goto(primaryHome);
+        await expect(page.locator('body')).toHaveAttribute('data-ga-id', variant.gaId);
+        await assertBothBannerStates(
+          primaryLocale,
+          { width: 320, height: 568 },
+          32,
+          `${primaryLocale} ${variant.name} 320x568 @200%`,
+          variant.label,
+        );
+      } finally {
+        await page.unroute((url) => url.pathname === primaryHome, routeHandler);
+      }
+    }
+
+    // Derived sites may add arbitrary footer links (>20) before [data-open-consent].
+    const primaryCookie = site.messages(primaryLocale).cookie;
+    const manyLinksRouteHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const response = await route.fetch();
+      const extraSupportLinks = Array.from(
+        { length: 20 },
+        (_, i) =>
+          `<li><a class="footer-link" href="#support-doc-${i + 1}">Support Guide ${i + 1}</a></li>`,
+      ).join('');
+      const html = (await response.text()).replace(
+        '<li data-open-consent-item>',
+        `${extraSupportLinks}<li data-open-consent-item>`,
+      );
+      await route.fulfill({ response, body: html });
+    };
+    await page.route((url) => url.pathname === primaryHome, manyLinksRouteHandler);
+    try {
+      await page.goto(primaryHome);
+      const precedingLinksCount = await page.evaluate(() => {
+        const links = [...document.querySelectorAll('.footer-columns .footer-link')];
+        return links.findIndex((el) => el.hasAttribute('data-open-consent'));
+      });
+      expect(
+        precedingLinksCount,
+        `${primaryLocale} has >=20 preceding footer links before [data-open-consent]`,
+      ).toBeGreaterThanOrEqual(20);
+
+      await page.getByRole('button', { name: primaryCookie.rejectAll, exact: true }).click();
+      const banner = page.getByRole('region', { name: primaryCookie.title });
+      await expect(banner).toBeHidden();
+      await tabToFooterConsentTrigger(`${primaryLocale} 20+ preceding links 320x568 @200%`);
+      await assertNoFooterOverflow(
+        { width: 320, height: 568 },
+        32,
+        `${primaryLocale} 20+ preceding links 320x568 @200% focused [data-open-consent]`,
+        primaryCookie.settings,
+      );
+      await page.keyboard.press('Enter');
+      await expect(
+        banner,
+        `${primaryLocale} 20+ preceding links Enter on [data-open-consent] opens banner`,
+      ).toBeVisible();
+      await expect(banner.locator('[data-consent-customize]')).toBeFocused();
+      await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    } finally {
+      await page.unroute((url) => url.pathname === primaryHome, manyLinksRouteHandler);
+    }
+  } finally {
+    await context.close();
   }
 });
