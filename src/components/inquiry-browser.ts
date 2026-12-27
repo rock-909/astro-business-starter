@@ -77,10 +77,7 @@ function disabledReason(): string {
 }
 function clearDraftDiscardError() {
   if (draftNotice) delete draftNotice.dataset.state;
-  if (draftError) {
-    draftError.replaceChildren();
-    draftError.hidden = true;
-  }
+  if (draftError) draftError.replaceChildren();
   discardDraftButton?.removeAttribute('aria-describedby');
 }
 function showDraftDiscardError() {
@@ -90,7 +87,6 @@ function showDraftDiscardError() {
   prefix.textContent = copy.statusPrefix.error;
   const detail = copy.draft.discardFailed ?? copy.draft.discard;
   draftError.replaceChildren(prefix, ` ${detail}`);
-  draftError.hidden = false;
   discardDraftButton?.setAttribute('aria-describedby', draftError.id);
 }
 function setDraftNoticeVisible(visible: boolean) {
@@ -106,7 +102,8 @@ function syncButton() {
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
   const helper = submit.disabled ? disabledReason() : '';
   submitHelper.textContent = helper;
-  submitHelper.hidden = !helper;
+  if (helper) submit.setAttribute('aria-describedby', submitHelper.id);
+  else submit.removeAttribute('aria-describedby');
   form.setAttribute('aria-busy', String(pending));
   if (retryButton) retryButton.disabled = pending;
   if (discardDraftButton) discardDraftButton.disabled = pending;

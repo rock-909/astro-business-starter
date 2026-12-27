@@ -1549,6 +1549,9 @@ input[type='checkbox'] {
   margin-top: 6px;
   color: var(--error-foreground);
 }
+.draft-notice .draft-notice-error:empty {
+  margin-top: 0;
+}
 .draft-discard {
   height: auto;
   min-height: 36px;
@@ -1611,6 +1614,9 @@ textarea[aria-invalid='true'] {
 }
 .field-hint {
   color: var(--muted-foreground);
+}
+.submit-helper:empty {
+  margin-top: 0;
 }
 .field-meta {
   display: flex;

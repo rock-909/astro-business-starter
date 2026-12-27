@@ -48,7 +48,7 @@ const initialMessageCounter = t.messageCounter
       <div class="draft-notice" data-draft-notice hidden>
         <div class="draft-notice-copy">
           <p>{t.draft.restored}</p>
-          <p class="draft-notice-error" id="draft-error" data-draft-error role="alert" hidden></p>
+          <p class="draft-notice-error" id="draft-error" data-draft-error role="alert"></p>
         </div>
         <button type="button" class="button outline draft-discard" data-draft-discard>
           {t.draft.discard}
@@ -134,16 +134,10 @@ const initialMessageCounter = t.messageCounter
       tabindex="-1"
     ></div>
     <div class="submit-actions">
-      <button type="submit" class="button" data-submit aria-describedby="submit-helper" disabled>
+      <button type="submit" class="button" data-submit disabled>
         <span data-submit-label>{t.submit}</span>
       </button>
-      <p
-        class="field-hint submit-helper"
-        id="submit-helper"
-        data-submit-helper
-        role="status"
-        hidden
-      ></p>
+      <p class="field-hint submit-helper" id="submit-helper" data-submit-helper role="status"></p>
     </div>
     <p class="privacy-notice">
       {privacyNotice.map((part) =>
