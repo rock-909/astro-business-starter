@@ -5036,8 +5036,21 @@ test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear
       ).__turnstileOptions.callback('fixture-token'),
     );
     await expect(submit).toBeEnabled();
+    await expect(submit).not.toHaveAttribute('aria-describedby');
     await expect(helper).toBeHidden();
     await expect(helper).toHaveText('');
+    expect(
+      await helper.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          hidden: (el as HTMLElement).hidden,
+          display: style.display,
+          marginTop: style.marginTop,
+          height: el.getBoundingClientRect().height,
+        };
+      }),
+      `${locale} collapsed empty submit-helper`,
+    ).toEqual({ hidden: false, display: 'block', marginTop: '0px', height: 0 });
   }
 });
 
@@ -7581,6 +7594,7 @@ test('pending submission drops redundant submit-helper while keeping single live
   await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'true');
   await expect(page.getByRole('button', { name: f.submitting, exact: true })).toBeDisabled();
   await expect(page.locator('[data-form-status]')).toHaveText(f.submitting);
+  await expect(page.locator('[data-submit]')).not.toHaveAttribute('aria-describedby');
   await expect(page.locator('[data-submit-helper]')).toBeHidden();
   await expect(page.locator('[data-submit-helper]')).toHaveText('');
 
@@ -8135,6 +8149,20 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
       }
 
       await expect(notice).toBeVisible();
+      await expect(discard).not.toHaveAttribute('aria-describedby');
+      await expect(draftError).toHaveText('');
+      expect(
+        await draftError.evaluate((el) => {
+          const style = getComputedStyle(el);
+          return {
+            hidden: (el as HTMLElement).hidden,
+            display: style.display,
+            marginTop: style.marginTop,
+            height: el.getBoundingClientRect().height,
+          };
+        }),
+        `${locale} collapsed empty draft-error`,
+      ).toEqual({ hidden: false, display: 'block', marginTop: '0px', height: 0 });
 
       // Only after restoring, fail removeItem('inquiry-draft') with SecurityError.
       await page.evaluate(() => {
