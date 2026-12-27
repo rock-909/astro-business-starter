@@ -2322,11 +2322,16 @@ test('resizing the same page across the narrow portrait breakpoint syncs banner 
       const html = getComputedStyle(document.documentElement);
       const cardEl = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
       const card = getComputedStyle(cardEl);
+      const choicesEl = document.querySelector<HTMLElement>('#cookie-category-choices')!;
+      const customizeEl = document.querySelector<HTMLElement>('[data-consent-customize]')!;
       return {
         bannerPosition: card.position,
         bannerOffsetHeight: cardEl.offsetHeight,
         bannerSpace: document.documentElement.style.getPropertyValue('--cookie-banner-space'),
         scrollPaddingBottom: html.scrollPaddingBottom,
+        storedConsent: localStorage.getItem('cookie-consent'),
+        choicesHidden: choicesEl.hidden,
+        customizeExpanded: customizeEl.getAttribute('aria-expanded'),
       };
     });
 
@@ -2347,12 +2352,19 @@ test('resizing the same page across the narrow portrait breakpoint syncs banner 
     expect(initialStatic.scrollPaddingBottom, `${path} initial 320x568 scroll-padding-bottom`).toBe(
       '0px',
     );
+    expect(initialStatic.storedConsent, `${path} initial 320x568 consent undecided`).toBeNull();
+    expect(initialStatic.choicesHidden, `${path} initial 320x568 choices collapsed`).toBe(true);
+    expect(initialStatic.customizeExpanded, `${path} initial 320x568 aria-expanded`).toBe('false');
 
     // Resize the same page taller without reloading: banner returns to sticky and must publish
     // offsetHeight + 24px scroll-padding-bottom even when its natural height did not change.
     await page.setViewportSize({ width: 320, height: 640 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
     await settled(page);
 
+    await expect(banner).toBeVisible();
     const stickyMetrics = await readBannerMetrics();
     const expectedSpace = `${stickyMetrics.bannerOffsetHeight + 24}px`;
     expect(stickyMetrics.bannerPosition, `${path} resized 320x640 position`).toBe('sticky');
@@ -2362,8 +2374,13 @@ test('resizing the same page across the narrow portrait breakpoint syncs banner 
     expect(stickyMetrics.scrollPaddingBottom, `${path} resized 320x640 scroll-padding-bottom`).toBe(
       expectedSpace,
     );
+    expect(stickyMetrics.storedConsent, `${path} resized 320x640 consent unchanged`).toBeNull();
+    expect(stickyMetrics.choicesHidden, `${path} resized 320x640 choices collapsed`).toBe(true);
+    expect(stickyMetrics.customizeExpanded, `${path} resized 320x640 aria-expanded`).toBe('false');
 
-    // Tabbing through header, main, and footer at 320x640 keeps every focused target unobscured.
+    // Tabbing through header, main, and footer at 320x640 keeps every focused target clear of
+    // the sticky cookie card (SC 2.4.11: single-line controls fully clear; tall textarea not
+    // completely covered).
     const maxSteps = await focusableTabBudget(page);
     const obscured: string[] = [];
     let reachedMain = false;
@@ -2371,32 +2388,27 @@ test('resizing the same page across the narrow portrait breakpoint syncs banner 
     for (let step = 0; step < maxSteps; step++) {
       await page.keyboard.press('Tab');
       const stop = await page.evaluate(() => {
+        const card = document.querySelector('[data-cookie-banner]')!.getBoundingClientRect();
         const focused = document.activeElement as HTMLElement | null;
         if (!focused || focused === document.body) return null;
         if (focused.closest('[data-cookie-banner]')) return { inCard: true } as const;
-        const rects = Array.from(focused.getClientRects());
-        const boxes = rects.length > 0 ? rects : [focused.getBoundingClientRect()];
-        const unoccluded = boxes.some((rect) => {
-          const left = Math.max(rect.left, 0);
-          const right = Math.min(rect.right, window.innerWidth);
-          const top = Math.max(rect.top, 0);
-          const bottom = Math.min(rect.bottom, window.innerHeight);
-          if (right - left < 1 || bottom - top < 1) return false;
-          const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
-          return hit !== null && focused.contains(hit);
-        });
+        const rect = focused.getBoundingClientRect();
+        const covered = Math.max(
+          0,
+          Math.min(rect.bottom, card.bottom) - Math.max(rect.top, card.top),
+        );
         return {
           inCard: false,
           inMain: !!focused.closest('main'),
           name: `${focused.tagName} ${focused.getAttribute('aria-label') || focused.getAttribute('name') || focused.textContent?.trim()}`,
-          obscured: !unoccluded,
+          clear: focused.tagName === 'TEXTAREA' ? covered < rect.height : covered === 0,
         } as const;
       });
       if (!stop) continue;
       if (stop.inCard) break;
       if (stop.inMain) reachedMain = true;
       reachedFooterEnd = stop.name === `BUTTON ${site.messages(locale).theme.dark}`;
-      if (stop.obscured) obscured.push(stop.name);
+      if (!stop.clear) obscured.push(stop.name);
     }
     expect(reachedMain, `${path} at 320x640 Tab reached main`).toBe(true);
     expect(reachedFooterEnd, `${path} at 320x640 Tab reached footer theme switcher`).toBe(true);
@@ -2404,8 +2416,12 @@ test('resizing the same page across the narrow portrait breakpoint syncs banner 
 
     // Resize the same page back to 320x568 without reloading: banner returns to static and 0px.
     await page.setViewportSize({ width: 320, height: 568 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
     await settled(page);
 
+    await expect(banner).toBeVisible();
     const returnedStatic = await readBannerMetrics();
     expect(returnedStatic.bannerPosition, `${path} returned 320x568 position`).toBe('static');
     expect(returnedStatic.bannerSpace, `${path} returned 320x568 --cookie-banner-space`).toBe(
@@ -2415,6 +2431,11 @@ test('resizing the same page across the narrow portrait breakpoint syncs banner 
       returnedStatic.scrollPaddingBottom,
       `${path} returned 320x568 scroll-padding-bottom`,
     ).toBe('0px');
+    expect(returnedStatic.storedConsent, `${path} returned 320x568 consent unchanged`).toBeNull();
+    expect(returnedStatic.choicesHidden, `${path} returned 320x568 choices collapsed`).toBe(true);
+    expect(returnedStatic.customizeExpanded, `${path} returned 320x568 aria-expanded`).toBe(
+      'false',
+    );
   }
 });
 
