@@ -656,6 +656,14 @@ if (!siteKey) {
   verificationNote(copy.turnstile.unavailable, 'error');
   setRecoveryVisible(false, true);
 } else startVerificationAttempt();
+function focusCooldownRecoveryTarget() {
+  if (!submit.disabled && tryFocusVisible(submit)) return;
+  if (retryButton && !retryButton.disabled && tryFocusVisible(retryButton)) return;
+  for (const name of fieldNames) {
+    const field = fieldControl(name);
+    if (!field.disabled && tryFocusVisible(field)) return;
+  }
+}
 function startCooldown() {
   if (cooldownTimer !== undefined) clearTimeout(cooldownTimer);
   cooldownActive = true;
@@ -663,8 +671,10 @@ function startCooldown() {
     cooldownTimer = undefined;
     cooldownActive = false;
     if (!pending) {
+      const shouldMoveFocus = statusOwner === 'rate-limit' && document.activeElement === status;
       if (statusOwner === 'rate-limit') clearStatus();
       syncButton();
+      if (shouldMoveFocus) focusCooldownRecoveryTarget();
     }
   }, RATE_LIMIT_COOLDOWN_MS);
 }

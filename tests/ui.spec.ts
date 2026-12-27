@@ -5797,7 +5797,12 @@ test('429 cooldown end preserves a newer status message triggered during cooldow
       await page.clock.fastForward(60_000);
       await expect(status).toHaveAttribute('data-state', 'error');
       await expect(status).toHaveText(`${f.statusPrefix.error} ${f.localeStorageUnavailable}`);
+      await expect(status).toBeFocused();
       await expect(submit).toBeDisabled();
+      await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Draft Warning Buyer');
+      await expect(page.getByLabel(f.email, { exact: true })).toHaveValue(
+        'draft-warning@example.test',
+      );
 
       // Fresh token arrives after cooldown ended: still must not overwrite or clear the newer status.
       await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
@@ -5816,6 +5821,129 @@ test('429 cooldown end preserves a newer status message triggered during cooldow
         }
       });
     }
+  }
+});
+
+test('429 cooldown expiry moves stranded status focus to a usable control without stealing focus elsewhere', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  await page.clock.install();
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const status = page.locator('[data-form-status]');
+    const retryButton = page.locator('[data-turnstile-retry]');
+
+    const triggerKeyboardRateLimit = async (buyerName: string, buyerEmail: string) => {
+      await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
+      await page.goto(contactPath(site, locale));
+      await dismissConsent(page, site);
+      await fullName.fill(buyerName);
+      await email.fill(buyerEmail);
+      await submit.focus();
+      await page.keyboard.press('Enter');
+      await expect(status).toHaveAttribute('data-state', 'error');
+      await expect(status).toContainText(f.errors.rateLimitSummary);
+      await expect(status).toBeFocused();
+      await expect(submit).toBeDisabled();
+    };
+
+    // 1a. Retained focus on [data-form-status] + fresh token -> moves focus to enabled submit.
+    await triggerKeyboardRateLimit('Focus Ready Buyer', 'focus-ready@example.test');
+    await page.evaluate(() =>
+      (
+        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+      ).__turnstileOptions.callback('fresh-cooldown-token'),
+    );
+    await expect(status).toBeFocused();
+    await expect(submit).toBeDisabled();
+
+    await page.clock.fastForward(60_000);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state');
+    await expect(submit).toBeEnabled();
+    await expect(submit).toBeFocused();
+    await expect(fullName).toHaveValue('Focus Ready Buyer');
+    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+    // 1b. Retained focus on [data-form-status] + no fresh token (retry hidden) -> moves focus to visible enabled field.
+    await triggerKeyboardRateLimit('Focus No Token Buyer', 'focus-no-token@example.test');
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'before-interactive-callback'
+      ]!(),
+    );
+    await expect(status).toBeFocused();
+    await expect(retryButton).toBeHidden();
+
+    await page.clock.fastForward(60_000);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state');
+    await expect(submit).toBeDisabled();
+    await expect(retryButton).toBeHidden();
+    await expect(fullName).toBeFocused();
+    await expect(fullName).toHaveValue('Focus No Token Buyer');
+    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+    // 1c. Retained focus on [data-form-status] + widget failure (retry visible & enabled) -> moves focus to retry button.
+    await triggerKeyboardRateLimit('Focus Retry Buyer', 'focus-retry@example.test');
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'error-callback'
+      ]!(),
+    );
+    await expect(status).toBeFocused();
+    await expect(retryButton).toBeVisible();
+    await expect(retryButton).toBeEnabled();
+
+    await page.clock.fastForward(60_000);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state');
+    await expect(submit).toBeDisabled();
+    await expect(retryButton).toBeVisible();
+    await expect(retryButton).toBeFocused();
+    await expect(fullName).toHaveValue('Focus Retry Buyer');
+    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+    // 2a. Focus moved to an input field before cooldown expires -> never steal focus.
+    await triggerKeyboardRateLimit('Focus Moved Buyer', 'focus-moved@example.test');
+    await email.focus();
+    await expect(email).toBeFocused();
+    await page.evaluate(() =>
+      (
+        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+      ).__turnstileOptions.callback('fresh-moved-token'),
+    );
+
+    await page.clock.fastForward(60_000);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state');
+    await expect(submit).toBeEnabled();
+    await expect(email).toBeFocused();
+    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+    // 2b. Status blurred before cooldown expires -> never steal focus.
+    await triggerKeyboardRateLimit('Focus Blurred Buyer', 'focus-blurred@example.test');
+    await status.evaluate((el) => el.blur());
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await page.evaluate(() =>
+      (
+        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+      ).__turnstileOptions.callback('fresh-blurred-token'),
+    );
+
+    await page.clock.fastForward(60_000);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state');
+    await expect(submit).toBeEnabled();
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
   }
 });
 
