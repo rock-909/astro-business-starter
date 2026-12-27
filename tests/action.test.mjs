@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { parse } from 'devalue';
 import {
   cpSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -1042,18 +1044,26 @@ test('workerd /sitemap.xml omits 2026-02-30 and retains 2024-02-29 on a derived 
   try {
     // Build a self-contained fixture with deterministic routes, copy, and owned public/ assets
     // so this test is completely independent of owner page counts, sitemap choices, copy, and
-    // checkout public/ symlinks.
+    // checkout symlinks (including a top-level src symlink).
+    const srcSource = realpathSync(resolve('src'));
     const excludedSrcPaths = new Set([
-      resolve('src/content'),
-      resolve('src/site-routes.ts'),
-      resolve('src/site-data.json'),
+      join(srcSource, 'content'),
+      join(srcSource, 'site-routes.ts'),
+      join(srcSource, 'site-data.json'),
     ]);
-    cpSync(resolve('src'), join(fixture, 'src'), {
+    const fixtureSrc = join(fixture, 'src');
+    cpSync(srcSource, fixtureSrc, {
       recursive: true,
       filter: (source) => !excludedSrcPaths.has(source),
     });
+    const fixtureRealRoot = realpathSync(fixture);
+    assert.ok(
+      !lstatSync(fixtureSrc).isSymbolicLink() &&
+        realpathSync(fixtureSrc) === join(fixtureRealRoot, 'src'),
+      'fixture src must be a real directory inside the temporary fixture',
+    );
     for (const name of ['scripts', 'astro.config.mjs', 'tsconfig.json']) {
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
+      cpSync(realpathSync(resolve(name)), join(fixture, name), { recursive: true });
     }
     writeFileSync(join(fixture, 'wrangler.jsonc'), readFileSync(resolve('wrangler.jsonc'), 'utf8'));
     writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
@@ -1320,9 +1330,10 @@ export function unlocalizedPath(pathname: string): string {
       npm_config_offline: 'true',
       npm_config_update_notifier: 'false',
     };
+    const outDir = join(fixture, 'dist');
     const result = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', outDir],
       {
         cwd: fixture,
         env,

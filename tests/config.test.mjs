@@ -5,10 +5,12 @@ import { createServer as createHttpServer } from 'node:http';
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -3639,20 +3641,28 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
   const extraCases = [...invalidCases, ...validCases];
   const fixture = mkdtempSync(join(tmpdir(), 'astro-sitemap-lastmod-'));
   try {
-    // Exclude public/ and overwritten src files so checkout symlinks (such as derived-site
-    // brand asset aliases like public/brand/share.png -> ./share-v2.png) are never inherited
-    // or written through by writeLaunchCopy().
+    // Exclude public/ and overwritten src files, and materialize src from its real path so
+    // checkout symlinks (including a top-level src symlink or derived-site brand asset aliases
+    // like public/brand/share.png -> ./share-v2.png) are never inherited or written through.
+    const srcSource = realpathSync(resolve('src'));
     const excludedSrcPaths = new Set([
-      resolve('src/content'),
-      resolve('src/site-routes.ts'),
-      resolve('src/site-data.json'),
+      join(srcSource, 'content'),
+      join(srcSource, 'site-routes.ts'),
+      join(srcSource, 'site-data.json'),
     ]);
-    cpSync(resolve('src'), join(fixture, 'src'), {
+    const fixtureSrc = join(fixture, 'src');
+    cpSync(srcSource, fixtureSrc, {
       recursive: true,
       filter: (source) => !excludedSrcPaths.has(source),
     });
+    const fixtureRealRoot = realpathSync(fixture);
+    assert.ok(
+      !lstatSync(fixtureSrc).isSymbolicLink() &&
+        realpathSync(fixtureSrc) === join(fixtureRealRoot, 'src'),
+      'fixture src must be a real directory inside the temporary fixture',
+    );
     for (const name of ['scripts', 'astro.config.mjs', 'tsconfig.json']) {
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
+      cpSync(realpathSync(resolve(name)), join(fixture, name), { recursive: true });
     }
     writeFileSync(join(fixture, 'wrangler.jsonc'), readFileSync(resolve('wrangler.jsonc'), 'utf8'));
     writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
@@ -3713,9 +3723,10 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
       npm_config_offline: 'true',
       npm_config_update_notifier: 'false',
     };
+    const outDir = join(fixture, 'dist');
     const result = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', outDir],
       {
         cwd: fixture,
         env,
