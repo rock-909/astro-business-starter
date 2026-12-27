@@ -1,6 +1,18 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  cpSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { experimental_AstroContainer as AstroContainer } from 'astro/container';
 import { getViteConfig } from 'astro/config';
@@ -86,6 +98,39 @@ async function renderStaticContentProbe(
 
 const renderedIsolatedContactCache = new Map<string, Promise<Map<Locale, string>>>();
 
+function makeTreeWritable(targetPath: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(targetPath);
+  } catch {
+    return;
+  }
+  // Never follow or chmod symlinks (e.g., node_modules or linked owner assets).
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    chmodSync(targetPath, stat.mode | 0o700);
+    for (const entry of readdirSync(targetPath)) {
+      makeTreeWritable(join(targetPath, entry));
+    }
+    return;
+  }
+  if (stat.isFile()) {
+    chmodSync(targetPath, stat.mode | 0o600);
+  }
+}
+
+function writeOwnedTempFile(tempRealRoot: string, targetPath: string, content: string): void {
+  const parentDir = dirname(targetPath);
+  mkdirSync(parentDir, { recursive: true });
+  const parentReal = realpathSync(parentDir);
+  const rel = relative(tempRealRoot, parentReal);
+  if (rel.startsWith('..') || resolve(tempRealRoot, rel) !== parentReal) {
+    throw new Error(`Refusing to write outside isolated temp directory: ${targetPath}`);
+  }
+  rmSync(targetPath, { force: true });
+  writeFileSync(targetPath, content);
+}
+
 async function renderIsolatedContactMains(
   siteRoot: string,
   siteOrigin: string,
@@ -102,28 +147,45 @@ async function renderIsolatedContactMains(
 
   const task = (async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'astro-print-contact-'));
+    const tempRealRoot = realpathSync(tempDir);
     let server: Awaited<ReturnType<typeof createServer>> | undefined;
     try {
-      cpSync(resolve(absoluteRoot, 'src'), join(tempDir, 'src'), { recursive: true });
-      writeFileSync(
+      // Materialize only src/ from its real path with dereferenced copies inside tempDir;
+      // never copy public/ or write through symlinks into the checkout/owner directory.
+      const srcSource = realpathSync(resolve(absoluteRoot, 'src'));
+      const tempSrc = join(tempDir, 'src');
+      cpSync(srcSource, tempSrc, { recursive: true, dereference: true });
+      const tempSrcStat = lstatSync(tempSrc);
+      if (
+        !tempSrcStat.isDirectory() ||
+        tempSrcStat.isSymbolicLink() ||
+        realpathSync(tempSrc) !== join(tempRealRoot, 'src')
+      ) {
+        throw new Error('Isolated contact fixture src must be a real directory inside tempDir');
+      }
+      makeTreeWritable(tempSrc);
+
+      writeOwnedTempFile(
+        tempRealRoot,
         join(tempDir, 'package.json'),
         JSON.stringify({ type: 'module', private: true }),
       );
       symlinkSync(resolve('node_modules'), join(tempDir, 'node_modules'), 'dir');
 
-      const siteDataPath = join(tempDir, 'src/site-data.json');
+      const siteDataPath = join(tempSrc, 'site-data.json');
       const siteData = JSON.parse(readFileSync(siteDataPath, 'utf8')) as Record<string, unknown>;
       mutateSiteData(siteData);
-      writeFileSync(siteDataPath, JSON.stringify(siteData, null, 2));
+      writeOwnedTempFile(tempRealRoot, siteDataPath, JSON.stringify(siteData, null, 2));
 
       if (prependContactMarkdown) {
         for (const locale of locales) {
           const prefix = prependContactMarkdown(locale);
           if (!prefix) continue;
-          const contactModulePath = join(tempDir, 'src/content', locale, `${contactPageKey}.ts`);
-          const origDir = join(tempDir, 'src/__isolated_orig', locale);
-          cpSync(contactModulePath, join(origDir, `${contactPageKey}.ts`));
-          writeFileSync(
+          const contactModulePath = join(tempSrc, 'content', locale, `${contactPageKey}.ts`);
+          const origModulePath = join(tempSrc, '__isolated_orig', locale, `${contactPageKey}.ts`);
+          writeOwnedTempFile(tempRealRoot, origModulePath, readFileSync(contactModulePath, 'utf8'));
+          writeOwnedTempFile(
+            tempRealRoot,
             contactModulePath,
             `import orig from '../../__isolated_orig/${locale}/${contactPageKey}';\nexport default { ...orig, content: ${JSON.stringify(prefix)} + '\\n\\n' + orig.content };\n`,
           );
@@ -133,6 +195,7 @@ async function renderIsolatedContactMains(
       const config = await getViteConfig(
         {
           root: tempDir,
+          publicDir: false,
           cacheDir: join(tempDir, '.vite'),
           logLevel: 'silent',
           define: {
@@ -143,6 +206,7 @@ async function renderIsolatedContactMains(
         },
         {
           root: tempDir,
+          cacheDir: join(tempDir, '.astro'),
           adapter: undefined,
           output: 'static',
           configFile: false,
@@ -172,6 +236,9 @@ async function renderIsolatedContactMains(
       return renderedByLocale;
     } finally {
       if (server) await server.close();
+      // Ensure any read-only copied files/dirs inside tempDir are writable before removal,
+      // while skipping symlinks (such as node_modules) so external targets are never touched.
+      makeTreeWritable(tempDir);
       rmSync(tempDir, { recursive: true, force: true });
     }
   })();
