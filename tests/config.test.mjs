@@ -3353,6 +3353,7 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
     // to verify staging blocks them without mutating or following external targets, while safely
     // materializing a legitimate in-public relative brand asset alias.
     writeFileSync(externalSentinel, externalSentinelBytes);
+    chmodSync(externalSentinel, 0o444);
     symlinkSync(externalSentinel, join(repo, 'src/.env.local'), 'file');
     symlinkSync(externalSentinel, join(repo, 'src/external-code.ts'), 'file');
     mkdirSync(join(repo, 'public/brand'), { recursive: true });
@@ -3360,11 +3361,13 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
       '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="160" height="40"/></svg>\n';
     writeFileSync(join(repo, 'public/brand/logo-v2.svg'), brandLogoV2Bytes);
     writeFileSync(join(repo, 'public/.env'), 'PUBLIC_SECRET=never-stage\n');
-    symlinkSync('logo-v2.svg', join(repo, 'public/brand/logo.svg'), 'file');
+    symlinkSync('./logo-v2.svg', join(repo, 'public/brand/logo.svg'), 'file');
     symlinkSync(externalSentinel, join(repo, 'public/brand/external-logo.svg'), 'file');
     symlinkSync('../../src/index.ts', join(repo, 'public/brand/escape.svg'), 'file');
     symlinkSync('../.env', join(repo, 'public/brand/private.svg'), 'file');
-    symlinkSync('missing.svg', join(repo, 'public/brand/dangling.svg'), 'file');
+    symlinkSync('./missing.svg', join(repo, 'public/brand/dangling.svg'), 'file');
+    symlinkSync('./cycle-b.svg', join(repo, 'public/brand/cycle-a.svg'), 'file');
+    symlinkSync('./cycle-a.svg', join(repo, 'public/brand/cycle-b.svg'), 'file');
     symlinkSync('../brand', join(repo, 'public/brand/dir-alias'), 'dir');
 
     // Uncommitted new asset and modified content in the working copy.
@@ -3378,9 +3381,12 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
       readFileSync(join(staged, 'public/uncommitted-check.txt'), 'utf8'),
       'working-copy-v1\n',
     );
-    assert.equal(lstatSync(join(staged, 'public/brand/logo.svg')).isSymbolicLink(), false);
+    const stagedLogoStat = lstatSync(join(staged, 'public/brand/logo.svg'));
+    assert.equal(stagedLogoStat.isSymbolicLink(), false);
+    assert.equal(stagedLogoStat.isFile(), true);
     assert.equal(readFileSync(join(staged, 'public/brand/logo.svg'), 'utf8'), brandLogoV2Bytes);
     assert.equal(readFileSync(join(staged, 'public/brand/logo-v2.svg'), 'utf8'), brandLogoV2Bytes);
+    assert.equal(readFileSync(join(repo, 'public/brand/logo-v2.svg'), 'utf8'), brandLogoV2Bytes);
     assert.deepEqual(readdirSync(join(staged, 'public/brand')).sort(), ['logo-v2.svg', 'logo.svg']);
     assert.equal(readFileSync(join(staged, 'scripts/check.mjs'), 'utf8'), '// synthetic script\n');
     assert.equal(readFileSync(join(staged, 'astro.config.mjs'), 'utf8'), 'export default {};\n');
@@ -3405,6 +3411,8 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
       'public/brand/escape.svg',
       'public/brand/private.svg',
       'public/brand/dangling.svg',
+      'public/brand/cycle-a.svg',
+      'public/brand/cycle-b.svg',
       'public/brand/dir-alias',
     ])
       assert.ok(
@@ -3461,6 +3469,11 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
     rmSync(repo, { recursive: true, force: true });
     assert.equal(readFileSync(externalSentinel, 'utf8'), externalSentinelBytes);
   } finally {
+    try {
+      chmodSync(externalSentinel, 0o644);
+    } catch {
+      // Ignore if not created yet.
+    }
     rmSync(repo, { recursive: true, force: true });
     rmSync(externalDir, { recursive: true, force: true });
   }

@@ -14,7 +14,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -105,6 +104,8 @@ const isPathInside = (parentDir, candidatePath) => {
 
 const resolveSafePublicFileSymlink = (source, repoPublic, realPublicRoot) => {
   if (!isPathInside(repoPublic, source)) return null;
+  const relSource = relative(repoPublic, source);
+  if (relSource.split(sep).some((segment) => isPrivateEntry(segment))) return null;
   let realTarget;
   try {
     realTarget = realpathSync(source);
@@ -115,7 +116,7 @@ const resolveSafePublicFileSymlink = (source, repoPublic, realPublicRoot) => {
   const relTarget = relative(realPublicRoot, realTarget);
   if (relTarget.split(sep).some((segment) => isPrivateEntry(segment))) return null;
   try {
-    return statSync(realTarget).isFile() ? realTarget : null;
+    return lstatSync(realTarget).isFile() ? realTarget : null;
   } catch {
     return null;
   }
