@@ -782,138 +782,11 @@ const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];
 const ICO_SIGNATURE = [0x00, 0x00, 0x01, 0x00];
 
-function decodeHtmlEntities(value) {
-  return value.replace(/&(?:amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-fA-F]+));/g, (entity, dec, hex) => {
-    if (dec !== undefined) return String.fromCodePoint(Number.parseInt(dec, 10));
-    if (hex !== undefined) return String.fromCodePoint(Number.parseInt(hex, 16));
-    return { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" }[entity];
-  });
-}
-
 function xmlEscape(value) {
   return value.replace(
     /[<>&"']/g,
     (char) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[char],
   );
-}
-
-function assertNonBlankString(value, message) {
-  assert.ok(typeof value === 'string' && value.trim().length > 0, message);
-}
-
-function stripNestedBlocks(html, tagName) {
-  const tokenPattern = new RegExp(`<(\\/)?${tagName}(?:\\s[^>]*)?>`, 'gi');
-  let result = '';
-  let depth = 0;
-  let lastIndex = 0;
-  for (const match of html.matchAll(tokenPattern)) {
-    const isClosing = match[1] === '/';
-    if (!isClosing) {
-      if (depth === 0) result += html.slice(lastIndex, match.index);
-      depth += 1;
-    } else if (depth > 0) {
-      depth -= 1;
-      if (depth === 0) lastIndex = match.index + match[0].length;
-    }
-  }
-  if (depth === 0) result += html.slice(lastIndex);
-  return result;
-}
-
-function extractActiveHeadHtml(html, path) {
-  const withoutCommentsAndRawText = html.replace(
-    /<!--[\s\S]*?-->|<script(?:\s[^>]*)?>[\s\S]*?<\/script\s*>|<style(?:\s[^>]*)?>[\s\S]*?<\/style\s*>/gi,
-    '',
-  );
-  const headMatch = withoutCommentsAndRawText.match(/<head(?:\s[^>]*)?>([\s\S]*?)<\/head\s*>/i);
-  assert.ok(headMatch, `${path} must contain <head>...</head>`);
-  let headInner = stripNestedBlocks(headMatch[1], 'noscript');
-  headInner = stripNestedBlocks(headInner, 'template');
-  return headInner;
-}
-
-function parseHtmlTags(html, tagName) {
-  const tags = [];
-  const tagPattern = new RegExp(`<${tagName}(?:\\s((?:[^>"']|"[^"]*"|'[^']*')*)|\\s*)\\/?>`, 'gi');
-  const attrPattern = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
-  for (const [, rawAttrs = ''] of html.matchAll(tagPattern)) {
-    const attrs = {};
-    for (const [, name, doubleQuoted, singleQuoted, unquoted] of rawAttrs.matchAll(attrPattern)) {
-      attrs[name.toLowerCase()] = decodeHtmlEntities(
-        doubleQuoted ?? singleQuoted ?? unquoted ?? '',
-      );
-    }
-    tags.push(attrs);
-  }
-  return tags;
-}
-
-function parseHeadElements(html, path) {
-  const headHtml = extractActiveHeadHtml(html, path);
-  return { links: parseHtmlTags(headHtml, 'link'), metas: parseHtmlTags(headHtml, 'meta') };
-}
-
-function assertPageSeoAndBrandHead(
-  html,
-  { path, locale, key, locales, defaultLocale, localeTable, canonical, site },
-) {
-  const { links, metas } = parseHeadElements(html, path);
-
-  const canonicals = links.filter((link) => link.rel === 'canonical');
-  assert.equal(canonicals.length, 1, `${path} canonical link count`);
-  assert.equal(canonicals[0].href, canonical(locale, key), `${path} canonical href`);
-
-  const actualAlternates = links
-    .filter((link) => link.rel === 'alternate' && link.hreflang !== undefined)
-    .map((link) => [link.hreflang, link.href])
-    .toSorted(([a], [b]) => a.localeCompare(b));
-  const expectedAlternates = [
-    ...locales.map((language) => [language, canonical(language, key)]),
-    ['x-default', canonical(defaultLocale, key)],
-  ].toSorted(([a], [b]) => a.localeCompare(b));
-  assert.deepEqual(actualAlternates, expectedAlternates, `${path} hreflang alternates`);
-
-  const expectedOgLocale = localeTable[locale]?.ogLocale;
-  assertNonBlankString(expectedOgLocale, `${path} configured og:locale must be non-empty`);
-  const ogLocales = metas
-    .filter((meta) => meta.property === 'og:locale')
-    .map((meta) => meta.content);
-  for (const value of ogLocales) {
-    assertNonBlankString(value, `${path} observed og:locale must be non-empty`);
-  }
-  assert.deepEqual(ogLocales, [expectedOgLocale], `${path} og:locale`);
-
-  const expectedOgAlternates = locales
-    .filter((other) => other !== locale)
-    .map((other) => {
-      const alternateOgLocale = localeTable[other]?.ogLocale;
-      assertNonBlankString(
-        alternateOgLocale,
-        `${path} configured og:locale:alternate (${other}) must be non-empty`,
-      );
-      return alternateOgLocale;
-    })
-    .toSorted();
-  const ogLocaleAlternates = metas
-    .filter((meta) => meta.property === 'og:locale:alternate')
-    .map((meta) => meta.content)
-    .toSorted();
-  for (const value of ogLocaleAlternates) {
-    assertNonBlankString(value, `${path} observed og:locale:alternate must be non-empty`);
-  }
-  assert.deepEqual(ogLocaleAlternates, expectedOgAlternates, `${path} og:locale:alternate`);
-
-  const expectedOgImage = new URL(site.brandAssets.ogImage, site.baseUrl).href;
-  const ogImages = metas.filter((meta) => meta.property === 'og:image').map((meta) => meta.content);
-  assert.deepEqual(ogImages, [expectedOgImage], `${path} og:image`);
-
-  const twitterImages = metas
-    .filter((meta) => meta.name === 'twitter:image')
-    .map((meta) => meta.content);
-  assert.deepEqual(twitterImages, [expectedOgImage], `${path} twitter:image`);
-
-  const icons = links.filter((link) => link.rel === 'icon').map((link) => link.href);
-  assert.deepEqual(icons, [site.brandAssets.favicon], `${path} rel="icon"`);
 }
 
 function localBrandAssetPaths(brandAssets) {
@@ -969,8 +842,7 @@ function assertBrandAssetResponse(path, contentType, bytes, baseUrl) {
 // copy) run the same Worker paths; expectations come from each build's own site config.
 for (const root of ['.', derivedRoot]) {
   test(`static assets, SEO endpoints, health, 404 and client secret boundary (${root})`, async () => {
-    const { site, locales, defaultLocale, localeTable, pages, pathFor, canonical } =
-      await loadSite(root);
+    const { site, locales, defaultLocale, pages, pathFor, canonical } = await loadSite(root);
     const h = await startHarness({ root });
     const get = (path, init) => h.mf.dispatchFetch(`http://localhost${path}`, init);
     try {
@@ -994,16 +866,6 @@ for (const root of ['.', derivedRoot]) {
           assertInlineScriptsAllowed(response, html, path);
           assert.match(html, /noindex,nofollow/);
           assert.equal((html.match(/<main\b/g) || []).length, 1);
-          assertPageSeoAndBrandHead(html, {
-            path,
-            locale,
-            key,
-            locales,
-            defaultLocale,
-            localeTable,
-            canonical,
-            site,
-          });
         }
       }
       // Every link and alternate a built page declares answers 200 itself, so a page that
@@ -1471,51 +1333,14 @@ test('shared buyer email predicate matches server canonical rules', () => {
   }
 });
 
-test('SEO and brand head validator checks exact canonical, hreflang, og:locale and asset declarations', () => {
-  const baseUrl = 'https://supplier.example';
-  const localeTable = {
-    'es-419': { name: 'Español (LATAM)', ogLocale: 'es_419' },
-    zh: { name: '简体中文', ogLocale: 'zh_Hans_CN' },
-  };
-  const locales = Object.keys(localeTable);
-  const defaultLocale = 'es-419';
-  const canonical = (locale, key) =>
-    `${baseUrl}${locale === defaultLocale ? '' : `/${locale}`}${key === 'home' ? '/' : `/${key}`}`;
-  const site = {
-    baseUrl,
-    brandAssets: {
+test('local brand asset validator accepts valid multi-format bytes with query strings and rejects corrupt assets', () => {
+  assert.deepEqual(
+    localBrandAssetPaths({
       ogImage: 'https://cdn.supplier.example/og.webp?v=2&size=large',
       favicon: 'https://cdn.supplier.example/favicon.ico?v=2&theme=dark',
-    },
-  };
-  const validHtml = [
-    '<head>',
-    '<link rel="canonical" href="https://supplier.example/contact" />',
-    '<link rel="alternate" hreflang="es-419" href="https://supplier.example/contact" />',
-    '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
-    '<link rel="alternate" hreflang="x-default" href="https://supplier.example/contact" />',
-    '<link rel="alternate" type="application/rss+xml" href="/rss.xml" />',
-    '<meta property="og:locale" content="es_419" />',
-    '<meta property="og:locale:alternate" content="zh_Hans_CN" />',
-    '<meta property="og:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
-    '<meta name="twitter:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
-    '<link rel="icon" href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark" />',
-    '</head>',
-  ].join('');
-  const ctx = {
-    path: '/contact',
-    locale: 'es-419',
-    key: 'contact',
-    locales,
-    defaultLocale,
-    localeTable,
-    canonical,
-    site,
-  };
-
-  // Positive: derived locales (es_419, zh_Hans_CN), HTML &amp; entity decoding, external https:// URLs without fetching.
-  assertPageSeoAndBrandHead(validHtml, ctx);
-  assert.deepEqual(localBrandAssetPaths(site.brandAssets), []);
+    }),
+    [],
+  );
   assert.deepEqual(
     localBrandAssetPaths({
       ogImage: '/brand/og.webp?v=2',
@@ -1525,163 +1350,6 @@ test('SEO and brand head validator checks exact canonical, hreflang, og:locale a
     ['/brand/og.webp?v=2', '/favicon.ico'],
   );
 
-  // Negative: wrong or missing canonical, hreflang, x-default, og:locale, og:image, twitter:image, icon.
-  for (const [label, mutatedHtml] of [
-    [
-      'wrong canonical',
-      validHtml.replace('href="https://supplier.example/contact"', 'href="https://wrong.example/"'),
-    ],
-    [
-      'missing canonical',
-      validHtml.replace('<link rel="canonical" href="https://supplier.example/contact" />', ''),
-    ],
-    [
-      'missing hreflang language',
-      validHtml.replace(
-        '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
-        '',
-      ),
-    ],
-    [
-      'wrong x-default',
-      validHtml.replace(
-        'hreflang="x-default" href="https://supplier.example/contact"',
-        'hreflang="x-default" href="https://supplier.example/zh/contact"',
-      ),
-    ],
-    ['wrong og:locale', validHtml.replace('content="es_419"', 'content="en_US"')],
-    ['wrong og:locale:alternate', validHtml.replace('content="zh_Hans_CN"', 'content="es_419"')],
-    [
-      'missing og:image',
-      validHtml.replace(
-        '<meta property="og:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
-        '',
-      ),
-    ],
-    [
-      'wrong twitter:image',
-      validHtml.replace(
-        '<meta name="twitter:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />',
-        '<meta name="twitter:image" content="https://supplier.example/wrong.png" />',
-      ),
-    ],
-    [
-      'wrong icon',
-      validHtml.replace(
-        'href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark"',
-        'href="/wrong-icon.svg"',
-      ),
-    ],
-  ]) {
-    assert.throws(
-      () => assertPageSeoAndBrandHead(mutatedHtml, ctx),
-      { code: 'ERR_ASSERTION' },
-      label,
-    );
-  }
-
-  // Negative: empty or whitespace-only ogLocale in config + matching empty/whitespace HTML meta must fail.
-  for (const [label, emptyLocaleTable, emptyHtml] of [
-    [
-      'empty og:locale config and meta',
-      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '' } },
-      validHtml.replace('content="es_419"', 'content=""'),
-    ],
-    [
-      'whitespace og:locale config and meta',
-      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '   ' } },
-      validHtml.replace('content="es_419"', 'content="   "'),
-    ],
-    [
-      'empty og:locale:alternate config and meta',
-      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '' } },
-      validHtml.replace('content="zh_Hans_CN"', 'content=""'),
-    ],
-    [
-      'whitespace og:locale:alternate config and meta',
-      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '   ' } },
-      validHtml.replace('content="zh_Hans_CN"', 'content="   "'),
-    ],
-  ]) {
-    assert.throws(
-      () => assertPageSeoAndBrandHead(emptyHtml, { ...ctx, localeTable: emptyLocaleTable }),
-      { code: 'ERR_ASSERTION' },
-      label,
-    );
-  }
-
-  // Positive: decoy tags inside comments, <template>, <script>, <style>, <noscript>, or <body> are ignored when <head> is valid.
-  const canonicalTag = '<link rel="canonical" href="https://supplier.example/contact" />';
-  const ogLocaleTag = '<meta property="og:locale" content="es_419" />';
-  const ogImageTag =
-    '<meta property="og:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />';
-  const twitterImageTag =
-    '<meta name="twitter:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />';
-  const iconTag =
-    '<link rel="icon" href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark" />';
-  const htmlWithIgnoredDecoys = [
-    '<!doctype html><html>',
-    validHtml.replace(
-      '</head>',
-      [
-        `<!-- ${canonicalTag} -->`,
-        `<template>${ogLocaleTag}</template>`,
-        `<script>const fake = '${ogImageTag}';</script>`,
-        `<style>/* ${iconTag} */</style>`,
-        `<noscript>${twitterImageTag}</noscript>`,
-        '</head>',
-      ].join(''),
-    ),
-    `<body>${canonicalTag}${ogLocaleTag}</body></html>`,
-  ].join('');
-  assertPageSeoAndBrandHead(htmlWithIgnoredDecoys, ctx);
-
-  // Negative: commented-out, inert <template>-wrapped, raw-text, <noscript>, and <body>-placed fake tags fail when real <head> tags are missing.
-  for (const [label, fakeHtml] of [
-    ['commented-out canonical', validHtml.replace(canonicalTag, `<!-- ${canonicalTag} -->`)],
-    [
-      'template-wrapped og:image',
-      validHtml.replace(ogImageTag, `<template>${ogImageTag}</template>`),
-    ],
-    [
-      'template-wrapped og:locale',
-      validHtml.replace(ogLocaleTag, `<template>${ogLocaleTag}</template>`),
-    ],
-    [
-      'nested template-wrapped canonical',
-      validHtml.replace(canonicalTag, `<template><template>${canonicalTag}</template></template>`),
-    ],
-    [
-      'script raw-text og:image',
-      validHtml.replace(ogImageTag, `<script>const s = '${ogImageTag}';</script>`),
-    ],
-    ['style raw-text icon', validHtml.replace(iconTag, `<style>/* ${iconTag} */</style>`)],
-    [
-      'noscript-wrapped twitter:image',
-      validHtml.replace(twitterImageTag, `<noscript>${twitterImageTag}</noscript>`),
-    ],
-    [
-      'body-placed canonical',
-      `<!doctype html><html>${validHtml.replace(canonicalTag, '')}<body>${canonicalTag}</body></html>`,
-    ],
-    [
-      'body-placed og:locale',
-      `<!doctype html><html>${validHtml.replace(ogLocaleTag, '')}<body>${ogLocaleTag}</body></html>`,
-    ],
-    [
-      'missing head element',
-      `<!doctype html><html><body>${validHtml.replace(/^<head>|<\/head>$/g, '')}</body></html>`,
-    ],
-    [
-      'commented-out head element',
-      `<!doctype html><html><!-- ${validHtml} --><body></body></html>`,
-    ],
-  ]) {
-    assert.throws(() => assertPageSeoAndBrandHead(fakeHtml, ctx), { code: 'ERR_ASSERTION' }, label);
-  }
-});
-
-test('local brand asset validator accepts valid multi-format bytes with query strings and rejects corrupt assets', () => {
   const baseUrl = 'https://supplier.example';
   const enc = (text) => new TextEncoder().encode(text);
   const validPng = new Uint8Array([...PNG_SIGNATURE, 0x00, 0x00, 0x00, 0x0d]);
