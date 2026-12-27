@@ -1197,9 +1197,11 @@ html[data-consent-pending] .cookie-banner[hidden] {
 }
 .cookie-banner p {
   margin: 0;
+  min-width: 0;
   font-size: 0.8125rem;
   line-height: 1.25rem;
   color: var(--muted-foreground);
+  overflow-wrap: break-word;
 }
 .cookie-actions {
   display: flex;
@@ -1207,11 +1209,26 @@ html[data-consent-pending] .cookie-banner[hidden] {
   align-items: center;
   gap: 8px 16px;
 }
-/* Reject and allow are equally easy: two equal columns at least as wide as the longer label. */
+.cookie-banner .button {
+  height: auto;
+  min-height: var(--button-height-sm);
+  max-width: 100%;
+  flex-shrink: 1;
+  padding-block: 6px;
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-align: center;
+}
+.cookie-banner .button .icon {
+  flex-shrink: 0;
+}
+/* Reject and allow are equally easy: two equal columns that shrink or stack safely. */
 .cookie-decisions {
   display: grid;
-  flex: 1;
-  grid-template-columns: 1fr 1fr;
+  flex: 1 1 16.5rem;
+  min-width: 0;
+  max-width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
   gap: 8px;
 }
 .cookie-choices {
@@ -1219,13 +1236,15 @@ html[data-consent-pending] .cookie-banner[hidden] {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0 8px;
+  gap: 4px 8px;
   padding-top: 4px;
   border-top: 1px solid var(--border);
 }
 .cookie-categories {
   display: flex;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   gap: 0 20px;
 }
 .cookie-choices label {
@@ -1721,11 +1740,7 @@ textarea[aria-invalid='true'] {
     border-radius: var(--card-radius);
   }
   .cookie-actions {
-    flex-wrap: nowrap;
     justify-content: space-between;
-  }
-  .cookie-decisions {
-    flex: none;
   }
   .cookie-customize[aria-expanded='true'] {
     background: var(--muted);
