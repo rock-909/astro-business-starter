@@ -535,16 +535,32 @@ type SemanticBrandSnapshot = Record<SemanticBrandKey, number[]> & {
   primaryButtonComputedBg: number[] | null;
 };
 
-// Two mutually distinct candidate colors per semantic token so the controlled synthetic probe
-// always produces a real color delta even if a derived site already uses one of the candidates.
-const SYNTHETIC_SEMANTIC_CANDIDATES: Record<SemanticBrandKey, readonly [string, string]> = {
-  primaryText: ['rgb(14, 116, 144)', 'rgb(134, 25, 143)'],
-  accent: ['rgb(207, 250, 254)', 'rgb(250, 232, 255)'],
-  accentForeground: ['rgb(22, 78, 99)', 'rgb(74, 4, 78)'],
-  infoBorder: ['rgb(34, 211, 238)', 'rgb(217, 70, 239)'],
-  infoForeground: ['rgb(21, 94, 117)', 'rgb(112, 26, 117)'],
-  buttonPrimaryBg: ['rgb(15, 118, 110)', 'rgb(159, 18, 57)'],
+// Three mutually distinct candidate colors per semantic token so the controlled synthetic probe
+// is mathematically guaranteed to differ from both the site's light-screen and dark-screen colors.
+const SYNTHETIC_SEMANTIC_CANDIDATES: Record<SemanticBrandKey, readonly [string, string, string]> = {
+  primaryText: ['rgb(14, 116, 144)', 'rgb(134, 25, 143)', 'rgb(180, 83, 9)'],
+  accent: ['rgb(207, 250, 254)', 'rgb(250, 232, 255)', 'rgb(254, 243, 199)'],
+  accentForeground: ['rgb(22, 78, 99)', 'rgb(74, 4, 78)', 'rgb(120, 53, 15)'],
+  infoBorder: ['rgb(34, 211, 238)', 'rgb(217, 70, 239)', 'rgb(245, 158, 11)'],
+  infoForeground: ['rgb(21, 94, 117)', 'rgb(112, 26, 117)', 'rgb(146, 64, 14)'],
+  buttonPrimaryBg: ['rgb(15, 118, 110)', 'rgb(159, 18, 57)', 'rgb(161, 98, 7)'],
 };
+
+async function readScreenThemeState(page: Page) {
+  return page.evaluate(() => {
+    const style = getComputedStyle(document.documentElement);
+    const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+    return {
+      background: readRgba('--background'),
+      foreground: readRgba('--foreground'),
+      primaryText: readRgba('--primary-text'),
+      accent: readRgba('--accent'),
+      buttonPrimaryBg: readRgba('--button-primary-bg'),
+      logoFilter: style.getPropertyValue('--logo-filter').trim(),
+      dataTheme: document.documentElement.getAttribute('data-theme'),
+    };
+  });
+}
 
 async function readSemanticBrandTokens(page: Page): Promise<SemanticBrandSnapshot> {
   return page.evaluate(() => {
@@ -655,18 +671,7 @@ test('print preserves configured light-screen semantic brand tokens and restores
     const response = await page.goto(targetPath);
     expect(response?.status(), `${targetPath} (${scenario.label})`).toBe(200);
 
-    const beforeScreen = await page.evaluate(() => {
-      const style = getComputedStyle(document.documentElement);
-      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
-      return {
-        background: readRgba('--background'),
-        foreground: readRgba('--foreground'),
-        primaryText: readRgba('--primary-text'),
-        accent: readRgba('--accent'),
-        logoFilter: style.getPropertyValue('--logo-filter').trim(),
-        dataTheme: document.documentElement.getAttribute('data-theme'),
-      };
-    });
+    const beforeScreen = await readScreenThemeState(page);
 
     // Switch to print media: all screen themes must match the configured light-screen semantic baseline.
     await page.emulateMedia({ media: 'print', colorScheme: scenario.colorScheme });
@@ -699,18 +704,7 @@ test('print preserves configured light-screen semantic brand tokens and restores
 
     // Return to screen media: both explicit and system screen themes must restore identically.
     await page.emulateMedia({ media: 'screen', colorScheme: scenario.colorScheme });
-    const afterScreen = await page.evaluate(() => {
-      const style = getComputedStyle(document.documentElement);
-      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
-      return {
-        background: readRgba('--background'),
-        foreground: readRgba('--foreground'),
-        primaryText: readRgba('--primary-text'),
-        accent: readRgba('--accent'),
-        logoFilter: style.getPropertyValue('--logo-filter').trim(),
-        dataTheme: document.documentElement.getAttribute('data-theme'),
-      };
-    });
+    const afterScreen = await readScreenThemeState(page);
 
     expect(afterScreen, `${scenario.label} screen restoration`).toEqual(beforeScreen);
     if (scenario.expectDarkScreen) {
@@ -731,30 +725,62 @@ test('print tracks synthetic light-screen semantic brand tokens rather than hard
   const pageKey = pickPrintablePageKey(site);
   const targetPath = site.pathFor(site.locales[0] as Locale, pageKey);
 
-  // Read the real light-screen semantic values first so we can choose guaranteed-distinct
-  // synthetic semantic colors without relying on any specific --brand-* raw token names.
+  // Sample both dark-screen and light-screen semantic colors first so every chosen synthetic
+  // semantic color is guaranteed to differ from both screen themes regardless of site palette.
+  await page.emulateMedia({ media: 'screen', colorScheme: 'dark' });
+  await page.addInitScript(() => {
+    localStorage.setItem('theme', 'dark');
+  });
+  const darkBaselineResponse = await page.goto(targetPath);
+  expect(darkBaselineResponse?.status(), `${targetPath} (synthetic dark baseline)`).toBe(200);
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  const unpatchedDark = await readSemanticBrandTokens(page);
+  if (unpatchedDark.primaryButtonComputedBg) {
+    await expect
+      .poll(async () => (await readSemanticBrandTokens(page)).primaryButtonComputedBg, {
+        message: 'primary button background settles on dark screen before synthetic patch',
+      })
+      .toEqual(unpatchedDark.buttonPrimaryBg);
+  }
+  const settledUnpatchedDark = await readSemanticBrandTokens(page);
+
   await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
   await page.addInitScript(() => {
     localStorage.setItem('theme', 'light');
   });
-  const baselineResponse = await page.goto(targetPath);
-  expect(baselineResponse?.status(), `${targetPath} (synthetic baseline)`).toBe(200);
+  const lightBaselineResponse = await page.goto(targetPath);
+  expect(lightBaselineResponse?.status(), `${targetPath} (synthetic light baseline)`).toBe(200);
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-
   const unpatchedLight = await readSemanticBrandTokens(page);
+  if (unpatchedLight.primaryButtonComputedBg) {
+    await expect
+      .poll(async () => (await readSemanticBrandTokens(page)).primaryButtonComputedBg, {
+        message: 'primary button background settles on light screen before synthetic patch',
+      })
+      .toEqual(unpatchedLight.buttonPrimaryBg);
+  }
+  const settledUnpatchedLight = await readSemanticBrandTokens(page);
+
   const syntheticSemanticTokens = await page.evaluate(
-    ({ current, candidates, tokenSpecs }) => {
+    ({ light, dark, candidates, tokenSpecs }) => {
       const sameRgba = (a: number[], b: number[]) =>
         a.length === b.length && a.every((channel, index) => channel === b[index]);
       const chosen: Record<string, string> = {};
       for (const { key, cssVar } of tokenSpecs) {
-        const [first, fallback] = candidates[key];
-        chosen[cssVar] = sameRgba(current[key], window.printRgba(first)) ? fallback : first;
+        const picked = candidates[key].find((candidate) => {
+          const rgba = window.printRgba(candidate);
+          return !sameRgba(light[key], rgba) && !sameRgba(dark[key], rgba);
+        });
+        if (!picked) {
+          throw new Error(`No distinct synthetic candidate found for ${cssVar}`);
+        }
+        chosen[cssVar] = picked;
       }
       return chosen;
     },
     {
-      current: unpatchedLight,
+      light: settledUnpatchedLight,
+      dark: settledUnpatchedDark,
       candidates: SYNTHETIC_SEMANTIC_CANDIDATES,
       tokenSpecs: SEMANTIC_BRAND_TOKENS,
     },
@@ -767,8 +793,12 @@ test('print tracks synthetic light-screen semantic brand tokens rather than hard
   for (const { key, cssVar } of SEMANTIC_BRAND_TOKENS) {
     expect(
       syntheticLightBaseline[key],
-      `synthetic light ${cssVar} must differ from original`,
-    ).not.toEqual(unpatchedLight[key]);
+      `synthetic light ${cssVar} must differ from original light`,
+    ).not.toEqual(settledUnpatchedLight[key]);
+    expect(
+      syntheticLightBaseline[key],
+      `synthetic light ${cssVar} must differ from original dark`,
+    ).not.toEqual(settledUnpatchedDark[key]);
   }
   if (syntheticLightBaseline.primaryButtonComputedBg) {
     await expect
@@ -779,18 +809,23 @@ test('print tracks synthetic light-screen semantic brand tokens rather than hard
     const settledPrimaryButtonBg = (await readSemanticBrandTokens(page)).primaryButtonComputedBg;
     expect(
       settledPrimaryButtonBg,
-      'synthetic primary button background must differ from original',
-    ).not.toEqual(unpatchedLight.primaryButtonComputedBg);
+      'synthetic primary button background must differ from original light',
+    ).not.toEqual(settledUnpatchedLight.primaryButtonComputedBg);
+    expect(
+      settledPrimaryButtonBg,
+      'synthetic primary button background must differ from original dark',
+    ).not.toEqual(settledUnpatchedDark.primaryButtonComputedBg);
   }
 
   const scenarios: readonly {
     label: string;
     storedTheme: ThemeChoice | null;
     colorScheme: ThemeChoice;
+    expectDarkScreen: boolean;
   }[] = [
-    { label: 'dark', storedTheme: 'dark', colorScheme: 'dark' },
-    { label: 'light', storedTheme: 'light', colorScheme: 'light' },
-    { label: 'system-dark', storedTheme: null, colorScheme: 'dark' },
+    { label: 'dark', storedTheme: 'dark', colorScheme: 'dark', expectDarkScreen: true },
+    { label: 'light', storedTheme: 'light', colorScheme: 'light', expectDarkScreen: false },
+    { label: 'system-dark', storedTheme: null, colorScheme: 'dark', expectDarkScreen: true },
   ];
 
   for (const scenario of scenarios) {
@@ -809,6 +844,8 @@ test('print tracks synthetic light-screen semantic brand tokens rather than hard
       `synthetic ${scenario.label} patched non-print :root rules`,
     ).toBeGreaterThan(0);
 
+    const beforeScreen = await readScreenThemeState(page);
+
     await page.emulateMedia({ media: 'print', colorScheme: scenario.colorScheme });
     const inPrintSemantic = await readSemanticBrandTokens(page);
 
@@ -823,6 +860,20 @@ test('print tracks synthetic light-screen semantic brand tokens rather than hard
           message: `synthetic ${scenario.label} print primary button background`,
         })
         .toEqual(syntheticLightBaseline.buttonPrimaryBg);
+    }
+
+    await page.emulateMedia({ media: 'screen', colorScheme: scenario.colorScheme });
+    const afterScreen = await readScreenThemeState(page);
+    expect(afterScreen, `synthetic ${scenario.label} screen restoration`).toEqual(beforeScreen);
+    if (scenario.expectDarkScreen) {
+      expect(afterScreen.logoFilter, `synthetic ${scenario.label} dark logo filter`).toBe(
+        'invert(1)',
+      );
+    } else {
+      expect(afterScreen.primaryText, `synthetic ${scenario.label} light brand`).toEqual(
+        syntheticLightBaseline.primaryText,
+      );
+      expect(afterScreen.logoFilter, `synthetic ${scenario.label} light logo filter`).toBe('none');
     }
   }
 });
