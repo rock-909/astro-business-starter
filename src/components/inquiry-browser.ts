@@ -126,6 +126,17 @@ function updateMessageCounter() {
   else if (count >= messageWarningThreshold) messageCounter.dataset.tone = 'warning';
   else delete messageCounter.dataset.tone;
 }
+function verificationUnavailableMessage(): string {
+  for (const candidate of [
+    copy.errors.verificationUnavailable,
+    copy.submitHelper.verificationUnavailable,
+    copy.errors.securitySummary,
+  ]) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  return copy.errors.securitySummary;
+}
 function report(
   text: string,
   state: 'error' | 'warning' | 'success',
@@ -740,10 +751,7 @@ form.addEventListener('submit', async (event) => {
         startCooldown();
         report(copy.errors.rateLimitSummary, 'error', 'rate-limit');
       } else if (result.error.message === 'TURNSTILE_UNAVAILABLE')
-        report(
-          copy.errors.verificationUnavailable ?? copy.submitHelper.verificationUnavailable,
-          'error',
-        );
+        report(verificationUnavailableMessage(), 'error');
       else if (result.error.message.startsWith('TURNSTILE_'))
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')

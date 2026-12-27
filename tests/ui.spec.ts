@@ -5433,6 +5433,13 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
       await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
       await expect(status).toBeFocused();
       await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue(buyerName);
+      await expect(page.getByLabel(f.email, { exact: true })).toHaveValue(buyerEmail);
+      expect(
+        await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft')!).fullName),
+      ).toBe(buyerName);
+      const calls = (await (await request.get(controlURL)).json()).calls as { url: string }[];
+      expect(calls.filter((call) => /api\.(resend|airtable)\.com/.test(call.url))).toHaveLength(0);
+      expect(calls.filter((call) => /turnstile\/v0\/siteverify/.test(call.url))).toHaveLength(1);
     } finally {
       await page.unroute(routeMatcher);
     }
@@ -5462,6 +5469,24 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
     'old-locale@example.test',
     f.submitHelper.verificationUnavailable,
   );
+
+  // Legacy locale dictionary omitting errors.verificationUnavailable with empty or whitespace-only
+  // submitHelper.verificationUnavailable falls back to localized errors.securitySummary (never bare prefix or hidden-retry copy).
+  for (const [label, blankHelper] of [
+    ['Empty Helper Buyer', ''],
+    ['Whitespace Helper Buyer', '   '],
+  ] as const) {
+    await runPatchedUnavailableCase(
+      (parsed) => {
+        if (parsed.errors) delete parsed.errors.verificationUnavailable;
+        if (parsed.submitHelper) parsed.submitHelper.verificationUnavailable = blankHelper;
+        if (parsed.turnstile) parsed.turnstile.unavailable = widgetSentinel;
+      },
+      label,
+      `${label.toLowerCase().replace(/\s+/g, '-')}@example.test`,
+      f.errors.securitySummary,
+    );
+  }
 });
 
 test('429 cooldown uses authoritative timer immune to backward/forward wall-clock skew and retires cooldown status safely', async ({
