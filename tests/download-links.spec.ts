@@ -167,9 +167,9 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
   const homePage = site.pages.find((p) => p.key === 'home')!;
   const homePath = site.pathFor(site.locales[0], 'home');
   const homeEncoded = encPath(homePath);
-  const contactPath = site.pathFor(site.locales[0], 'contact');
+  const contactPath = '/contáctanos';
   const contactEncoded = encPath(contactPath);
-  const contactSlashPath = `${contactPath.replace(/\/+$/, '')}/`;
+  const contactSlashPath = `${contactPath}/`;
   const contactSlashEncoded = encPath(contactSlashPath);
   const otherLocale = site.locales.find((l) => l !== site.locales[0]);
   const guidesRawPath = '/downloads/guías';
