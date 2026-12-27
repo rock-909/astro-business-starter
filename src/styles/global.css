@@ -1914,6 +1914,19 @@ textarea[aria-invalid='true'] {
     overflow-y: visible;
   }
 }
+/* Narrow portrait viewports (e.g. 320x568): unstick the cookie card into normal flow so form
+   fields and enlarged text stay operable without sticky chrome taking over half the viewport
+   (WCAG 2.4.11). Standard phones (390x844) and desktop keep the sticky 45dvh card. */
+@media (max-width: 359.98px) and (max-height: 600px) {
+  html:has([data-cookie-banner]:not([hidden])) {
+    scroll-padding-bottom: 0;
+  }
+  .cookie-banner {
+    position: static;
+    max-height: none;
+    overflow-y: visible;
+  }
+}
 /* Language suggestion: a quiet full-width bar above the header, in the page flow like the
    reference site's region bar, so it pushes the page down and covers nothing. It is shown
    before first paint (see SiteLayout.astro) and never animates in. One line on wide screens;
