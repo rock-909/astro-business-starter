@@ -3641,8 +3641,10 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
       filter: (source) => !excludedSrcPaths.has(source),
     });
     const fixtureRealRoot = realpathSync(fixture);
+    const fixtureSrcStat = lstatSync(fixtureSrc);
     assert.ok(
-      !lstatSync(fixtureSrc).isSymbolicLink() &&
+      fixtureSrcStat.isDirectory() &&
+        !fixtureSrcStat.isSymbolicLink() &&
         realpathSync(fixtureSrc) === join(fixtureRealRoot, 'src'),
       'fixture src must be a real directory inside the temporary fixture',
     );
@@ -3702,11 +3704,7 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
       ...process.env,
       PUBLIC_APP_ENV: 'experiment',
       PUBLIC_SITE_URL: 'https://supplier.co.uk',
-      ASTRO_TELEMETRY_DISABLED: '1',
-      WRANGLER_SEND_METRICS: 'false',
-      WRANGLER_HIDE_BANNER: 'true',
-      npm_config_offline: 'true',
-      npm_config_update_notifier: 'false',
+      ...testOfflineEnv,
     };
     const outDir = join(fixture, 'dist');
     const result = spawnSync(
@@ -3716,8 +3714,7 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
         cwd: fixture,
         env,
         encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+        ...testBuildSpawnOptions,
       },
     );
     assert.ifError(result.error);

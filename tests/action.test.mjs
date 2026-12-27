@@ -27,7 +27,7 @@ import {
   defaultState,
 } from './harness.mjs';
 import { derivedRoot, minimalPng } from './derived-site.mjs';
-import { loadSite } from './site-config.mjs';
+import { loadSite, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 import { readinessIssues } from '../scripts/readiness.mjs';
 import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import {
@@ -1057,8 +1057,10 @@ test('workerd /sitemap.xml omits 2026-02-30 and retains 2024-02-29 on a derived 
       filter: (source) => !excludedSrcPaths.has(source),
     });
     const fixtureRealRoot = realpathSync(fixture);
+    const fixtureSrcStat = lstatSync(fixtureSrc);
     assert.ok(
-      !lstatSync(fixtureSrc).isSymbolicLink() &&
+      fixtureSrcStat.isDirectory() &&
+        !fixtureSrcStat.isSymbolicLink() &&
         realpathSync(fixtureSrc) === join(fixtureRealRoot, 'src'),
       'fixture src must be a real directory inside the temporary fixture',
     );
@@ -1324,11 +1326,7 @@ export function unlocalizedPath(pathname: string): string {
       ...process.env,
       PUBLIC_APP_ENV: 'experiment',
       PUBLIC_SITE_URL: fixtureEnv.PUBLIC_SITE_URL,
-      ASTRO_TELEMETRY_DISABLED: '1',
-      WRANGLER_SEND_METRICS: 'false',
-      WRANGLER_HIDE_BANNER: 'true',
-      npm_config_offline: 'true',
-      npm_config_update_notifier: 'false',
+      ...testOfflineEnv,
     };
     const outDir = join(fixture, 'dist');
     const result = spawnSync(
@@ -1338,8 +1336,7 @@ export function unlocalizedPath(pathname: string): string {
         cwd: fixture,
         env,
         encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+        ...testBuildSpawnOptions,
       },
     );
     assert.ifError(result.error);
