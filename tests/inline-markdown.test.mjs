@@ -15,7 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'vite';
-import { loadSite, testBuildEnv } from './site-config.mjs';
+import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normalizeRoutePath = (pathname) =>
@@ -362,15 +362,10 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
         env: {
           ...process.env,
           ...testBuildEnv,
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-          WRANGLER_HIDE_BANNER: 'true',
-          npm_config_offline: 'true',
-          npm_config_update_notifier: 'false',
+          ...testOfflineEnv,
         },
         encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+        ...testBuildSpawnOptions,
       },
     );
     assert.ifError(result.error);
