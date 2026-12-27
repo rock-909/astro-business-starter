@@ -199,6 +199,28 @@ export const replaceExportedArrayInitializer = (filePath, text, name, replacemen
   ]);
 };
 /**
+ * Appends an element to the array literal initialiser of an exported binding in a
+ * TypeScript file using the TypeScript AST so comments and formatting cannot break insertion.
+ * @param {string} filePath
+ * @param {string} text
+ * @param {string} name
+ * @param {string} itemText
+ * @returns {string}
+ */
+export const appendExportedArrayElement = (filePath, text, name, itemText) => {
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const initializer = findExportedInitializer(sourceFile, name);
+  if (!ts.isArrayLiteralExpression(initializer))
+    throw new Error(`Derived fixture expects ${name} in site-routes to be an array literal`);
+  return applyEdits(text, [appendArrayElement(sourceFile, initializer, itemText)]);
+};
+/**
  * Replaces the object literal initialiser of an exported binding in a TypeScript file
  * without depending on its type annotation or `as const` / `satisfies` syntax.
  * @param {string} filePath
