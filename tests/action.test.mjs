@@ -834,18 +834,30 @@ function assertPageSeoAndBrandHead(
   ].toSorted(([a], [b]) => a.localeCompare(b));
   assert.deepEqual(actualAlternates, expectedAlternates, `${path} hreflang alternates`);
 
+  const expectedOgLocale = localeTable[locale]?.ogLocale;
+  assert.ok(
+    typeof expectedOgLocale === 'string' && expectedOgLocale.trim().length > 0,
+    `${path} og:locale must be a non-empty string`,
+  );
   const ogLocales = metas
     .filter((meta) => meta.property === 'og:locale')
     .map((meta) => meta.content);
-  assert.deepEqual(ogLocales, [localeTable[locale].ogLocale], `${path} og:locale`);
+  assert.deepEqual(ogLocales, [expectedOgLocale], `${path} og:locale`);
 
+  const expectedOgAlternates = locales
+    .filter((other) => other !== locale)
+    .map((other) => {
+      const alternateOgLocale = localeTable[other]?.ogLocale;
+      assert.ok(
+        typeof alternateOgLocale === 'string' && alternateOgLocale.trim().length > 0,
+        `${path} og:locale:alternate (${other}) must be a non-empty string`,
+      );
+      return alternateOgLocale;
+    })
+    .toSorted();
   const ogLocaleAlternates = metas
     .filter((meta) => meta.property === 'og:locale:alternate')
     .map((meta) => meta.content)
-    .toSorted();
-  const expectedOgAlternates = locales
-    .filter((other) => other !== locale)
-    .map((other) => localeTable[other].ogLocale)
     .toSorted();
   assert.deepEqual(ogLocaleAlternates, expectedOgAlternates, `${path} og:locale:alternate`);
 
@@ -1521,6 +1533,36 @@ test('SEO and brand head validator checks exact canonical, hreflang, og:locale a
   ]) {
     assert.throws(
       () => assertPageSeoAndBrandHead(mutatedHtml, ctx),
+      { code: 'ERR_ASSERTION' },
+      label,
+    );
+  }
+
+  // Negative: empty or whitespace-only ogLocale in config + matching empty/whitespace HTML meta must fail.
+  for (const [label, emptyLocaleTable, emptyHtml] of [
+    [
+      'empty og:locale config and meta',
+      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '' } },
+      validHtml.replace('content="es_419"', 'content=""'),
+    ],
+    [
+      'whitespace og:locale config and meta',
+      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '   ' } },
+      validHtml.replace('content="es_419"', 'content="   "'),
+    ],
+    [
+      'empty og:locale:alternate config and meta',
+      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '' } },
+      validHtml.replace('content="zh_Hans_CN"', 'content=""'),
+    ],
+    [
+      'whitespace og:locale:alternate config and meta',
+      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '   ' } },
+      validHtml.replace('content="zh_Hans_CN"', 'content="   "'),
+    ],
+  ]) {
+    assert.throws(
+      () => assertPageSeoAndBrandHead(emptyHtml, { ...ctx, localeTable: emptyLocaleTable }),
       { code: 'ERR_ASSERTION' },
       label,
     );
