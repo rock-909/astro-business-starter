@@ -170,6 +170,110 @@ test.afterEach(async ({ page }) => {
   expect((page as unknown as { unexpectedErrors: string[] }).unexpectedErrors).toEqual([]);
 });
 
+type DirectHeadElements = {
+  links: Array<Record<string, string>>;
+  metas: Array<Record<string, string>>;
+};
+
+type SeoHeadContext<L extends string = string, K extends string = string> = {
+  path: string;
+  locale: L;
+  key: K;
+  locales: readonly L[];
+  defaultLocale: L;
+  localeTable: Record<L, { ogLocale?: string }>;
+  canonical: (locale: L, key: K) => string;
+  site: {
+    baseUrl: string;
+    brandAssets: {
+      ogImage: string;
+      favicon: string;
+    };
+  };
+};
+
+function expectNonBlankString(value: unknown, message: string): asserts value is string {
+  expect(typeof value === 'string' && value.trim().length > 0, message).toBe(true);
+}
+
+async function readDirectHeadElements(page: Page): Promise<DirectHeadElements> {
+  return page.evaluate(() => {
+    const readTag = (tagName: string) =>
+      Array.from(document.head?.children ?? [])
+        .filter((el) => el.tagName === tagName)
+        .map((el) => {
+          const attrs: Record<string, string> = {};
+          for (const attr of Array.from(el.attributes)) {
+            attrs[attr.name.toLowerCase()] = attr.value;
+          }
+          return attrs;
+        });
+    return { links: readTag('LINK'), metas: readTag('META') };
+  });
+}
+
+function assertHeadSeoAndBrandDeclarations<L extends string, K extends string>(
+  { links, metas }: DirectHeadElements,
+  { path, locale, key, locales, defaultLocale, localeTable, canonical, site }: SeoHeadContext<L, K>,
+) {
+  const canonicals = links.filter((link) => link.rel === 'canonical');
+  expect(canonicals.length, `${path} canonical link count`).toBe(1);
+  expect(canonicals[0].href, `${path} canonical href`).toBe(canonical(locale, key));
+  expect(new URL(canonicals[0].href).pathname, `${path} canonical pathname`).toBe(path);
+
+  const actualAlternates = links
+    .filter((link) => link.rel === 'alternate' && link.hreflang !== undefined)
+    .map((link) => [link.hreflang, link.href])
+    .toSorted(([a], [b]) => a.localeCompare(b));
+  const expectedAlternates = [
+    ...locales.map((language) => [language, canonical(language, key)]),
+    ['x-default', canonical(defaultLocale, key)],
+  ].toSorted(([a], [b]) => a.localeCompare(b));
+  expect(actualAlternates, `${path} hreflang alternates`).toEqual(expectedAlternates);
+
+  const expectedOgLocale = localeTable[locale]?.ogLocale;
+  expectNonBlankString(expectedOgLocale, `${path} configured og:locale must be non-empty`);
+  const ogLocales = metas
+    .filter((meta) => meta.property === 'og:locale')
+    .map((meta) => meta.content);
+  for (const value of ogLocales) {
+    expectNonBlankString(value, `${path} observed og:locale must be non-empty`);
+  }
+  expect(ogLocales, `${path} og:locale`).toEqual([expectedOgLocale]);
+
+  const expectedOgAlternates = locales
+    .filter((other) => other !== locale)
+    .map((other) => {
+      const alternateOgLocale = localeTable[other]?.ogLocale;
+      expectNonBlankString(
+        alternateOgLocale,
+        `${path} configured og:locale:alternate (${other}) must be non-empty`,
+      );
+      return alternateOgLocale;
+    })
+    .toSorted();
+  const ogLocaleAlternates = metas
+    .filter((meta) => meta.property === 'og:locale:alternate')
+    .map((meta) => meta.content)
+    .toSorted();
+  for (const value of ogLocaleAlternates) {
+    expectNonBlankString(value, `${path} observed og:locale:alternate must be non-empty`);
+  }
+  expect(ogLocaleAlternates, `${path} og:locale:alternate`).toEqual(expectedOgAlternates);
+
+  const expectedOgImage = new URL(site.brandAssets.ogImage, site.baseUrl).href;
+  const ogImages = metas.filter((meta) => meta.property === 'og:image').map((meta) => meta.content);
+  expect(ogImages, `${path} og:image`).toEqual([expectedOgImage]);
+
+  const twitterImages = metas
+    .filter((meta) => meta.name === 'twitter:image')
+    .map((meta) => meta.content);
+  expect(twitterImages, `${path} twitter:image`).toEqual([expectedOgImage]);
+
+  const icons = links.filter((link) => link.rel === 'icon').map((link) => link.href);
+  expect(icons, `${path} rel="icon"`).toEqual([site.brandAssets.favicon]);
+}
+
 test('every configured page has localized HTML, reciprocal SEO and truthful noindex', async ({
   page,
   site,
@@ -194,11 +298,16 @@ test('every configured page has localized HTML, reciprocal SEO and truthful noin
         await expect(page.locator('meta[property="og:title"]')).toHaveAttribute('content', title);
       }
       expect(await page.locator('main').count()).toBe(1);
-      const canonical = await page.locator('link[rel=canonical]').getAttribute('href');
-      expect(new URL(canonical!).pathname).toBe(path);
-      for (const language of site.locales)
-        await expect(page.locator(`link[hreflang=${language}]`)).toHaveCount(1);
-      await expect(page.locator('link[hreflang=x-default]')).toHaveCount(1);
+      assertHeadSeoAndBrandDeclarations(await readDirectHeadElements(page), {
+        path,
+        locale,
+        key,
+        locales: site.locales,
+        defaultLocale: site.defaultLocale,
+        localeTable: site.localeTable,
+        canonical: site.canonical,
+        site: site.site,
+      });
       await expect(page.locator('meta[name=robots]')).toHaveAttribute(
         'content',
         'noindex,nofollow',
@@ -213,6 +322,221 @@ test('every configured page has localized HTML, reciprocal SEO and truthful noin
       expect(graph.some((node) => node['@type'] === 'WebSite')).toBe(true);
     }
   }
+});
+
+test('document.head SEO validator accepts omitted </head> and rejects body/div/comment/template/empty-locale decoys', async ({
+  page,
+}) => {
+  await page.route('https://**', (route) => route.abort());
+  const baseUrl = 'https://supplier.example';
+  const localeTable = {
+    'es-419': { name: 'Español (LATAM)', ogLocale: 'es_419' },
+    zh: { name: '简体中文', ogLocale: 'zh_Hans_CN' },
+  };
+  const locales = Object.keys(localeTable);
+  const defaultLocale = 'es-419';
+  const canonical = (locale: string, key: string) =>
+    `${baseUrl}${locale === defaultLocale ? '' : `/${locale}`}${key === 'home' ? '/' : `/${key}`}`;
+  const site = {
+    baseUrl,
+    brandAssets: {
+      ogImage: 'https://cdn.supplier.example/og.webp?v=2&size=large',
+      favicon: 'https://cdn.supplier.example/favicon.ico?v=2&theme=dark',
+    },
+  };
+  const canonicalTag = '<link rel="canonical" href="https://supplier.example/contact" />';
+  const ogLocaleTag = '<meta property="og:locale" content="es_419" />';
+  const ogImageTag =
+    '<meta property="og:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />';
+  const twitterImageTag =
+    '<meta name="twitter:image" content="https://cdn.supplier.example/og.webp?v=2&amp;size=large" />';
+  const iconTag =
+    '<link rel="icon" href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark" />';
+  const headInner = [
+    canonicalTag,
+    '<link rel="alternate" hreflang="es-419" href="https://supplier.example/contact" />',
+    '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
+    '<link rel="alternate" hreflang="x-default" href="https://supplier.example/contact" />',
+    '<link rel="alternate" type="application/rss+xml" href="/rss.xml" />',
+    ogLocaleTag,
+    '<meta property="og:locale:alternate" content="zh_Hans_CN" />',
+    ogImageTag,
+    twitterImageTag,
+    iconTag,
+  ].join('');
+  const validHtml = `<!doctype html><html><head>${headInner}</head><body></body></html>`;
+  const ctx: SeoHeadContext = {
+    path: '/contact',
+    locale: 'es-419',
+    key: 'contact',
+    locales,
+    defaultLocale,
+    localeTable,
+    canonical,
+    site,
+  };
+
+  const validateHtml = async (html: string, overrideCtx: SeoHeadContext = ctx) => {
+    await page.setContent(html, { waitUntil: 'domcontentloaded' });
+    const head = await readDirectHeadElements(page);
+    assertHeadSeoAndBrandDeclarations(head, overrideCtx);
+  };
+
+  // Positive: derived locales (es_419, zh_Hans_CN), HTML &amp; entity decoding, external https:// URLs without fetching.
+  await validateHtml(validHtml);
+
+  // Positive: legally omitted </head> immediately followed by <body> keeps the same document.head direct children.
+  await validateHtml(`<!doctype html><html><head>${headInner}<body><main></main></body></html>`);
+
+  // Positive: decoys inside comments, <template>, <script>, <style>, <noscript>, or <body> are ignored when document.head is valid.
+  const htmlWithIgnoredDecoys = [
+    '<!doctype html><html><head>',
+    headInner,
+    `<!-- ${canonicalTag} -->`,
+    `<template>${ogLocaleTag}</template>`,
+    `<script>const fake = '${ogImageTag}';</script>`,
+    `<style>/* ${iconTag} */</style>`,
+    `<noscript>${twitterImageTag}</noscript>`,
+    `</head><body><div>${canonicalTag}</div>${ogLocaleTag}</body></html>`,
+  ].join('');
+  await validateHtml(htmlWithIgnoredDecoys);
+
+  // Negative: wrong/missing declarations, body/div-fostered canonical, comment/template/script/style/noscript decoys, and missing/commented-out head.
+  for (const [label, mutatedHtml] of [
+    [
+      'canonical inside div within head (HTML5 parser closes head and moves div into body)',
+      `<!doctype html><html><head>${headInner.replace(canonicalTag, '')}<div>${canonicalTag}</div></head><body></body></html>`,
+    ],
+    [
+      'wrong canonical',
+      validHtml.replace('href="https://supplier.example/contact"', 'href="https://wrong.example/"'),
+    ],
+    ['missing canonical', validHtml.replace(canonicalTag, '')],
+    [
+      'missing hreflang language',
+      validHtml.replace(
+        '<link rel="alternate" hreflang="zh" href="https://supplier.example/zh/contact" />',
+        '',
+      ),
+    ],
+    [
+      'wrong x-default',
+      validHtml.replace(
+        'hreflang="x-default" href="https://supplier.example/contact"',
+        'hreflang="x-default" href="https://supplier.example/zh/contact"',
+      ),
+    ],
+    ['wrong og:locale', validHtml.replace('content="es_419"', 'content="en_US"')],
+    ['wrong og:locale:alternate', validHtml.replace('content="zh_Hans_CN"', 'content="es_419"')],
+    ['missing og:image', validHtml.replace(ogImageTag, '')],
+    [
+      'wrong twitter:image',
+      validHtml.replace(
+        twitterImageTag,
+        '<meta name="twitter:image" content="https://supplier.example/wrong.png" />',
+      ),
+    ],
+    [
+      'wrong icon',
+      validHtml.replace(
+        'href="https://cdn.supplier.example/favicon.ico?v=2&amp;theme=dark"',
+        'href="/wrong-icon.svg"',
+      ),
+    ],
+    ['commented-out canonical', validHtml.replace(canonicalTag, `<!-- ${canonicalTag} -->`)],
+    [
+      'template-wrapped og:image',
+      validHtml.replace(ogImageTag, `<template>${ogImageTag}</template>`),
+    ],
+    [
+      'template-wrapped og:locale',
+      validHtml.replace(ogLocaleTag, `<template>${ogLocaleTag}</template>`),
+    ],
+    [
+      'nested template-wrapped canonical',
+      validHtml.replace(canonicalTag, `<template><template>${canonicalTag}</template></template>`),
+    ],
+    [
+      'script raw-text og:image',
+      validHtml.replace(ogImageTag, `<script>const s = '${ogImageTag}';</script>`),
+    ],
+    ['style raw-text icon', validHtml.replace(iconTag, `<style>/* ${iconTag} */</style>`)],
+    [
+      'noscript-wrapped twitter:image',
+      validHtml.replace(twitterImageTag, `<noscript>${twitterImageTag}</noscript>`),
+    ],
+    [
+      'body-placed canonical',
+      `<!doctype html><html><head>${headInner.replace(canonicalTag, '')}</head><body>${canonicalTag}</body></html>`,
+    ],
+    [
+      'body-placed og:locale',
+      `<!doctype html><html><head>${headInner.replace(ogLocaleTag, '')}</head><body>${ogLocaleTag}</body></html>`,
+    ],
+    ['missing head element', `<!doctype html><html><body>${headInner}</body></html>`],
+    [
+      'commented-out head element',
+      `<!doctype html><html><!-- <head>${headInner}</head> --><body></body></html>`,
+    ],
+  ]) {
+    await expect(validateHtml(mutatedHtml), label).rejects.toThrow();
+  }
+
+  // Negative: empty or whitespace-only ogLocale in config + matching empty/whitespace HTML meta must fail.
+  for (const [label, emptyLocaleTable, emptyHtml] of [
+    [
+      'empty og:locale config and meta',
+      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '' } },
+      validHtml.replace('content="es_419"', 'content=""'),
+    ],
+    [
+      'whitespace og:locale config and meta',
+      { ...localeTable, 'es-419': { ...localeTable['es-419'], ogLocale: '   ' } },
+      validHtml.replace('content="es_419"', 'content="   "'),
+    ],
+    [
+      'empty og:locale:alternate config and meta',
+      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '' } },
+      validHtml.replace('content="zh_Hans_CN"', 'content=""'),
+    ],
+    [
+      'whitespace og:locale:alternate config and meta',
+      { ...localeTable, zh: { ...localeTable.zh, ogLocale: '   ' } },
+      validHtml.replace('content="zh_Hans_CN"', 'content="   "'),
+    ],
+  ] as const) {
+    await expect(
+      validateHtml(emptyHtml, { ...ctx, localeTable: emptyLocaleTable }),
+      label,
+    ).rejects.toThrow();
+  }
+
+  // Negative: fixed visited path disagrees when the shared canonical helper and rendered HTML both omit the non-default locale prefix.
+  const brokenCanonical = (language: string, pageKey: string) =>
+    pageKey === 'privacy' ? `${baseUrl}/privacy` : canonical(language, pageKey);
+  const brokenPrivacyHtml = [
+    '<!doctype html><html><head>',
+    '<link rel="canonical" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="es-419" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="zh" href="https://supplier.example/privacy" />',
+    '<link rel="alternate" hreflang="x-default" href="https://supplier.example/privacy" />',
+    '<meta property="og:locale" content="zh_Hans_CN" />',
+    '<meta property="og:locale:alternate" content="es_419" />',
+    ogImageTag,
+    twitterImageTag,
+    iconTag,
+    '</head><body></body></html>',
+  ].join('');
+  await expect(
+    validateHtml(brokenPrivacyHtml, {
+      ...ctx,
+      path: '/zh/privacy',
+      locale: 'zh',
+      key: 'privacy',
+      canonical: brokenCanonical,
+    }),
+    'shared canonical helper and rendered declaration both missing non-default locale prefix for visited path',
+  ).rejects.toThrow(/canonical pathname/);
 });
 
 test('configured contact methods, logo and social links render; unconfigured ones stay absent', async ({
