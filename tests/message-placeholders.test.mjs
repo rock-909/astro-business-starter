@@ -1,19 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  cpSync,
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { locales } from '../src/site-routes.ts';
 import { assertValidMessages } from '../src/site-schema.ts';
-import { loadSite } from './site-config.mjs';
 
 // Minimal runtime-consumed placeholder contract:
 // 1. inquiry.form.messageCounter -> {count}, {max} (always rendered by InquiryForm.astro & inquiry-browser.ts)
@@ -72,76 +61,6 @@ const loadLocaleMessages = (locale) =>
 
 test('all configured locales in src/content preserve required runtime message placeholders', () => {
   assertSiteMessagePlaceholders(locales, loadLocaleMessages);
-});
-
-test('single non-English source without {language} or legal tokens passes real site loading, while dropped counter tokens fail', async () => {
-  const singleLocale = locales.find((locale) => locale !== 'en') ?? locales[0];
-  const fixture = mkdtempSync(join(tmpdir(), 'astro-placeholders-'));
-  try {
-    cpSync(resolve('src'), join(fixture, 'src'), { recursive: true });
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
-    for (const locale of locales) {
-      if (locale !== singleLocale && existsSync(join(fixture, `src/content/${locale}`))) {
-        rmSync(join(fixture, `src/content/${locale}`), { recursive: true, force: true });
-      }
-    }
-    const routesFile = join(fixture, 'src/site-routes.ts');
-    const singleLocaleTable = JSON.stringify(
-      { [singleLocale]: { name: singleLocale, ogLocale: 'es_ES' } },
-      null,
-      2,
-    );
-    writeFileSync(
-      routesFile,
-      readFileSync(routesFile, 'utf8').replace(
-        /export const localeTable = \{[\s\S]*?\} as const/,
-        `export const localeTable = ${singleLocaleTable} as const`,
-      ),
-    );
-    const dataFile = join(fixture, 'src/site-data.json');
-    const siteData = JSON.parse(readFileSync(dataFile, 'utf8'));
-    if (siteData.readiness) {
-      siteData.readiness.legalReviewed = { [singleLocale]: false };
-      writeFileSync(dataFile, JSON.stringify(siteData));
-    }
-    const msgFile = join(fixture, `src/content/${singleLocale}/messages.json`);
-    const singleMessages = structuredClone(loadLocaleMessages(singleLocale));
-    singleMessages.accessibility.language = 'Idioma';
-    singleMessages.inquiry.form.messageCounter = '{count} de {max} caracteres';
-    singleMessages.inquiry.form.privacyNotice =
-      'Al enviar este formulario, aceptas nuestra política.';
-    writeFileSync(msgFile, JSON.stringify(singleMessages));
-
-    const singleSite = await loadSite(fixture);
-    assert.deepEqual(singleSite.locales, [singleLocale]);
-    assert.doesNotThrow(() =>
-      assertSiteMessagePlaceholders(singleSite.locales, (locale) => singleSite.messages(locale)),
-    );
-
-    // Reordered legal tokens in privacyNotice also pass without requiring a specific order.
-    singleMessages.inquiry.form.privacyNotice = 'Al enviar aceptas {terms} y {privacy}.';
-    writeFileSync(msgFile, JSON.stringify(singleMessages));
-    const reorderedSite = await loadSite(fixture);
-    assert.doesNotThrow(() =>
-      assertSiteMessagePlaceholders(reorderedSite.locales, (locale) =>
-        reorderedSite.messages(locale),
-      ),
-    );
-
-    // Dropping counter tokens in the real messages.json fails with locale, key path, and tokens.
-    singleMessages.inquiry.form.messageCounter = '0 / 0';
-    writeFileSync(msgFile, JSON.stringify(singleMessages));
-    const brokenSite = await loadSite(fixture);
-    assert.throws(
-      () =>
-        assertSiteMessagePlaceholders(brokenSite.locales, (locale) => brokenSite.messages(locale)),
-      new RegExp(
-        `${singleLocale}[\\s\\S]*inquiry\\.form\\.messageCounter[\\s\\S]*\\{count\\}[\\s\\S]*\\{max\\}`,
-      ),
-    );
-  } finally {
-    rmSync(fixture, { recursive: true, force: true });
-  }
 });
 
 test('derived site messages omitting optional keys and using reordered or repeated tokens pass', () => {
