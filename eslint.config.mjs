@@ -6,7 +6,14 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/', '.astro/', '.wrangler/', 'playwright-report/', 'test-results/'],
+    ignores: [
+      'dist/',
+      '.astro/',
+      '.wrangler/',
+      '.test-build/',
+      'playwright-report/',
+      'test-results/',
+    ],
   },
   {
     linterOptions: { reportUnusedDisableDirectives: 'error' },

@@ -1,4 +1,5 @@
 import { test as base } from '@playwright/test';
+import { templateRoot } from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
 
 export type Site = Awaited<ReturnType<typeof loadSite>>;
@@ -15,7 +16,7 @@ export const test = base.extend<
   Pick<SiteOptions, 'siteRoot'> & { site: Site }
 >({
   controlURL: ['http://127.0.0.1:4174', { option: true }],
-  siteRoot: ['.', { option: true, scope: 'worker' }],
+  siteRoot: [templateRoot, { option: true, scope: 'worker' }],
   site: [async ({ siteRoot }, use) => use(await loadSite(siteRoot)), { scope: 'worker' }],
 });
 export { expect, type Page } from '@playwright/test';

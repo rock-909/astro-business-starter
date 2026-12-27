@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { resolve, sep } from 'node:path';
 import { readFileSync, readdirSync } from 'node:fs';
 import { defaultLocale } from '../src/site-routes.ts';
+import { templateRoot } from './derived-site.mjs';
 const require = createRequire(import.meta.url);
 // Use the EXACT Miniflare/workerd shipped by the pinned Wrangler/adapter, not a
 // second, older simulator.
@@ -45,7 +46,7 @@ export const defaultState = () => ({
 export async function startHarness({
   port = 0,
   bindings = {},
-  root = '.',
+  root = templateRoot,
   nativeLimit = 1_000_000,
 } = {}) {
   const server = resolve(root, 'dist/server');

@@ -22,7 +22,13 @@ import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.t
 import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
-import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
+import {
+  derivedRoot,
+  minimalPng,
+  templateRoot,
+  writeDerivedSite,
+  writeTemplateSite,
+} from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
 
 const identity = JSON.parse(
@@ -2768,7 +2774,7 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
     );
 
   // Actual checkout build matches its own brandAssets.logo configuration.
-  const checkoutHtml = readFileSync(resolve('dist/client/index.html'), 'utf8');
+  const checkoutHtml = readFileSync(resolve(templateRoot, 'dist/client/index.html'), 'utf8');
   if (identity.brandAssets.logo?.status === 'ready') {
     const brand = checkoutHtml.match(/<a class="brand"[^>]*>([\s\S]*?)<\/a>/)?.[1] ?? '';
     assert.match(brand, /<img\b[^>]*\bsrc="[^"]+"/);
@@ -3304,5 +3310,81 @@ test('custom footer navigation and support labels are preserved, fall back when 
   } finally {
     if (isolatedFromConsumer) rmSync(isolatedFromConsumer, { recursive: true, force: true });
     rmSync(consumerCheckout, { recursive: true, force: true });
+  }
+});
+
+test('writeTemplateSite isolates working-copy staging without touching dist, wrangler deploy config, or secrets', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'astro-template-stage-'));
+  try {
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ])
+      cpSync(resolve(name), join(repo, name), { recursive: true });
+    symlinkSync(resolve('node_modules'), join(repo, 'node_modules'), 'dir');
+
+    // Synthetic production output, wrangler redirect, and private dotfiles in the checkout.
+    mkdirSync(join(repo, 'dist/client'), { recursive: true });
+    mkdirSync(join(repo, '.wrangler/deploy'), { recursive: true });
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, '.astro'), { recursive: true });
+    const distSentinel = '<!doctype html><title>prod-dist-sentinel</title>\n';
+    const wranglerSentinel = '{"configPath":"../../dist/server/wrangler.json"}\n';
+    writeFileSync(join(repo, 'dist/client/index.html'), distSentinel);
+    writeFileSync(join(repo, '.wrangler/deploy/config.json'), wranglerSentinel);
+    writeFileSync(join(repo, '.env'), 'TURNSTILE_SECRET_KEY=top-secret-env\n');
+    writeFileSync(join(repo, '.env.production'), 'RESEND_API_KEY=top-secret-prod\n');
+    writeFileSync(join(repo, '.dev.vars'), 'AIRTABLE_API_KEY=top-secret-dev-vars\n');
+    writeFileSync(join(repo, '.git/HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(join(repo, '.astro/types.d.ts'), '// synthetic\n');
+    writeFileSync(join(repo, 'src/.env.local'), 'SECRET=nested-secret\n');
+
+    // Uncommitted new asset and modified content in the working copy.
+    const uncommittedAsset = join(repo, 'public/uncommitted-check.txt');
+    writeFileSync(uncommittedAsset, 'working-copy-v1\n');
+
+    const staged = writeTemplateSite(repo);
+    assert.equal(staged, resolve(repo, templateRoot));
+    assert.equal(
+      readFileSync(join(staged, 'public/uncommitted-check.txt'), 'utf8'),
+      'working-copy-v1\n',
+    );
+    for (const forbidden of [
+      '.env',
+      '.env.production',
+      '.dev.vars',
+      '.git',
+      '.wrangler',
+      '.astro',
+      'dist',
+      '.test-build',
+      'src/.env.local',
+    ])
+      assert.ok(
+        !existsSync(join(staged, forbidden)),
+        `${forbidden} must not be copied into ${templateRoot}`,
+      );
+
+    // Re-staging reflects working-copy updates/deletions without stale reuse or recursion.
+    rmSync(uncommittedAsset);
+    writeFileSync(join(staged, 'stale-marker.txt'), 'stale\n');
+    const restaged = writeTemplateSite(repo);
+    assert.equal(restaged, staged);
+    assert.ok(!existsSync(join(restaged, 'public/uncommitted-check.txt')));
+    assert.ok(!existsSync(join(restaged, 'stale-marker.txt')));
+    assert.ok(!existsSync(join(restaged, '.test-build')));
+
+    // Checkout dist/ and .wrangler/deploy/config.json remain byte-for-byte untouched.
+    assert.equal(readFileSync(join(repo, 'dist/client/index.html'), 'utf8'), distSentinel);
+    assert.equal(
+      readFileSync(join(repo, '.wrangler/deploy/config.json'), 'utf8'),
+      wranglerSentinel,
+    );
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
   }
 });

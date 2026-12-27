@@ -15,11 +15,54 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, parse, resolve } from 'node:path';
+import { basename, dirname, join, parse, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import ts from 'typescript';
 
-export const derivedRoot = 'dist/derived-site';
+export const testBuildDir = '.test-build';
+export const templateRoot = `${testBuildDir}/template`;
+export const derivedRoot = `${testBuildDir}/derived-site`;
+
+const stagedEntries = [
+  'src',
+  'public',
+  'scripts',
+  'astro.config.mjs',
+  'wrangler.jsonc',
+  'tsconfig.json',
+];
+
+const isPrivateEntry = (source) => {
+  const name = basename(source);
+  return (
+    name === '.git' ||
+    name === '.wrangler' ||
+    name === '.astro' ||
+    name === '.DS_Store' ||
+    name.startsWith('.env') ||
+    name.startsWith('.dev.vars')
+  );
+};
+
+function stageSite(repo, targetRoot, { filter } = {}) {
+  const root = resolve(repo, targetRoot);
+  rmSync(root, { recursive: true, force: true });
+  mkdirSync(root, { recursive: true });
+  for (const name of stagedEntries)
+    cpSync(resolve(repo, name), join(root, name), {
+      recursive: true,
+      filter: (source) => !isPrivateEntry(source) && (!filter || filter(name, source)),
+    });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+  symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
+  return root;
+}
+
+// Recreates an isolated copy of the current working copy so `npm run build:test` never
+// touches `dist/` or `.wrangler/deploy/config.json` in the checkout.
+export function writeTemplateSite(repo = '.') {
+  return stageSite(repo, templateRoot);
+}
 
 const createIdentity = (keptLocales) => ({
   name: 'Northwind Valves',
@@ -360,24 +403,13 @@ export function writeDerivedSite(repo = '.') {
   );
   edits.push(appendArrayElement(sourceFile, navMenusNode, JSON.stringify(fixtureMenu)));
 
-  const root = resolve(repo, derivedRoot);
-  rmSync(root, { recursive: true, force: true });
   const removedContentDir = removedLocale ? resolve(repo, 'src/content', removedLocale) : null;
-  for (const name of [
-    'src',
-    'public',
-    'scripts',
-    'astro.config.mjs',
-    'wrangler.jsonc',
-    'tsconfig.json',
-  ])
-    cpSync(resolve(repo, name), join(root, name), {
-      recursive: true,
-      filter: (source) =>
-        source !== removedContentDir &&
-        (name !== 'public' ||
-          !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
-    });
+  const root = stageSite(repo, derivedRoot, {
+    filter: (name, source) =>
+      source !== removedContentDir &&
+      (name !== 'public' ||
+        !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
+  });
   writeFileSync(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
   if (removedLocale)
     rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
@@ -387,8 +419,6 @@ export function writeDerivedSite(repo = '.') {
       writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
   }
   const identity = createIdentity(keptLocales);
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-  symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
   writeFileSync(join(root, 'src/site-data.json'), JSON.stringify(identity, null, 2));
   for (const [path, bytes] of [
     [identity.brandAssets.logo.horizontal, logo],

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { rmSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { writeDerivedSite } from '../tests/derived-site.mjs';
+import { testBuildDir, writeDerivedSite, writeTemplateSite } from '../tests/derived-site.mjs';
 import { testBuildEnv } from '../tests/site-config.mjs';
 const astro = (command, cwd) => {
   const result = spawnSync(
@@ -20,8 +21,11 @@ const astro = (command, cwd) => {
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 };
-astro('build', '.');
-// Built after the template so a fresh template build cannot clear it.
+// Clear previous isolated test builds before staging so a failed or interrupted run
+// cannot leave stale template or derived output behind.
+rmSync(resolve(testBuildDir), { recursive: true, force: true });
+const template = writeTemplateSite();
+astro('build', template);
 const derived = writeDerivedSite();
 // `npm run check` covers only the template; the derived copy registers one language and
 // an extra page, where types narrow differently.

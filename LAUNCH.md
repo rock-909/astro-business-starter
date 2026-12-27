@@ -22,7 +22,7 @@
    PUBLIC_APP_ENV=production npm run build && npx wrangler deploy
    ```
 
-   `wrangler deploy` 上传 `dist/` 里现有的构建（读取生成的 `dist/server/wrangler.json`）。`npm run verify` 会在 `dist/` 写入带测试 widget key、noindex 的测试构建，生产构建被门禁拦下时它仍留在那里，所以只用 `&&` 把部署接在一次成功的生产构建之后，不要单独执行 `wrangler deploy`。也可以运行第 3 节的部署流水线并选 `production`：它在全新检出上做同样的生产构建与部署，然后运行冒烟检查。
+   `wrangler deploy` 上传 `dist/` 里现有的构建（读取生成的 `dist/server/wrangler.json`）。`npm run build:test` 与 `npm run verify` 的测试构建输出在隔离目录 `.test-build/` 中，不会改写 `dist/` 或 `.wrangler/deploy/config.json`；仍应只用 `&&` 把部署接在一次成功的生产构建之后，不要单独执行 `wrangler deploy`，以免上传残留的旧构建或预览构建。也可以运行第 3 节的部署流水线并选 `production`：它在全新检出上做同样的生产构建与部署，然后运行冒烟检查。
 
 ## 2. Worker 配置放在哪里
 
