@@ -85,17 +85,13 @@ function clearDraftDiscardError() {
 }
 function showDraftDiscardError() {
   if (draftNotice) draftNotice.dataset.state = 'error';
-  if (draftError && copy.draft?.discardFailed) {
-    const prefix = document.createElement('strong');
-    prefix.textContent = copy.statusPrefix.error;
-    draftError.replaceChildren(prefix, ` ${copy.draft.discardFailed}`);
-    draftError.hidden = false;
-    discardDraftButton?.setAttribute('aria-describedby', draftError.id);
-  } else if (draftError) {
-    draftError.replaceChildren();
-    draftError.hidden = true;
-    discardDraftButton?.removeAttribute('aria-describedby');
-  }
+  if (!draftError || !copy.draft) return;
+  const prefix = document.createElement('strong');
+  prefix.textContent = copy.statusPrefix.error;
+  const detail = copy.draft.discardFailed ?? copy.draft.discard;
+  draftError.replaceChildren(prefix, ` ${detail}`);
+  draftError.hidden = false;
+  discardDraftButton?.setAttribute('aria-describedby', draftError.id);
 }
 function setDraftNoticeVisible(visible: boolean) {
   if (!visible) clearDraftDiscardError();

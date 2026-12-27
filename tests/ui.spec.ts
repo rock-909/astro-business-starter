@@ -6478,15 +6478,14 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
       await expect(discard).toBeVisible();
       await expect(discard).toBeEnabled();
       await expect(discard).toBeFocused();
-      if (f.draft.discardFailed) {
-        await expect(draftError).toBeVisible();
-        await expect(draftError).toHaveAttribute('role', 'alert');
-        await expect(draftError).toContainText(f.statusPrefix.error);
-        await expect(draftError).toContainText(f.draft.discardFailed);
-        await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
-      } else {
-        await expect(draftError).toBeHidden();
+      await expect(draftError).toBeVisible();
+      await expect(draftError).toHaveAttribute('role', 'alert');
+      await expect(draftError).toContainText(f.statusPrefix.error);
+      await expect(draftError).toContainText(f.draft.discardFailed ?? f.draft.discard);
+      if (!f.draft.discardFailed) {
+        await expect(draftError).not.toContainText('Could not clear the saved draft');
       }
+      await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
       await expect(fullNameInput).toHaveValue(seededDraft.fullName);
       await expect(emailInput).toHaveValue(seededDraft.email);
       await expect(messageInput).toHaveValue(seededDraft.message);
@@ -6510,6 +6509,8 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
 
       await expect(notice).toBeHidden();
       await expect(draftError).toBeHidden();
+      await expect(draftError).toHaveText('');
+      await expect(discard).not.toHaveAttribute('aria-describedby', /.+/);
       await expect(fullNameInput).toHaveValue('');
       await expect(emailInput).toHaveValue('');
       await expect(messageInput).toHaveValue('');
@@ -6529,6 +6530,88 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
       await expect(messageInput).toHaveValue('');
       await expect(notice).toBeHidden();
       expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+      // Also verify the two-key locale branch (draft.restored + draft.discard without discardFailed).
+      if (f.draft.discardFailed) {
+        const contactRouteUrl = new URL(routePath, baseURL).href;
+        await page.route(contactRouteUrl, async (route) => {
+          const response = await route.fetch();
+          const html = await response.text();
+          const patched = html.replace(/data-copy="([^"]*)"/, (_match, encoded: string) => {
+            const decoded = encoded
+              .replaceAll('&quot;', '"')
+              .replaceAll('&amp;', '&')
+              .replaceAll('&lt;', '<')
+              .replaceAll('&gt;', '>')
+              .replaceAll('&#39;', "'");
+            const parsed = JSON.parse(decoded) as {
+              draft?: { restored: string; discard: string; discardFailed?: string };
+            };
+            if (parsed.draft) delete parsed.draft.discardFailed;
+            const reencoded = JSON.stringify(parsed)
+              .replaceAll('&', '&amp;')
+              .replaceAll('"', '&quot;')
+              .replaceAll('<', '&lt;')
+              .replaceAll('>', '&gt;');
+            return `data-copy="${reencoded}"`;
+          });
+          await route.fulfill({ response, body: patched });
+        });
+
+        await page.evaluate((draft) => {
+          sessionStorage.setItem('inquiry-draft', JSON.stringify(draft));
+        }, seededDraft);
+        await page.reload();
+        await expect(notice).toBeVisible();
+
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __origRemoveItem?: typeof Storage.prototype.removeItem;
+          };
+          w.__origRemoveItem = Storage.prototype.removeItem;
+          Storage.prototype.removeItem = function (key: string) {
+            if (this === window.sessionStorage && key === 'inquiry-draft') {
+              throw new DOMException('Storage removal denied', 'SecurityError');
+            }
+            return w.__origRemoveItem!.call(this, key);
+          };
+        });
+
+        await discard.click();
+
+        await expect(notice).toBeVisible();
+        await expect(notice).toHaveAttribute('data-state', 'error');
+        await expect(draftError).toBeVisible();
+        await expect(draftError).toHaveAttribute('role', 'alert');
+        await expect(draftError).toContainText(f.statusPrefix.error);
+        await expect(draftError).toContainText(f.draft.discard);
+        await expect(draftError).not.toContainText(f.draft.discardFailed);
+        await expect(draftError).not.toContainText('Could not clear the saved draft');
+        await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
+        await expect(discard).toBeFocused();
+
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __origRemoveItem?: typeof Storage.prototype.removeItem;
+          };
+          if (w.__origRemoveItem) {
+            Storage.prototype.removeItem = w.__origRemoveItem;
+            delete w.__origRemoveItem;
+          }
+        });
+
+        await page.keyboard.press('Enter');
+
+        await expect(notice).toBeHidden();
+        await expect(draftError).toBeHidden();
+        await expect(draftError).toHaveText('');
+        await expect(discard).not.toHaveAttribute('aria-describedby', /.+/);
+        await expect(fullNameInput).toHaveValue('');
+        await expect(fullNameInput).toBeFocused();
+        expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+        await page.unroute(contactRouteUrl);
+      }
 
       await context.close();
     }
@@ -6624,11 +6707,14 @@ test('post-restore QuotaExceededError on setItem during partial discard keeps in
       await expect(discard).toBeVisible();
       await expect(discard).toBeEnabled();
       await expect(discard).toBeFocused();
-      if (f.draft.discardFailed) {
-        await expect(draftError).toBeVisible();
-        await expect(draftError).toHaveAttribute('role', 'alert');
-        await expect(draftError).toContainText(f.draft.discardFailed);
+      await expect(draftError).toBeVisible();
+      await expect(draftError).toHaveAttribute('role', 'alert');
+      await expect(draftError).toContainText(f.statusPrefix.error);
+      await expect(draftError).toContainText(f.draft.discardFailed ?? f.draft.discard);
+      if (!f.draft.discardFailed) {
+        await expect(draftError).not.toContainText('Could not clear the saved draft');
       }
+      await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
       await expect(fullNameInput).toHaveValue(partialDraft.fullName);
       await expect(messageInput).toHaveValue(partialDraft.message);
       await expect(emailInput).toHaveValue('bad-independent-email');
@@ -6651,6 +6737,8 @@ test('post-restore QuotaExceededError on setItem during partial discard keeps in
 
       await expect(notice).toBeHidden();
       await expect(draftError).toBeHidden();
+      await expect(draftError).toHaveText('');
+      await expect(discard).not.toHaveAttribute('aria-describedby', /.+/);
       await expect(fullNameInput).toHaveValue('');
       await expect(messageInput).toHaveValue('');
       await expect(emailInput).toHaveValue('bad-independent-email');
