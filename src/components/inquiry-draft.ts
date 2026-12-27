@@ -2,11 +2,12 @@
 import { inquiryLimits } from '../lib/inquiry-limits';
 
 const key = 'inquiry-draft';
-export function saveDraft(form: HTMLFormElement): boolean {
+export type DraftFieldName = keyof typeof inquiryLimits;
+export function saveDraftValues(values: Record<DraftFieldName, string>): boolean {
   const draft = Object.fromEntries(
-    Object.entries(inquiryLimits).map(([name, limit]) => [
+    (Object.entries(inquiryLimits) as [DraftFieldName, number][]).map(([name, limit]) => [
       name,
-      (form.elements.namedItem(name) as HTMLInputElement).value.slice(0, limit),
+      values[name].slice(0, limit),
     ]),
   );
   try {
@@ -17,23 +18,47 @@ export function saveDraft(form: HTMLFormElement): boolean {
     return false;
   }
 }
-export function restoreDraft(form: HTMLFormElement): void {
+export function saveDraft(form: HTMLFormElement): boolean {
+  const values = Object.fromEntries(
+    (Object.keys(inquiryLimits) as DraftFieldName[]).map((name) => [
+      name,
+      (form.elements.namedItem(name) as HTMLInputElement).value,
+    ]),
+  ) as Record<DraftFieldName, string>;
+  return saveDraftValues(values);
+}
+export function restoreDraft(form: HTMLFormElement): Partial<Record<DraftFieldName, string>> {
+  const restored: Partial<Record<DraftFieldName, string>> = {};
   try {
     const draft: unknown = JSON.parse(sessionStorage.getItem(key) || 'null');
-    if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return;
-    for (const [name, limit] of Object.entries(inquiryLimits)) {
+    if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return restored;
+    for (const [name, limit] of Object.entries(inquiryLimits) as [DraftFieldName, number][]) {
       const value = (draft as Record<string, unknown>)[name];
-      if (typeof value === 'string')
-        (form.elements.namedItem(name) as HTMLInputElement).value = value.slice(0, limit);
+      if (typeof value === 'string') {
+        const clamped = value.slice(0, limit);
+        if (!clamped.trim()) continue;
+        const control = form.elements.namedItem(name) as
+          HTMLInputElement | HTMLTextAreaElement | null;
+        if (!control || control.value !== '') continue;
+        control.value = clamped;
+        if (!control.value.trim()) {
+          control.value = '';
+          continue;
+        }
+        restored[name] = control.value;
+      }
     }
+    return restored;
   } catch {
     /* Storage denial cannot disable the form. */
+    return restored;
   }
 }
-export function clearDraft(): void {
+export function clearDraft(): boolean {
   try {
     sessionStorage.removeItem(key);
+    return true;
   } catch {
-    /* Already accepted. */
+    return false;
   }
 }
