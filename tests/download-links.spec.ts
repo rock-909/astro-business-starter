@@ -1,7 +1,7 @@
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { APIRequestContext } from '@playwright/test';
+import type { APIRequestContext, BrowserContext } from '@playwright/test';
 import { startHarness } from './harness.mjs';
 import { test, expect, type Page, type Site } from './site-test';
 
@@ -13,6 +13,11 @@ type ProbeResponse = {
 type ProbeRequest = {
   head(url: string, options?: Parameters<APIRequestContext['head']>[1]): Promise<ProbeResponse>;
   get(url: string, options?: Parameters<APIRequestContext['get']>[1]): Promise<ProbeResponse>;
+};
+
+type SiteRoutes = {
+  pages: readonly { path: string }[];
+  unlocalizedPath: Site['unlocalizedPath'];
 };
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -28,6 +33,32 @@ function isLoopbackHost(hostname: string): boolean {
   return LOOPBACK_HOSTS.has(hostname.toLowerCase());
 }
 
+async function isolateContextToOrigin(context: BrowserContext, allowedOrigin: string) {
+  const blocked: string[] = [];
+  const escaped: string[] = [];
+  await context.route('**/*', (route) => {
+    const parsed = new URL(route.request().url());
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.origin !== allowedOrigin || !isLoopbackHost(parsed.hostname))
+    ) {
+      blocked.push(route.request().url());
+      return route.abort('blockedbyclient');
+    }
+    return route.continue();
+  });
+  context.on('requestfinished', (req) => {
+    const parsed = new URL(req.url());
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.origin !== allowedOrigin || !isLoopbackHost(parsed.hostname))
+    ) {
+      escaped.push(req.url());
+    }
+  });
+  return { blocked, escaped };
+}
+
 function normalizeRoutePath(pathname: string): string {
   return pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
 }
@@ -36,7 +67,7 @@ function classifyLocalDownload(
   rawHref: string,
   hasDownload: boolean,
   pageUrl: URL,
-  site: Site,
+  site: Pick<Site, 'unlocalizedPath'>,
   registeredPaths: ReadonlySet<string>,
 ): { url: URL; expectsNonHtml: boolean } | null {
   if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('//')) return null;
@@ -54,7 +85,8 @@ function classifyLocalDownload(
   const unlocalized = site.unlocalizedPath(resolved.pathname);
   const isRegisteredRoute = registeredPaths.has(normalizeRoutePath(unlocalized));
   const isDownloadsDir =
-    resolved.pathname.startsWith('/downloads/') || unlocalized.startsWith('/downloads/');
+    !isRegisteredRoute &&
+    (resolved.pathname.startsWith('/downloads/') || unlocalized.startsWith('/downloads/'));
   const isDownloadSuffix = !isRegisteredRoute && DOWNLOAD_SUFFIX.test(resolved.pathname);
 
   if (!hasDownload && !isDownloadsDir && !isDownloadSuffix) return null;
@@ -128,7 +160,7 @@ async function checkLocalDownloadTarget(
 async function collectBrokenLocalDownloads(
   page: Page,
   request: ProbeRequest,
-  site: Site,
+  site: SiteRoutes,
   sourcePage: string,
 ): Promise<string[]> {
   const pageUrl = new URL(page.url());
@@ -170,7 +202,10 @@ test('visited pages emit no broken local download links', async ({
   request,
   controlURL,
   site,
+  baseURL,
 }) => {
+  const allowedOrigin = new URL(baseURL!).origin;
+  const network = await isolateContextToOrigin(page.context(), allowedOrigin);
   await request.post(controlURL, { data: { reset: true } });
   const issues: string[] = [];
 
@@ -184,11 +219,12 @@ test('visited pages emit no broken local download links', async ({
   }
 
   expect(issues).toEqual([]);
+  expect(network.escaped).toEqual([]);
   const control = await request.get(controlURL);
   expect(((await control.json()) as { calls: unknown[] }).calls).toEqual([]);
 });
 
-test('local download link check passes valid controls and flags missing, 204, or HTML-redirected files', async ({
+test('local download link check passes valid controls and flags missing, 204/205, or HTML-redirected files', async ({
   page,
   request,
   site,
@@ -201,8 +237,18 @@ test('local download link check passes valid controls and flags missing, 204, or
 
   const homePath = site.pathFor(site.locales[0], 'home');
   const contactPath = site.pathFor(site.locales[0], 'contact');
+  const altLocale = site.locales[1] ?? site.locales[0];
+  const localizedGuidesPath =
+    altLocale === site.locales[0] ? '/downloads/guides' : `/${altLocale}/downloads/guides`;
+  const siteWithDownloadsPage: SiteRoutes = {
+    pages: [...site.pages, { path: '/downloads/guides' }],
+    unlocalizedPath: site.unlocalizedPath,
+  };
   const downloadsDir = join(tmpRoot, 'dist/client/downloads');
   mkdirSync(downloadsDir, { recursive: true });
+  const guidesDir = join(tmpRoot, 'dist/client', ...localizedGuidesPath.split('/').filter(Boolean));
+  mkdirSync(guidesDir, { recursive: true });
+  writeFileSync(join(guidesDir, 'index.html'), '<!doctype html><h1>Download Guides</h1>');
   writeFileSync(join(downloadsDir, 'valve spec 手册.pdf'), '%PDF-1.4\n');
   writeFileSync(join(downloadsDir, 'archive.bin'), 'binary-data');
   writeFileSync(join(downloadsDir, 'guide.html'), '<!doctype html><h1>Guide</h1>');
@@ -220,11 +266,14 @@ test('local download link check passes valid controls and flags missing, 204, or
   try {
     const loopbackOrigin = harness.url.replace('127.0.0.1', 'localhost').replace(/\/$/, '');
     const controlUrl = `${loopbackOrigin}${homePath}`;
+    const network = await isolateContextToOrigin(page.context(), loopbackOrigin);
 
     let syntheticMain = [
       '<main>',
       '<a href="/downloads/valve%20spec%20手册.pdf?v=1#page=2">Unicode spec</a>',
       '<a href="/downloads/moved.pdf">Redirect to octet-stream</a>',
+      `<a href="${localizedGuidesPath}">Localized registered downloads page</a>`,
+      `<a href="${localizedGuidesPath}" download>Explicit HTML download of registered page</a>`,
       '<a href="/downloads/guide.html">Legitimate HTML download</a>',
       `<a href="${contactPath}/" download>Valid local HTML redirect</a>`,
       '<a href="/downloads/external.pdf">Cross-origin redirect</a>',
@@ -239,11 +288,13 @@ test('local download link check passes valid controls and flags missing, 204, or
       '</main>',
     ].join('');
 
+    const externalWidgetUrl =
+      'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
     await page.route(`${controlUrl}`, (route) =>
       route.fulfill({
         status: 200,
         contentType: 'text/html; charset=utf-8',
-        body: `<!doctype html><html><body>${syntheticMain}</body></html>`,
+        body: `<!doctype html><html><head><script src="${externalWidgetUrl}"></script></head><body>${syntheticMain}</body></html>`,
       }),
     );
 
@@ -253,10 +304,14 @@ test('local download link check passes valid controls and flags missing, 204, or
     expect(redirectProbe.status(), 'document redirect control returns 308').toBe(308);
 
     // Green controls: real file with spaces/Unicode & query, real document redirect to
-    // application/octet-stream, legitimate HTML downloads, cross-origin redirect without
-    // external probe, dotted routes, and ordinary links.
+    // application/octet-stream, localized registered HTML page under /downloads/, legitimate
+    // HTML downloads, cross-origin redirect without external probe, dotted routes, and ordinary links.
     await page.goto(controlUrl);
-    expect(await collectBrokenLocalDownloads(page, request, site, homePath)).toEqual([]);
+    expect(
+      await collectBrokenLocalDownloads(page, request, siteWithDownloadsPage, homePath),
+    ).toEqual([]);
+    expect(network.blocked).toContain(externalWidgetUrl);
+    expect(network.escaped).toEqual([]);
     expect(harness.state.calls).toEqual([]);
 
     // Red controls: missing local downloads and non-HTML document redirecting to HTML page
@@ -270,21 +325,24 @@ test('local download link check passes valid controls and flags missing, 204, or
       '</main>',
     ].join('');
     await page.goto(controlUrl);
-    expect(await collectBrokenLocalDownloads(page, request, site, homePath)).toEqual([
+    expect(
+      await collectBrokenLocalDownloads(page, request, siteWithDownloadsPage, homePath),
+    ).toEqual([
       `${homePath}: broken local download link "/downloads/missing-brochure.pdf" (status 404)`,
       `${homePath}: broken local download link "/files/valve%20spec%20missing.pdf?v=2#page=3" (status 404)`,
       `${homePath}: broken local download link "/files/missing-export" (status 404)`,
       `${homePath}: broken local download link "/downloads/old.pdf" (unexpected text/html response via redirect to ${contactPath})`,
     ]);
 
-    // Edge HTTP controls (no node:http fixture server): direct 204 and 302 -> 204 fail with
-    // traceable source page + href; 405 on HEAD falls back to lightweight Range GET; cross-origin
-    // redirect stops without probing the external URL.
+    // Edge HTTP controls (no node:http fixture server): direct 204, 302 -> 204, and direct 205
+    // fail with traceable source page + href; 405 on HEAD falls back to lightweight Range GET;
+    // cross-origin redirect stops without probing the external URL.
     syntheticMain = [
       '<main>',
       '<a href="/downloads/head-disabled.zip">HEAD fallback zip</a>',
       '<a href="/downloads/no-content.pdf">Direct 204 PDF</a>',
       '<a href="/downloads/redirect-to-204.pdf">Redirect to 204 PDF</a>',
+      '<a href="/downloads/reset-content.pdf">Direct 205 PDF</a>',
       '<a href="/downloads/external.pdf">Cross-origin redirect</a>',
       '</main>',
     ].join('');
@@ -306,6 +364,7 @@ test('local download link check passes valid controls and flags missing, 204, or
       if (parsed.pathname === '/downloads/redirect-to-204.pdf') {
         return reply(302, { location: '/downloads/no-content.pdf' });
       }
+      if (parsed.pathname === '/downloads/reset-content.pdf') return reply(205);
       if (parsed.pathname === '/downloads/external.pdf') {
         return reply(302, { location: 'https://example.invalid/brochure.pdf' });
       }
@@ -324,9 +383,12 @@ test('local download link check passes valid controls and flags missing, 204, or
       get: (url, options) => edgeProbe('GET', url, options),
     };
 
-    expect(await collectBrokenLocalDownloads(page, edgeRequest, site, homePath)).toEqual([
+    expect(
+      await collectBrokenLocalDownloads(page, edgeRequest, siteWithDownloadsPage, homePath),
+    ).toEqual([
       `${homePath}: broken local download link "/downloads/no-content.pdf" (status 204)`,
       `${homePath}: broken local download link "/downloads/redirect-to-204.pdf" (status 204 via redirect to /downloads/no-content.pdf)`,
+      `${homePath}: broken local download link "/downloads/reset-content.pdf" (status 205)`,
     ]);
     expect(probeLog).toEqual([
       'HEAD:/downloads/head-disabled.zip:',
@@ -334,8 +396,10 @@ test('local download link check passes valid controls and flags missing, 204, or
       'HEAD:/downloads/no-content.pdf:',
       'HEAD:/downloads/redirect-to-204.pdf:',
       'HEAD:/downloads/no-content.pdf:',
+      'HEAD:/downloads/reset-content.pdf:',
       'HEAD:/downloads/external.pdf:',
     ]);
+    expect(network.escaped).toEqual([]);
   } finally {
     await harness.close();
     rmSync(tmpRoot, { recursive: true, force: true });
