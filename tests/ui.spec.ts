@@ -2084,6 +2084,222 @@ test('submenu parent triggers keep non-color active-section cues across desktop,
   }
 });
 
+test('mobile submenu active-section checks distinguish a menu title from an identically named inner group heading in JS drawer and no-JS fallback', async ({
+  page,
+  browser,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'derived',
+    'isolated same-name submenu group control fixture runs once',
+  );
+  test.setTimeout(90_000);
+
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-submenu-same-name-group-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const baseSite = await loadSite(resolve('.'));
+    const targetPageKey =
+      baseSite.pages.find((entry) => entry.key === 'terms')?.key ??
+      baseSite.pages.find((entry) => entry.key !== 'home')?.key;
+    expect(targetPageKey, 'expected a non-home registered page').toBeDefined();
+
+    const fixtureMenus = [
+      {
+        key: 'downloads',
+        groups: [{ key: 'legal', links: [{ page: targetPageKey }] }],
+      },
+      {
+        key: 'support',
+        groups: [
+          {
+            key: 'downloads',
+            links: [
+              {
+                key: 'datasheet',
+                href: 'https://files.example.invalid/datasheet.pdf',
+                external: true as const,
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    const routesSource = readFileSync(routesPath, 'utf8');
+    writeFileSync(
+      routesPath,
+      replaceExportedArrayInitializer(
+        routesPath,
+        routesSource,
+        'navMenus',
+        JSON.stringify(fixtureMenus, null, 2),
+      ),
+    );
+
+    for (const locale of baseSite.locales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      const existingMenus =
+        messages.navigation.menus && typeof messages.navigation.menus === 'object'
+          ? messages.navigation.menus
+          : {};
+      messages.navigation.menus = {
+        ...existingMenus,
+        downloads: {
+          label: 'Downloads',
+          groups: { legal: 'Legal' },
+        },
+        support: {
+          label: 'Support',
+          groups: { downloads: 'Downloads' },
+          links: { datasheet: 'Datasheet PDF' },
+        },
+      };
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ...testOfflineEnv,
+        },
+        ...testBuildSpawnOptions,
+      },
+    );
+    expect(build.error).toBeUndefined();
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const t = fixtureSite.messages(locale);
+    const targetUrl = `${harness.url}${fixtureSite.pathFor(locale, targetPageKey!)}`;
+
+    const readSummaryLook = (locator: ReturnType<Page['locator']>) =>
+      locator.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return {
+          fontWeight: Number(style.fontWeight),
+          borderLeftStyle: style.borderLeftStyle,
+          borderLeftWidth: style.borderLeftWidth,
+          paddingLeft: style.paddingLeft,
+        };
+      });
+
+    // 1. JS-on mobile drawer: both <details.mobile-group> elements contain "Downloads"
+    // (one as its direct summary, one as an inner group heading), yet only menu index 0 is active.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(targetUrl);
+    await dismissConsent(page, fixtureSite);
+
+    await expect(page.locator('button[data-nav-trigger="downloads"]')).toHaveAttribute(
+      'data-active-section',
+      'true',
+    );
+    await expect(page.locator('button[data-nav-trigger="support"]')).not.toHaveAttribute(
+      'data-active-section',
+    );
+
+    await page
+      .getByRole('banner')
+      .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+      .click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+
+    const drawerGroups = drawer.locator('details.mobile-group');
+    await expect(drawerGroups).toHaveCount(2);
+    // Confirm the same-name group collision exists in the rendered DOM.
+    await expect(
+      drawer.locator('details.mobile-group', { has: page.getByText('Downloads', { exact: true }) }),
+    ).toHaveCount(2);
+
+    for (const [menuIndex, menu] of fixtureSite.navMenus.entries()) {
+      const labels = fixtureSite.menuLabels(locale, menu);
+      const group = drawerGroups.nth(menuIndex);
+      await expect(group, `JS mobile group ${menu.key} starts collapsed`).not.toHaveAttribute(
+        'open',
+      );
+      const summary = group.locator(':scope > summary.mobile-nav-item');
+      await expect(summary).toHaveText(labels.label);
+      await expect(summary).not.toHaveAttribute('aria-current');
+      const style = await readSummaryLook(summary);
+      if (menu.key === 'downloads') {
+        await expect(summary).toHaveAttribute('data-active-section', 'true');
+        expect(style.borderLeftStyle).toBe('solid');
+        expect(style.borderLeftWidth).toBe('3px');
+        expect(style.paddingLeft).toBe('9px');
+        expect(style.fontWeight).toBe(600);
+      } else {
+        await expect(summary).not.toHaveAttribute('data-active-section');
+        expect(style.borderLeftWidth).toBe('0px');
+        expect(style.fontWeight).toBe(500);
+      }
+    }
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+
+    // 2. JS-off native fallback panel: same collision, same exact active/inactive distinction.
+    const noJsContext = await browser.newContext({
+      javaScriptEnabled: false,
+      viewport: { width: 390, height: 844 },
+    });
+    try {
+      const noJsPage = await noJsContext.newPage();
+      await noJsPage.goto(targetUrl);
+      await noJsPage.locator('[data-mobile-fallback] > summary').click();
+      const fallbackGroups = noJsPage.locator('[data-mobile-fallback-panel] details.mobile-group');
+      await expect(fallbackGroups).toHaveCount(2);
+      await expect(
+        noJsPage.locator('[data-mobile-fallback-panel] details.mobile-group', {
+          has: noJsPage.getByText('Downloads', { exact: true }),
+        }),
+      ).toHaveCount(2);
+
+      for (const [menuIndex, menu] of fixtureSite.navMenus.entries()) {
+        const labels = fixtureSite.menuLabels(locale, menu);
+        const group = fallbackGroups.nth(menuIndex);
+        await expect(group, `no-JS mobile group ${menu.key} starts collapsed`).not.toHaveAttribute(
+          'open',
+        );
+        const summary = group.locator(':scope > summary.mobile-nav-item');
+        await expect(summary).toHaveText(labels.label);
+        await expect(summary).not.toHaveAttribute('aria-current');
+        const style = await readSummaryLook(summary);
+        if (menu.key === 'downloads') {
+          await expect(summary).toHaveAttribute('data-active-section', 'true');
+          expect(style.borderLeftStyle).toBe('solid');
+          expect(style.borderLeftWidth).toBe('3px');
+          expect(style.paddingLeft).toBe('9px');
+          expect(style.fontWeight).toBe(600);
+        } else {
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          expect(style.borderLeftWidth).toBe('0px');
+          expect(style.fontWeight).toBe(500);
+        }
+      }
+    } finally {
+      await noJsContext.close();
+    }
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test('a first visit follows the system theme; light and dark choices persist', async ({
   page,
   site,
