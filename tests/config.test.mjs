@@ -23,7 +23,11 @@ import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
 import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
-import { buildSitemapFixture, createSitemapFixture } from './sitemap-fixture.mjs';
+import {
+  buildSitemapFixture,
+  createFixtureCanonical,
+  createSitemapFixture,
+} from './sitemap-fixture.mjs';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -3684,13 +3688,21 @@ test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C 
     assert.ok(!sitemap.includes('not-a-date'), sitemap);
     assert.ok(!sitemap.includes('<&>'), sitemap);
 
-    const {
-      locales: fixtureLocales,
+    const fixtureLocales = ['en', 'es'];
+    const defaultLocale = fixtureLocales[0];
+    const fixturePages = [
+      { key: 'home', path: '/', sitemap: true },
+      { key: 'contact', path: '/contact', sitemap: true },
+      { key: 'privacy', path: '/privacy', sitemap: false },
+      { key: 'terms', path: '/terms', sitemap: false },
+      ...extraCases.map(({ key }) => ({ key, path: `/${key}`, sitemap: true })),
+    ];
+    const canonical = createFixtureCanonical({
+      baseUrl: env.PUBLIC_SITE_URL,
       defaultLocale,
-      pages,
-      canonical,
-    } = await loadSite(fixture, env);
-    const listed = pages.filter((page) => page.sitemap);
+      pages: fixturePages,
+    });
+    const listed = fixturePages.filter((page) => page.sitemap);
     const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
     assert.equal(entries.length, fixtureLocales.length * listed.length);
 

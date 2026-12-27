@@ -15,7 +15,11 @@ import {
 } from './harness.mjs';
 import { derivedRoot, minimalPng } from './derived-site.mjs';
 import { loadSite, testOfflineEnv } from './site-config.mjs';
-import { buildSitemapFixture, createSitemapFixture } from './sitemap-fixture.mjs';
+import {
+  buildSitemapFixture,
+  createFixtureCanonical,
+  createSitemapFixture,
+} from './sitemap-fixture.mjs';
 import { readinessIssues } from '../scripts/readiness.mjs';
 import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import {
@@ -1258,7 +1262,9 @@ export function unlocalizedPath(pathname: string): string {
       }),
     );
 
+    const pageUpdatedAt = new Map();
     const writeFixturePage = (key, updatedAt) => {
+      pageUpdatedAt.set(key, updatedAt);
       writeFileSync(
         join(fixture, `src/content/en/${key}.ts`),
         `export default ${JSON.stringify(
@@ -1289,36 +1295,52 @@ export function unlocalizedPath(pathname: string): string {
     };
     buildSitemapFixture(fixture, { env, outDir });
 
-    const builtSite = await loadSite(fixture, env);
+    const fixtureLocales = ['en'];
+    const fixturePages = [
+      { key: 'home', path: '/', sitemap: true },
+      { key: 'contact', path: '/contact', sitemap: false },
+      { key: 'privacy', path: '/privacy', sitemap: false },
+      { key: 'terms', path: '/terms', sitemap: false },
+      { key: invalidPageKey, path: `/${invalidPageKey}`, sitemap: true },
+      { key: validPageKey, path: `/${validPageKey}`, sitemap: true },
+    ];
+    const canonical = createFixtureCanonical({
+      baseUrl: env.PUBLIC_SITE_URL,
+      defaultLocale: fixtureLocales[0],
+      pages: fixturePages,
+    });
+    const fixturePageContent = (_locale, key) => ({
+      metadata: { updatedAt: pageUpdatedAt.get(key) },
+    });
     h = await startHarness({ root: fixture });
     const response = await h.mf.dispatchFetch('http://localhost/sitemap.xml');
     assert.equal(response.status, 200);
     const sitemap = await response.text();
     const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
-    const listed = builtSite.pages.filter((page) => page.sitemap);
-    assert.equal(entries.length, builtSite.locales.length * listed.length);
+    const listed = fixturePages.filter((page) => page.sitemap);
+    assert.equal(entries.length, fixtureLocales.length * listed.length);
 
-    for (const locale of builtSite.locales) {
-      for (const { key, sitemap: shown } of builtSite.pages) {
+    for (const locale of fixtureLocales) {
+      for (const { key, sitemap: shown } of fixturePages) {
         const entry = entries.find((url) =>
-          url.includes(`<loc>${xmlEscape(builtSite.canonical(locale, key))}</loc>`),
+          url.includes(`<loc>${xmlEscape(canonical(locale, key))}</loc>`),
         );
         if (!shown) {
           assert.equal(entry, undefined, `${key} stays out of the sitemap`);
           continue;
         }
         assert.ok(entry, `${locale} ${key} is listed`);
-        assertSitemapEntryLastmod(entry, locale, key, builtSite.pageContent);
+        assertSitemapEntryLastmod(entry, locale, key, fixturePageContent);
       }
       const invalidEntry = entries.find((url) =>
-        url.includes(`<loc>${xmlEscape(builtSite.canonical(locale, invalidPageKey))}</loc>`),
+        url.includes(`<loc>${xmlEscape(canonical(locale, invalidPageKey))}</loc>`),
       );
       assert.ok(
         invalidEntry && !invalidEntry.includes('<lastmod>'),
         `${locale} ${invalidPageKey} with 2026-02-30 must omit <lastmod>: ${invalidEntry}`,
       );
       const validEntry = entries.find((url) =>
-        url.includes(`<loc>${xmlEscape(builtSite.canonical(locale, validPageKey))}</loc>`),
+        url.includes(`<loc>${xmlEscape(canonical(locale, validPageKey))}</loc>`),
       );
       assert.ok(
         validEntry && validEntry.includes('<lastmod>2024-02-29</lastmod>'),

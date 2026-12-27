@@ -141,3 +141,21 @@ export function buildSitemapFixture(fixture, { env, outDir = join(fixture, 'dist
   assert.equal(result.status, 0, formatBuildFailure(result));
   return result;
 }
+
+/**
+ * Builds a canonical URL resolver matching `src/site.ts` (`localizedPath` + `new URL`)
+ * for deterministic sitemap fixtures without starting a Vite SSR server.
+ * @param {{ baseUrl: string, defaultLocale: string, pages: ReadonlyArray<{ key: string, path: string }> }} options
+ * @returns {(locale: string, key: string) => string}
+ */
+export function createFixtureCanonical({ baseUrl, defaultLocale, pages }) {
+  const origin = baseUrl.replace(/\/+$/, '');
+  const pathByKey = new Map(pages.map((page) => [page.key, page.path]));
+  return (locale, key) => {
+    const pagePath = pathByKey.get(key);
+    assert.ok(pagePath, `unknown fixture page key: ${key}`);
+    const localized =
+      locale === defaultLocale ? pagePath : `/${locale}${pagePath === '/' ? '' : pagePath}`;
+    return new URL(localized, origin).href;
+  };
+}
