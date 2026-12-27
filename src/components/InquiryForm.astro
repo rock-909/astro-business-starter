@@ -48,7 +48,7 @@ const initialMessageCounter = t.messageCounter
       <div class="draft-notice" data-draft-notice hidden>
         <div class="draft-notice-copy">
           <p>{t.draft.restored}</p>
-          <p class="draft-notice-error" id="draft-error" data-draft-error role="alert" hidden></p>
+          <p class="draft-notice-error" id="draft-error" data-draft-error role="alert"></p>
         </div>
         <button type="button" class="button outline draft-discard" data-draft-discard>
           {t.draft.discard}
@@ -57,7 +57,12 @@ const initialMessageCounter = t.messageCounter
     )}
     <div class="field-pair">
       <div class="field">
-        <label for="fullName">{t.fullName}</label>
+        <div class="field-label">
+          <label for="fullName">{t.fullName}</label>
+          <span class="required-marker" aria-hidden="true">
+            *
+          </span>
+        </div>
         <input
           id="fullName"
           name="fullName"
@@ -69,7 +74,12 @@ const initialMessageCounter = t.messageCounter
         <p class="field-error" id="fullName-error" hidden></p>
       </div>
       <div class="field">
-        <label for="email">{t.email}</label>
+        <div class="field-label">
+          <label for="email">{t.email}</label>
+          <span class="required-marker" aria-hidden="true">
+            *
+          </span>
+        </div>
         <input
           id="email"
           name="email"
@@ -134,16 +144,10 @@ const initialMessageCounter = t.messageCounter
       tabindex="-1"
     ></div>
     <div class="submit-actions">
-      <button type="submit" class="button" data-submit aria-describedby="submit-helper" disabled>
+      <button type="submit" class="button" data-submit disabled>
         <span data-submit-label>{t.submit}</span>
       </button>
-      <p
-        class="field-hint submit-helper"
-        id="submit-helper"
-        data-submit-helper
-        role="status"
-        hidden
-      ></p>
+      <p class="field-hint submit-helper" id="submit-helper" data-submit-helper role="status"></p>
     </div>
     <p class="privacy-notice">
       {privacyNotice.map((part) =>
