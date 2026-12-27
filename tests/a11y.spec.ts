@@ -1325,7 +1325,10 @@ test('cookie banner keeps short fixture single-row on desktop and wraps longer t
   if (site.locales.length >= 2) {
     const [shortLocale, longLocale] = site.locales;
     await withIsolatedCookieCopyBuild(
-      { [shortLocale]: shortCookieCopy, [longLocale]: longCookieCopy },
+      Object.fromEntries([
+        [shortLocale, shortCookieCopy],
+        [longLocale, longCookieCopy],
+      ]),
       async ({ url, cookieByLocale }) => {
         await verifyShortFixture(url, shortLocale, cookieByLocale[shortLocale]);
         await verifyLongFixture(url, longLocale, cookieByLocale[longLocale]);
