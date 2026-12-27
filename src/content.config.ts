@@ -3,10 +3,9 @@ import { glob } from 'astro/loaders';
 import { z } from 'astro/zod';
 import { isSafeImageSrc } from './lib/rehype-content';
 
-const isoDate = z.union([
-  z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD date string'),
-  z.date().transform((date) => date.toISOString().slice(0, 10)),
-]);
+const pageUpdatedAt = z
+  .union([z.string(), z.date().transform((date) => date.toISOString().slice(0, 10))])
+  .optional();
 
 const faqItem = z.object({
   question: z.string().trim().min(1, 'FAQ question must be non-empty text'),
@@ -25,7 +24,7 @@ const pages = defineCollection({
   schema: z.object({
     title: z.string().trim().min(1),
     description: z.string().trim().min(1).optional(),
-    updatedAt: isoDate,
+    updatedAt: pageUpdatedAt,
     seo: z.object({
       title: z.string().trim().optional(),
       description: z.string().trim().min(1),
