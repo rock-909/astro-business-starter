@@ -4984,8 +4984,21 @@ test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear
       ).__turnstileOptions.callback('fixture-token'),
     );
     await expect(submit).toBeEnabled();
+    await expect(submit).not.toHaveAttribute('aria-describedby');
     await expect(helper).toBeHidden();
     await expect(helper).toHaveText('');
+    expect(
+      await helper.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          hidden: (el as HTMLElement).hidden,
+          display: style.display,
+          marginTop: style.marginTop,
+          height: el.getBoundingClientRect().height,
+        };
+      }),
+      `${locale} collapsed empty submit-helper`,
+    ).toEqual({ hidden: false, display: 'block', marginTop: '0px', height: 0 });
   }
 });
 
@@ -7529,6 +7542,7 @@ test('pending submission drops redundant submit-helper while keeping single live
   await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'true');
   await expect(page.getByRole('button', { name: f.submitting, exact: true })).toBeDisabled();
   await expect(page.locator('[data-form-status]')).toHaveText(f.submitting);
+  await expect(page.locator('[data-submit]')).not.toHaveAttribute('aria-describedby');
   await expect(page.locator('[data-submit-helper]')).toBeHidden();
   await expect(page.locator('[data-submit-helper]')).toHaveText('');
 
@@ -7846,6 +7860,8 @@ test('draft discard preserves pre-populated/edited fields, errors, hidden inputs
       else await expect(notice).toHaveCount(0);
 
       await page.evaluate(() => {
+        const email = document.getElementById('email') as HTMLInputElement;
+        email.value = 'invalid-email';
         const website = document.getElementById('website') as HTMLInputElement;
         website.value = 'hp-after-edit';
         const slot = document.querySelector('[data-turnstile]')!;
@@ -8081,6 +8097,20 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
       }
 
       await expect(notice).toBeVisible();
+      await expect(discard).not.toHaveAttribute('aria-describedby');
+      await expect(draftError).toHaveText('');
+      expect(
+        await draftError.evaluate((el) => {
+          const style = getComputedStyle(el);
+          return {
+            hidden: (el as HTMLElement).hidden,
+            display: style.display,
+            marginTop: style.marginTop,
+            height: el.getBoundingClientRect().height,
+          };
+        }),
+        `${locale} collapsed empty draft-error`,
+      ).toEqual({ hidden: false, display: 'block', marginTop: '0px', height: 0 });
 
       // Only after restoring, fail removeItem('inquiry-draft') with SecurityError.
       await page.evaluate(() => {
@@ -8887,4 +8917,309 @@ test('long submenus scroll within the viewport on desktop and no-JS mobile witho
       await page.emulateMedia({ media: 'screen' });
     },
   );
+});
+
+test('inquiry form does not flag untouched empty fields on blur, validates interacted/autofilled/submitted/rejected values, and resets cleanly', async ({
+  page,
+  site,
+}) => {
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const fullNameError = page.locator('#fullName-error');
+    const emailError = page.locator('#email-error');
+    const messageError = page.locator('#message-error');
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const status = page.locator('[data-form-status]');
+
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+
+    // 1. Real keyboard Tab through untouched empty required fields produces zero fresh errors.
+    await fullName.focus();
+    await page.keyboard.press('Tab');
+    await expect(email).toBeFocused();
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+    await expect(fullNameError).toHaveText('');
+
+    await page.keyboard.press('Tab');
+    await expect(message).toBeFocused();
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeHidden();
+    await expect(emailError).toHaveText('');
+
+    await page.keyboard.press('Tab');
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(message).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+    await expect(emailError).toBeHidden();
+    await expect(messageError).toBeHidden();
+
+    // 2. Autofill-like non-empty programmatic change (without input/change) validates on blur.
+    await email.evaluate((el: HTMLInputElement) => {
+      el.value = 'autofill-invalid';
+    });
+    await email.focus();
+    await page.keyboard.press('Tab');
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+
+    // Correcting the error clears it immediately.
+    await email.fill('autofill.valid@example.test');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeHidden();
+
+    // 3. Edit-to-empty after interaction + blur validates immediately.
+    await email.clear();
+    await email.press('Tab');
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.required);
+
+    // Malformed edit (whitespace-only) + blur validates immediately, and valid edit clears it.
+    await fullName.fill('   ');
+    await fullName.press('Tab');
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+
+    await fullName.fill('Recovered Buyer');
+    await email.fill('recovered.local@example.test');
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+    await expect(emailError).toBeHidden();
+
+    // 4. Invalid local submission validates all fields and focuses the first invalid control.
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+    await submit.click();
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.required);
+    await expect(fullName).toBeFocused();
+    await expect(status).toContainText(f.errors.fieldSummary);
+
+    // 5. Server-rejected value keeps error on unedited blur, clears on edit, succeeds on re-submit,
+    // and resetting after success restores clean untouched blur behavior.
+    let posts = 0;
+    const actionRoute = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      posts += 1;
+      if (posts === 1) {
+        const payload = route.request().postDataJSON() as Record<string, unknown>;
+        await route.continue({
+          postData: JSON.stringify({ ...payload, email: '+rejected@example.test' }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route('**/_actions/inquiry', actionRoute);
+    try {
+      await fullName.fill('Lifecycle Buyer');
+      await email.fill('first.attempt@example.test');
+      await submit.click();
+      await expect(email).toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeVisible();
+      await expect(emailError).toHaveText(f.errors.email.invalid);
+      await expect(email).toBeFocused();
+
+      // Unedited blur keeps the server-rejected error.
+      await email.press('Tab');
+      await expect(email).toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeVisible();
+      await expect(emailError).toHaveText(f.errors.email.invalid);
+
+      // Valid edit clears error; manual re-submit succeeds and resets the form.
+      await email.fill('second.attempt@example.test');
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+      await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+      await submit.click();
+      await expect(status).toContainText('INQ-');
+      await expect(fullName).toHaveValue('');
+      await expect(email).toHaveValue('');
+      expect(posts).toBe(2);
+
+      // After reset, tabbing through untouched empty fields must not trigger errors.
+      await fullName.focus();
+      await page.keyboard.press('Tab');
+      await expect(email).toBeFocused();
+      await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(fullNameError).toBeHidden();
+      await page.keyboard.press('Tab');
+      await expect(message).toBeFocused();
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+    } finally {
+      await page.unroute('**/_actions/inquiry', actionRoute);
+    }
+
+    // 6. Full draft discard clears interactedFields and resets submitAttempted.
+    if (f.draft) {
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Restored Draft Buyer',
+            email: 'bad-draft-email',
+            message: '',
+          }),
+        );
+      });
+      await page.reload();
+      await submit.click();
+      await expect(email).toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeVisible();
+
+      await page.locator('[data-draft-discard]').click();
+      await expect(fullName).toHaveValue('');
+      await expect(email).toHaveValue('');
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+      await expect(fullName).toBeFocused();
+
+      await page.keyboard.press('Tab');
+      await expect(email).toBeFocused();
+      await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(fullNameError).toBeHidden();
+      await page.keyboard.press('Tab');
+      await expect(message).toBeFocused();
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+    }
+  }
+});
+
+test('inquiry form marks required fields visibly and programmatically with JS on and JS off', async ({
+  page,
+  browser,
+  site,
+  baseURL,
+}) => {
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const url = contactPath(site, locale);
+
+    // JS on: light, dark, and forced-colors modes.
+    await page.goto(url);
+    await dismissConsent(page, site);
+
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    await expect(fullName).toHaveAttribute('id', 'fullName');
+    await expect(email).toHaveAttribute('id', 'email');
+    await expect(page.getByRole('textbox', { name: f.fullName, exact: true })).toHaveAttribute(
+      'id',
+      'fullName',
+    );
+    await expect(page.getByRole('textbox', { name: f.email, exact: true })).toHaveAttribute(
+      'id',
+      'email',
+    );
+    await expect(fullName).toHaveAttribute('required', '');
+    await expect(email).toHaveAttribute('required', '');
+    await expect(message).not.toHaveAttribute('required', '');
+
+    const markers = [
+      page.locator('.field:has(#fullName) .required-marker'),
+      page.locator('.field:has(#email) .required-marker'),
+    ];
+    for (const marker of markers) {
+      await expect(marker).toBeVisible();
+      await expect(marker).toHaveText('*');
+      await expect(marker).toHaveAttribute('aria-hidden', 'true');
+    }
+    await expect(page.locator('.field:has(#message) .required-marker')).toHaveCount(0);
+
+    // Verify required marker text-to-background contrast in light and dark themes
+    // (valid derived themes may reuse a single color that meets contrast on both surfaces).
+    const measureMarkerColors = (marker: ReturnType<Page['locator']>) =>
+      marker.evaluate((el) => {
+        const blend = (fg: number[], bg: number[]) => {
+          const alpha = fg[3]! / 255;
+          return [
+            fg[0]! * alpha + bg[0]! * (1 - alpha),
+            fg[1]! * alpha + bg[1]! * (1 - alpha),
+            fg[2]! * alpha + bg[2]! * (1 - alpha),
+            255,
+          ];
+        };
+        const layers: number[][] = [];
+        for (let node: Element | null = el; node; node = node.parentElement) {
+          const bg = window.rgba(getComputedStyle(node).backgroundColor);
+          if (bg[3]! > 0) {
+            layers.push(bg);
+            if (bg[3] === 255) break;
+          }
+        }
+        let surface = [255, 255, 255, 255];
+        for (let i = layers.length - 1; i >= 0; i -= 1) {
+          surface = blend(layers[i]!, surface);
+        }
+        const style = getComputedStyle(el);
+        const rawFg = window.rgba(style.color);
+        const effectiveFgAlpha = rawFg[3]! * Number(style.opacity);
+        const fg = blend([rawFg[0]!, rawFg[1]!, rawFg[2]!, effectiveFgAlpha], surface);
+        return { alpha: effectiveFgAlpha, fg, bg: surface };
+      });
+
+    for (const theme of ['light', 'dark'] as const) {
+      await themeButton(page, site, locale, theme).click();
+      await settled(page);
+      for (const marker of markers) {
+        const metrics = await measureMarkerColors(marker);
+        expect(metrics.alpha, `${locale} ${theme} marker alpha`).toBeGreaterThan(0);
+        expect(
+          contrastRatio(metrics.fg, metrics.bg),
+          `${locale} ${theme} marker contrast`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
+    await page.emulateMedia({ forcedColors: 'active' });
+    for (const marker of markers) {
+      const forcedColor = await marker.evaluate((el) => getComputedStyle(el).color);
+      expect(forcedColor).not.toBe('rgba(0, 0, 0, 0)');
+    }
+    await page.emulateMedia({ forcedColors: 'none' });
+
+    // JS off: required controls stay visibly and programmatically marked, and <noscript> stays intact.
+    const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const noJsPage = await noJsContext.newPage();
+      await noJsPage.goto(new URL(url, baseURL).toString());
+      await expect(noJsPage.locator('.fallback')).toBeVisible();
+      await expect(noJsPage.locator('.fallback')).toContainText(f.noJsExplanation);
+
+      const noJsFullName = noJsPage.getByLabel(f.fullName, { exact: true });
+      const noJsEmail = noJsPage.getByLabel(f.email, { exact: true });
+      await expect(noJsFullName).toHaveAttribute('required', '');
+      await expect(noJsEmail).toHaveAttribute('required', '');
+
+      for (const fieldId of ['fullName', 'email']) {
+        const marker = noJsPage.locator(`.field:has(#${fieldId}) .required-marker`);
+        await expect(marker).toBeVisible();
+        await expect(marker).toHaveText('*');
+        await expect(marker).toHaveAttribute('aria-hidden', 'true');
+      }
+    } finally {
+      await noJsContext.close();
+    }
+  }
 });

@@ -1619,6 +1619,9 @@ input[type='checkbox'] {
   margin-top: 6px;
   color: var(--error-foreground);
 }
+.draft-notice .draft-notice-error:empty {
+  margin-top: 0;
+}
 .draft-discard {
   height: auto;
   min-height: 36px;
@@ -1638,6 +1641,12 @@ input[type='checkbox'] {
 .field {
   min-width: 0;
 }
+.field-label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.25rem;
+  margin-bottom: 8px;
+}
 .field label {
   display: block;
   margin-bottom: 8px;
@@ -1645,9 +1654,18 @@ input[type='checkbox'] {
   line-height: 1.25rem;
   color: var(--foreground);
 }
+.field-label label {
+  margin-bottom: 0;
+}
 .optional {
   font-size: 0.75rem;
   color: var(--muted-foreground);
+}
+.required-marker {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--error-foreground);
+  font-weight: 600;
 }
 input:not([type='checkbox']),
 textarea,
@@ -1681,6 +1699,9 @@ textarea[aria-invalid='true'] {
 }
 .field-hint {
   color: var(--muted-foreground);
+}
+.submit-helper:empty {
+  margin-top: 0;
 }
 .field-meta {
   display: flex;
@@ -1866,6 +1887,9 @@ textarea[aria-invalid='true'] {
   }
   .cookie-customize[aria-expanded='true'] {
     border-color: Highlight;
+  }
+  .required-marker {
+    color: CanvasText;
   }
 }
 @media (min-width: 1024px) {
