@@ -10,7 +10,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { replaceExportedArrayInitializer } from './derived-site.mjs';
+import { contrastRatio, installColorProbe } from './color-contrast';
+import {
+  replaceExportedArrayInitializer,
+  replaceExportedObjectInitializer,
+  rewriteRemovedLocaleImports,
+} from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
@@ -74,7 +79,7 @@ const form = (site: Site, locale: Locale) => site.messages(locale).inquiry.form;
 const messageLabel = (site: Site, locale: Locale) =>
   `${form(site, locale).message} (${form(site, locale).optional})`;
 // Each language is offered under its own name, in the header menu on wide screens and in
-// the phone drawer below 840px.
+// the phone drawer below 52.5em (840px at 16px).
 const languageLink = (page: Page, site: Site, locale: Locale) =>
   page.getByRole('link', { name: site.localeTable[locale].name, exact: true });
 const languageTrigger = (page: Page, site: Site, locale: Locale) =>
@@ -113,25 +118,6 @@ const themeButton = (page: Page, site: Site, locale: Locale, theme: Theme) =>
 const homeLocale = (site: Site) => site.locales[0];
 const secondLocale = (site: Site) => site.locales[1];
 const contactPath = (site: Site, locale: Locale) => site.pathFor(locale, 'contact');
-declare global {
-  interface Window {
-    /** Any CSS colour (the theme tokens are OKLCH) as sRGB 0-255 channels plus 0-255 alpha. */
-    rgba(color: string): number[];
-  }
-}
-// Computed styles keep OKLCH as written, so colours are read back through a canvas pixel.
-const installColorProbe = (page: Page) =>
-  page.addInitScript(() => {
-    const context = document
-      .createElement('canvas')
-      .getContext('2d', { willReadFrequently: true })!;
-    window.rgba = (color) => {
-      context.clearRect(0, 0, 1, 1);
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return [...context.getImageData(0, 0, 1, 1).data];
-    };
-  });
 // A theme token as the same sRGB channels the probe gives for an element's colour.
 const tokenColor = (page: Page, name: string) =>
   page.evaluate(
@@ -1172,6 +1158,17 @@ test('the sticky header marks the current page, offers contact as a button, and 
   await expect(banner).toHaveCSS('top', '0px');
   await expect(banner).toHaveCSS('backdrop-filter', 'blur(12px)');
   // The current item uses foreground colour and an underline; inactive items are grey without one.
+  // A submenu trigger whose configured links include `home` is an active parent section rather than
+  // an inactive item, while `aria-current="page"` remains strictly on the current link.
+  const homeActiveMenuKeys = new Set(
+    site.navMenus
+      .filter((menu) =>
+        menu.groups.some((group) =>
+          group.links.some((link) => 'page' in link && link.page === 'home'),
+        ),
+      )
+      .map((menu) => menu.key),
+  );
   const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
   const currentItem = nav.locator(':scope > ul > li > a[aria-current="page"]');
   await expect(currentItem).toHaveAttribute('href', site.pathFor(locale, 'home'));
@@ -1179,20 +1176,24 @@ test('the sticky header marks the current page, offers contact as a button, and 
   const otherItems = await nav
     .locator(':scope > ul > li > :is(a, button):not([aria-current])')
     .all();
-  if (test.info().project.name === 'derived') {
-    expect(
-      otherItems.length,
-      'derived project must exercise inactive main nav items',
-    ).toBeGreaterThan(0);
-  }
+  let inactiveCount = 0;
   for (const item of otherItems) {
     const name = (await item.textContent())!.trim();
-    expect(await look(item), name).toEqual(other);
-    // Hover darkens the sibling text without an underline, while the current item keeps its
-    // underline so the active page cue is never hidden by hover.
+    const triggerKey = await item.getAttribute('data-nav-trigger');
+    const isActiveParent = triggerKey !== null && homeActiveMenuKeys.has(triggerKey);
+    if (isActiveParent) {
+      await expect(item).toHaveAttribute('data-active-section', 'true');
+      expect(await look(item), `${name} active parent`).toEqual(current);
+    } else {
+      inactiveCount += 1;
+      await expect(item).not.toHaveAttribute('data-active-section');
+      expect(await look(item), name).toEqual(other);
+    }
+    // Hover darkens an inactive sibling without an underline (and keeps an active parent's
+    // underline), while the current item keeps its underline so the active page cue is never hidden.
     await item.hover();
     await settled(page);
-    expect(await look(item), `${name} hovered`).toEqual(hovered);
+    expect(await look(item), `${name} hovered`).toEqual(isActiveParent ? current : hovered);
     expect(await look(currentItem), `current while ${name} is hovered`).toEqual({
       color: other.color,
       underline: 'underline',
@@ -1200,6 +1201,11 @@ test('the sticky header marks the current page, offers contact as a button, and 
     await page.mouse.move(0, 300);
     await page.keyboard.press('Escape');
     await settled(page);
+  }
+  if (test.info().project.name === 'derived') {
+    expect(inactiveCount, 'derived project must exercise inactive main nav items').toBeGreaterThan(
+      0,
+    );
   }
   // Contact is the brand-coloured button, not a navigation link.
   const cta = banner.getByRole('link', { name: t.navigation.contactSales, exact: true });
@@ -1226,24 +1232,17 @@ test('the sticky header marks the current page, offers contact as a button, and 
     expect((await look(brand)).underline).toBe('none');
   }
 
-  const contrast = (selector: string) =>
-    page.locator(selector).evaluate((element) => {
-      const luminance = (color: string) => {
-        const channels = window
-          .rgba(color)
-          .slice(0, 3)
-          .map((value) => {
-            const channel = Number(value) / 255;
-            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-          });
-        return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-      };
+  const contrast = async (selector: string) => {
+    const { background, fg, bg } = await page.locator(selector).evaluate((element) => {
       const style = getComputedStyle(element);
-      const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort(
-        (a, b) => b - a,
-      );
-      return { background: style.backgroundColor, ratio: (light! + 0.05) / (dark! + 0.05) };
+      return {
+        background: style.backgroundColor,
+        fg: window.rgba(style.color),
+        bg: window.rgba(style.backgroundColor),
+      };
     });
+    return { background, ratio: contrastRatio(fg, bg) };
+  };
   const home = site.pathFor(locale, 'home');
   await page.goto(`${home === '/' ? '' : home}/missing-offering`);
   for (const theme of ['light', 'dark']) {
@@ -1270,17 +1269,6 @@ test('current-page navigation indicators use non-color cues across themes, hover
 }) => {
   const locale = homeLocale(site);
   const t = site.messages(locale);
-  const contrastRatio = (fg: number[], bg: number[]) => {
-    const luminance = (channels: number[]) => {
-      const [r, g, b] = channels.slice(0, 3).map((value) => {
-        const channel = value / 255;
-        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-      });
-      return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
-    };
-    const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
-    return (light! + 0.05) / (dark! + 0.05);
-  };
   const desktopStyle = (locator: ReturnType<Page['locator']>) =>
     locator.evaluate((element) => {
       const style = getComputedStyle(element);
@@ -1353,16 +1341,45 @@ test('current-page navigation indicators use non-color cues across themes, hover
     expect(selfHovered.decorationThickness, `${theme} self-hover thickness`).toBe('2px');
     expect(selfHovered.fontWeight, `${theme} self-hover weight`).toBe(600);
 
-    // Hovering sibling items must not remove or hide the active underline, while siblings stay un-underlined.
+    // Hovering sibling items must not remove or hide the active underline; truly inactive siblings
+    // stay un-underlined at weight 500, while submenu triggers configured with `home` keep their
+    // active-section underline at weight 600 without claiming `aria-current`.
+    const homeActiveMenuKeys = new Set(
+      site.navMenus
+        .filter((menu) =>
+          menu.groups.some((group) =>
+            group.links.some((link) => 'page' in link && link.page === 'home'),
+          ),
+        )
+        .map((menu) => menu.key),
+    );
     const siblings = await nav
       .locator(':scope > ul > li > :is(a, button):not([aria-current])')
       .all();
     for (const sibling of siblings) {
+      const triggerKey = await sibling.getAttribute('data-nav-trigger');
+      const isActiveParent = triggerKey !== null && homeActiveMenuKeys.has(triggerKey);
+      if (isActiveParent) {
+        await expect(sibling).toHaveAttribute('data-active-section', 'true');
+        await expect(sibling).not.toHaveAttribute('aria-current');
+      } else {
+        await expect(sibling).not.toHaveAttribute('data-active-section');
+      }
       await sibling.hover();
       await settled(page);
       const siblingLook = await desktopStyle(sibling);
-      expect(siblingLook.decorationLine, `${theme} hovered sibling underline`).toBe('none');
-      expect(siblingLook.fontWeight, `${theme} hovered sibling weight`).toBe(500);
+      if (isActiveParent) {
+        expect(siblingLook.decorationLine, `${theme} hovered active parent underline`).toBe(
+          'underline',
+        );
+        expect(siblingLook.decorationThickness, `${theme} hovered active parent thickness`).toBe(
+          '2px',
+        );
+        expect(siblingLook.fontWeight, `${theme} hovered active parent weight`).toBe(600);
+      } else {
+        expect(siblingLook.decorationLine, `${theme} hovered sibling underline`).toBe('none');
+        expect(siblingLook.fontWeight, `${theme} hovered sibling weight`).toBe(500);
+      }
       const activeDuringSiblingHover = await desktopStyle(currentItem);
       expect(
         activeDuringSiblingHover.decorationLine,
@@ -1389,9 +1406,10 @@ test('current-page navigation indicators use non-color cues across themes, hover
   }
 
   // Submenu active link indicators (derived site configures navMenus).
-  const firstMenu = site.navMenus.find((menu) =>
+  const firstMenuIndex = site.navMenus.findIndex((menu) =>
     menu.groups.some((group) => group.links.some((link) => 'page' in link)),
   );
+  const firstMenu = firstMenuIndex >= 0 ? site.navMenus[firstMenuIndex] : undefined;
   const firstMenuPage = firstMenu?.groups
     .flatMap((group) => group.links)
     .find((link): link is { page: Site['pages'][number]['key'] } => 'page' in link);
@@ -1481,9 +1499,8 @@ test('current-page navigation indicators use non-color cues across themes, hover
       .click();
     const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
     await expect(drawer).toBeVisible();
-    const section = drawer.locator('details.mobile-group', {
-      has: page.getByText(labels.label, { exact: true }),
-    });
+    const section = drawer.locator('details.mobile-group').nth(firstMenuIndex);
+    await expect(section.locator(':scope > summary.mobile-nav-item')).toHaveText(labels.label);
     await section.locator(':scope > summary').click();
     const activeMobileSubs = await section
       .locator(`.mobile-sub-link[aria-current="page"][href="${expectedHref}"]`)
@@ -1560,6 +1577,688 @@ test('current-page navigation indicators use non-color cues across themes, hover
   );
   expect(fcMobileStyle.borderLeftStyle, 'forced-colors mobile border style').toBe('solid');
   expect(fcMobileStyle.borderLeftWidth, 'forced-colors mobile border width').toBe('3px');
+});
+
+test('submenu parent triggers keep non-color active-section cues across desktop, mobile, themes, no-JS, forced colors and 404', async ({
+  page,
+  browser,
+  site,
+  baseURL,
+}) => {
+  expect(contrastRatio([0, 0, 255], [255, 255, 255]), 'blue on white WCAG contrast').toBeCloseTo(
+    8.592,
+    2,
+  );
+  expect(contrastRatio([0, 0, 255], [0, 0, 0]), 'blue on black WCAG contrast').toBeCloseTo(
+    2.444,
+    2,
+  );
+  const desktopLook = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        color: window.rgba(style.color).join(),
+        fontWeight: Number(style.fontWeight),
+        decorationLine: style.textDecorationLine,
+        decorationThickness: style.textDecorationThickness,
+        decorationColor: window.rgba(style.textDecorationColor),
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+      };
+    });
+  const mobileLook = (locator: ReturnType<Page['locator']>) =>
+    locator.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        color: window.rgba(style.color).join(),
+        fontWeight: Number(style.fontWeight),
+        borderLeftStyle: style.borderLeftStyle,
+        borderLeftWidth: style.borderLeftWidth,
+        borderLeftColor: window.rgba(style.borderLeftColor),
+        paddingLeft: style.paddingLeft,
+        borderTopLeftRadius: style.borderTopLeftRadius,
+        borderBottomLeftRadius: style.borderBottomLeftRadius,
+        outlineStyle: style.outlineStyle,
+        outlineWidth: style.outlineWidth,
+      };
+    });
+  const assertAriaCurrentLinksOnly = async (targetPage: Page) => {
+    const nonLinkTags = await targetPage
+      .locator('[aria-current="page"]')
+      .evaluateAll((elements) =>
+        elements.map((el) => el.tagName.toLowerCase()).filter((tag) => tag !== 'a'),
+      );
+    expect(nonLinkTags, 'aria-current="page" must stay on <a> links only').toEqual([]);
+  };
+
+  const navPageKeys = new Set<Site['pages'][number]['key']>(
+    site.pages
+      .filter((item) => 'nav' in item && item.nav === 'main' && item.key !== 'contact')
+      .map((item) => item.key),
+  );
+  const menuContainsPage = (
+    menu: Site['navMenus'][number],
+    pageKey: Site['pages'][number]['key'],
+  ) =>
+    menu.groups.some((group) =>
+      group.links.some((link) => 'page' in link && link.page === pageKey),
+    );
+  const allMenuPageKeys = [
+    ...new Set(
+      site.navMenus.flatMap((menu) =>
+        menu.groups.flatMap((group) =>
+          group.links
+            .filter((link): link is { page: Site['pages'][number]['key'] } => 'page' in link)
+            .map((link) => link.page),
+        ),
+      ),
+    ),
+  ];
+  const submenuOnlyPage = allMenuPageKeys.find((key) => !navPageKeys.has(key));
+  const sharedPage = allMenuPageKeys.find((key) => navPageKeys.has(key));
+  const targetPageKey = submenuOnlyPage ?? allMenuPageKeys[0];
+
+  if (!targetPageKey) {
+    // No-menu or external-only menu layout: zero active-section markers on home and 404 across locales.
+    for (const locale of site.locales) {
+      const t = site.messages(locale);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(site.pathFor(locale, 'home'));
+      await dismissConsent(page, site);
+      await expect(page.locator('[data-active-section]')).toHaveCount(0);
+      await assertAriaCurrentLinksOnly(page);
+      if (site.navMenus.length > 0) {
+        const nav = page
+          .getByRole('banner')
+          .getByRole('navigation', { name: t.accessibility.mainNavigation });
+        for (const menu of site.navMenus) {
+          const trigger = nav.locator(`button[data-nav-trigger="${menu.key}"]`);
+          await expect(trigger).not.toHaveAttribute('data-active-section');
+          await expect(trigger).not.toHaveAttribute('aria-current');
+          const inactive = await desktopLook(trigger);
+          expect(inactive.decorationLine, `${locale} external-only trigger underline`).toBe('none');
+          expect(inactive.fontWeight, `${locale} external-only trigger weight`).toBe(500);
+        }
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page
+          .getByRole('banner')
+          .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+          .click();
+        const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+        await expect(drawer).toBeVisible();
+        await expect(drawer.locator('[data-active-section]')).toHaveCount(0);
+        for (const group of await drawer.locator('details.mobile-group').all()) {
+          await expect(group).not.toHaveAttribute('open');
+          const summary = group.locator(':scope > summary.mobile-nav-item');
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          await expect(summary).not.toHaveAttribute('aria-current');
+        }
+        await page.keyboard.press('Escape');
+        await expect(drawer).toBeHidden();
+        await page.setViewportSize({ width: 1280, height: 800 });
+      }
+      const home = site.pathFor(locale, 'home');
+      await page.goto(`${home === '/' ? '' : home}/missing-submenu-check`);
+      await expect(page.locator('[data-active-section]')).toHaveCount(0);
+      await assertAriaCurrentLinksOnly(page);
+    }
+    return;
+  }
+
+  for (const locale of site.locales) {
+    const t = site.messages(locale);
+    const matchingMenus = site.navMenus.filter((menu) => menuContainsPage(menu, targetPageKey));
+    expect(matchingMenus.length).toBeGreaterThan(0);
+    const targetHref = site.pathFor(locale, targetPageKey);
+
+    // Desktop: light and dark themes, resting, expanded, closed disclosure, sibling hover, and focus.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(targetHref);
+    await dismissConsent(page, site);
+    await assertAriaCurrentLinksOnly(page);
+
+    const banner = page.getByRole('banner');
+    const nav = banner.getByRole('navigation', { name: t.accessibility.mainNavigation });
+
+    for (const theme of ['light', 'dark'] as const) {
+      await themeButton(page, site, locale, theme).click();
+      await page.mouse.move(0, 0);
+      await settled(page);
+
+      const fgColor = await tokenColor(page, '--foreground');
+      const mutedColor = await tokenColor(page, '--muted-foreground');
+      const pageBg = await page.evaluate(() =>
+        window.rgba(getComputedStyle(document.documentElement).backgroundColor),
+      );
+
+      for (const menu of site.navMenus) {
+        const trigger = nav.locator(`button[data-nav-trigger="${menu.key}"]`);
+        const isActive = menuContainsPage(menu, targetPageKey);
+        await expect(trigger).not.toHaveAttribute('aria-current');
+        if (!isActive) {
+          await expect(trigger).not.toHaveAttribute('data-active-section');
+          const inactive = await desktopLook(trigger);
+          expect(inactive.decorationLine, `${locale} ${theme} inactive trigger underline`).toBe(
+            'none',
+          );
+          expect(inactive.fontWeight, `${locale} ${theme} inactive trigger weight`).toBe(500);
+          continue;
+        }
+
+        await expect(trigger).toHaveAttribute('data-active-section', 'true');
+        const resting = await desktopLook(trigger);
+        expect(resting.color, `${locale} ${theme} resting active-section color`).toBe(fgColor);
+        expect(resting.fontWeight, `${locale} ${theme} resting active-section weight`).toBe(600);
+        expect(resting.decorationLine, `${locale} ${theme} resting active-section underline`).toBe(
+          'underline',
+        );
+        expect(resting.decorationThickness).toBe('2px');
+        expect(
+          contrastRatio(resting.decorationColor, pageBg),
+          `${locale} ${theme} desktop active-section underline contrast`,
+        ).toBeGreaterThanOrEqual(3);
+
+        // Expanding the active-section trigger keeps foreground color and underline; closing keeps both.
+        await trigger.click();
+        await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+        await page.mouse.move(0, 300);
+        await settled(page);
+        const expanded = await desktopLook(trigger);
+        expect(expanded.color, `${locale} ${theme} expanded self color`).toBe(fgColor);
+        expect(expanded.decorationLine, `${locale} ${theme} expanded self underline`).toBe(
+          'underline',
+        );
+
+        await page.keyboard.press('Escape');
+        await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+        await page.mouse.move(0, 0);
+        await settled(page);
+        const afterClose = await desktopLook(trigger);
+        expect(afterClose.color, `${locale} ${theme} after-close color`).toBe(fgColor);
+        expect(afterClose.fontWeight, `${locale} ${theme} after-close weight`).toBe(600);
+        expect(afterClose.decorationLine, `${locale} ${theme} after-close underline`).toBe(
+          'underline',
+        );
+        expect(afterClose.decorationThickness).toBe('2px');
+
+        // Hovering a sibling dims active-section text color while keeping its 2px underline visible.
+        const siblings = await nav
+          .locator(`:scope > ul > li > :is(a, button):not([data-nav-trigger="${menu.key}"])`)
+          .all();
+        for (const sibling of siblings) {
+          await sibling.hover();
+          await settled(page);
+          const duringSiblingHover = await desktopLook(trigger);
+          expect(duringSiblingHover.color, `${locale} ${theme} dimmed on sibling hover`).toBe(
+            mutedColor,
+          );
+          expect(duringSiblingHover.decorationLine).toBe('underline');
+          expect(duringSiblingHover.decorationThickness).toBe('2px');
+          expect(duringSiblingHover.fontWeight).toBe(600);
+          expect(
+            contrastRatio(duringSiblingHover.decorationColor, pageBg),
+            `${locale} ${theme} dimmed underline contrast`,
+          ).toBeGreaterThanOrEqual(3);
+          await page.mouse.move(0, 300);
+          await page.keyboard.press('Escape');
+          await settled(page);
+        }
+
+        // Keyboard focus ring stays distinct from the 2px active-section underline.
+        await page.locator('.skip-link').focus();
+        for (let step = 0; step < 20; step++) {
+          await page.keyboard.press('Tab');
+          if (await trigger.evaluate((el) => el === document.activeElement)) break;
+        }
+        await expect(trigger).toBeFocused();
+        const focused = await desktopLook(trigger);
+        expect(focused.decorationLine, `${locale} ${theme} focused underline`).toBe('underline');
+        expect(focused.outlineStyle, `${locale} ${theme} focused outline style`).toBe('solid');
+        expect(focused.outlineWidth, `${locale} ${theme} focused outline width`).toBe('2px');
+        await trigger.evaluate((el) => (el as HTMLElement).blur());
+      }
+    }
+
+    // Shared page (in both navPages and navMenus): direct link gets aria-current="page" and parent trigger gets data-active-section="true".
+    if (sharedPage) {
+      await page.goto(site.pathFor(locale, sharedPage));
+      await dismissConsent(page, site);
+      await assertAriaCurrentLinksOnly(page);
+      const sharedNav = page
+        .getByRole('banner')
+        .getByRole('navigation', { name: t.accessibility.mainNavigation });
+      await expect(sharedNav.locator(`:scope > ul > li > a[aria-current="page"]`)).toHaveAttribute(
+        'href',
+        site.pathFor(locale, sharedPage),
+      );
+      for (const menu of site.navMenus.filter((m) => menuContainsPage(m, sharedPage))) {
+        const trigger = sharedNav.locator(`button[data-nav-trigger="${menu.key}"]`);
+        await expect(trigger).toHaveAttribute('data-active-section', 'true');
+        await expect(trigger).not.toHaveAttribute('aria-current');
+      }
+    }
+
+    // Mobile drawer (390x844): collapsed by default, 3px left border in light & dark, persists after closing disclosure.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(targetHref);
+    await dismissConsent(page, site);
+    await assertAriaCurrentLinksOnly(page);
+
+    for (const theme of ['light', 'dark'] as const) {
+      await themeButton(page, site, locale, theme).click();
+      await settled(page);
+      await page
+        .getByRole('banner')
+        .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+        .click();
+      const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+      await expect(drawer).toBeVisible();
+      const fgColor = await tokenColor(page, '--foreground');
+      const drawerBg = await drawer.evaluate((el) =>
+        window.rgba(getComputedStyle(el).backgroundColor),
+      );
+
+      const mobileGroups = drawer.locator('details.mobile-group');
+      await expect(mobileGroups).toHaveCount(site.navMenus.length);
+      for (const [menuIndex, menu] of site.navMenus.entries()) {
+        const labels = site.menuLabels(locale, menu);
+        const group = mobileGroups.nth(menuIndex);
+        const isActive = menuContainsPage(menu, targetPageKey);
+        await expect(group, `${locale} ${theme} mobile group starts collapsed`).not.toHaveAttribute(
+          'open',
+        );
+        const summary = group.locator(':scope > summary.mobile-nav-item');
+        await expect(summary).toHaveText(labels.label);
+        await expect(summary).not.toHaveAttribute('aria-current');
+        if (!isActive) {
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          const inactive = await mobileLook(summary);
+          expect(inactive.borderLeftWidth, `${locale} ${theme} mobile inactive border`).toBe('0px');
+          expect(inactive.fontWeight, `${locale} ${theme} mobile inactive weight`).toBe(500);
+          continue;
+        }
+        await expect(summary).toHaveAttribute('data-active-section', 'true');
+        const style = await mobileLook(summary);
+        expect(style.color, `${locale} ${theme} mobile active-section color`).toBe(fgColor);
+        expect(style.fontWeight, `${locale} ${theme} mobile active-section weight`).toBe(600);
+        expect(style.borderLeftStyle).toBe('solid');
+        expect(style.borderLeftWidth).toBe('3px');
+        expect(style.paddingLeft).toBe('9px');
+        expect(style.borderTopLeftRadius).toBe('0px');
+        expect(style.borderBottomLeftRadius).toBe('0px');
+        expect((await summary.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        expect(
+          contrastRatio(style.borderLeftColor, drawerBg),
+          `${locale} ${theme} mobile active-section border contrast`,
+        ).toBeGreaterThanOrEqual(3);
+
+        // Open and close the disclosure: active-section cue persists.
+        await summary.click();
+        await expect(group).toHaveAttribute('open', '');
+        await summary.click();
+        await expect(group).not.toHaveAttribute('open');
+        const afterClose = await mobileLook(summary);
+        expect(afterClose.borderLeftStyle).toBe('solid');
+        expect(afterClose.borderLeftWidth).toBe('3px');
+        expect(afterClose.fontWeight).toBe(600);
+
+        // Keyboard focus ring stays distinct from the 3px active-section left border.
+        for (let step = 0; step < 20; step++) {
+          await page.keyboard.press('Tab');
+          if (await summary.evaluate((el) => el === document.activeElement)) break;
+        }
+        await expect(summary).toBeFocused();
+        const focusedMobile = await mobileLook(summary);
+        expect(focusedMobile.borderLeftWidth).toBe('3px');
+        expect(focusedMobile.outlineStyle).toBe('solid');
+        expect(focusedMobile.outlineWidth).toBe('2px');
+      }
+
+      await page.keyboard.press('Escape');
+      await expect(drawer).toBeHidden();
+    }
+
+    // No-JS native fallback (desktop & mobile).
+    const noJsDesktopCtx = await browser.newContext({
+      baseURL,
+      javaScriptEnabled: false,
+      viewport: { width: 1280, height: 800 },
+    });
+    try {
+      const noJsPage = await noJsDesktopCtx.newPage();
+      await noJsPage.goto(targetHref);
+      await assertAriaCurrentLinksOnly(noJsPage);
+      for (const menu of matchingMenus) {
+        const trigger = noJsPage.locator(`button[data-nav-trigger="${menu.key}"]`);
+        await expect(trigger).toHaveAttribute('data-active-section', 'true');
+        const look = await trigger.evaluate((element) => {
+          const style = getComputedStyle(element);
+          return {
+            fontWeight: Number(style.fontWeight),
+            decorationLine: style.textDecorationLine,
+            decorationThickness: style.textDecorationThickness,
+          };
+        });
+        expect(look.decorationLine, 'no-JS desktop active-section underline').toBe('underline');
+        expect(look.decorationThickness).toBe('2px');
+        expect(look.fontWeight).toBe(600);
+      }
+    } finally {
+      await noJsDesktopCtx.close();
+    }
+
+    const noJsMobileCtx = await browser.newContext({
+      baseURL,
+      javaScriptEnabled: false,
+      viewport: { width: 390, height: 844 },
+    });
+    try {
+      const noJsPage = await noJsMobileCtx.newPage();
+      await noJsPage.goto(targetHref);
+      await assertAriaCurrentLinksOnly(noJsPage);
+      await noJsPage.locator('[data-mobile-fallback] > summary').click();
+      const noJsGroups = noJsPage.locator('[data-mobile-fallback-panel] details.mobile-group');
+      await expect(noJsGroups).toHaveCount(site.navMenus.length);
+      for (const [menuIndex, menu] of site.navMenus.entries()) {
+        const labels = site.menuLabels(locale, menu);
+        const group = noJsGroups.nth(menuIndex);
+        const isActive = menuContainsPage(menu, targetPageKey);
+        await expect(group).not.toHaveAttribute('open');
+        const summary = group.locator(':scope > summary.mobile-nav-item');
+        await expect(summary).toHaveText(labels.label);
+        await expect(summary).not.toHaveAttribute('aria-current');
+        if (!isActive) {
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          continue;
+        }
+        await expect(summary).toHaveAttribute('data-active-section', 'true');
+        const noJsMobileStyle = () =>
+          summary.evaluate((element) => {
+            const style = getComputedStyle(element);
+            return {
+              fontWeight: Number(style.fontWeight),
+              borderLeftStyle: style.borderLeftStyle,
+              borderLeftWidth: style.borderLeftWidth,
+              paddingLeft: style.paddingLeft,
+            };
+          });
+        const look = await noJsMobileStyle();
+        expect(look.borderLeftStyle, 'no-JS mobile active-section border').toBe('solid');
+        expect(look.borderLeftWidth).toBe('3px');
+        expect(look.paddingLeft).toBe('9px');
+        expect(look.fontWeight).toBe(600);
+        expect((await summary.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        await summary.click();
+        await expect(group).toHaveAttribute('open', '');
+        await summary.click();
+        await expect(group).not.toHaveAttribute('open');
+        const closedLook = await noJsMobileStyle();
+        expect(closedLook.borderLeftWidth).toBe('3px');
+        expect(closedLook.fontWeight).toBe(600);
+      }
+    } finally {
+      await noJsMobileCtx.close();
+    }
+
+    // Forced-colors mode (desktop & mobile).
+    await page.emulateMedia({ forcedColors: 'active' });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(targetHref);
+    await dismissConsent(page, site);
+    const fcTrigger = page.locator(`button[data-nav-trigger="${matchingMenus[0]!.key}"]`);
+    const fcDesktopLook = await desktopLook(fcTrigger);
+    expect(fcDesktopLook.decorationLine, 'forced-colors desktop active-section underline').toBe(
+      'underline',
+    );
+    expect(fcDesktopLook.decorationThickness).toBe('2px');
+    await page.locator('.skip-link').focus();
+    for (let step = 0; step < 20; step++) {
+      await page.keyboard.press('Tab');
+      if (await fcTrigger.evaluate((el) => el === document.activeElement)) break;
+    }
+    await expect(fcTrigger).toBeFocused();
+    const fcFocused = await desktopLook(fcTrigger);
+    expect(fcFocused.outlineStyle).toBe('solid');
+    expect(fcFocused.outlineWidth).toBe('3px');
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page
+      .getByRole('banner')
+      .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+      .click();
+    const fcDrawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(fcDrawer).toBeVisible();
+    const fcMobileLook = await mobileLook(
+      fcDrawer.locator('summary.mobile-nav-item[data-active-section="true"]').first(),
+    );
+    expect(fcMobileLook.borderLeftStyle, 'forced-colors mobile active-section border').toBe(
+      'solid',
+    );
+    expect(fcMobileLook.borderLeftWidth).toBe('3px');
+    await page.emulateMedia({ forcedColors: 'none' });
+
+    // 404 (notFound): zero active-section markers on desktop triggers or mobile summaries.
+    const home = site.pathFor(locale, 'home');
+    await page.goto(`${home === '/' ? '' : home}/missing-submenu-page`);
+    await expect(page.locator('[data-active-section]')).toHaveCount(0);
+    await assertAriaCurrentLinksOnly(page);
+  }
+});
+
+test('mobile submenu active-section checks distinguish a menu title from an identically named inner group heading in JS drawer and no-JS fallback', async ({
+  page,
+  browser,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'derived',
+    'isolated same-name submenu group control fixture runs once',
+  );
+  test.setTimeout(90_000);
+
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-submenu-same-name-group-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const baseSite = await loadSite(resolve('.'));
+    const targetPageKey =
+      baseSite.pages.find((entry) => entry.key === 'terms')?.key ??
+      baseSite.pages.find((entry) => entry.key !== 'home')?.key;
+    expect(targetPageKey, 'expected a non-home registered page').toBeDefined();
+
+    const fixtureMenus = [
+      {
+        key: 'downloads',
+        groups: [{ key: 'legal', links: [{ page: targetPageKey }] }],
+      },
+      {
+        key: 'support',
+        groups: [
+          {
+            key: 'downloads',
+            links: [
+              {
+                key: 'datasheet',
+                href: 'https://files.example.invalid/datasheet.pdf',
+                external: true as const,
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    const routesSource = readFileSync(routesPath, 'utf8');
+    writeFileSync(
+      routesPath,
+      replaceExportedArrayInitializer(
+        routesPath,
+        routesSource,
+        'navMenus',
+        JSON.stringify(fixtureMenus, null, 2),
+      ),
+    );
+
+    for (const locale of baseSite.locales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      const existingMenus =
+        messages.navigation.menus && typeof messages.navigation.menus === 'object'
+          ? messages.navigation.menus
+          : {};
+      messages.navigation.menus = {
+        ...existingMenus,
+        downloads: {
+          label: 'Downloads',
+          groups: { legal: 'Legal' },
+        },
+        support: {
+          label: 'Support',
+          groups: { downloads: 'Downloads' },
+          links: { datasheet: 'Datasheet PDF' },
+        },
+      };
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ...testOfflineEnv,
+        },
+        ...testBuildSpawnOptions,
+      },
+    );
+    expect(build.error).toBeUndefined();
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const t = fixtureSite.messages(locale);
+    const targetUrl = `${harness.url}${fixtureSite.pathFor(locale, targetPageKey!)}`;
+
+    const readSummaryLook = (locator: ReturnType<Page['locator']>) =>
+      locator.evaluate((element) => {
+        const style = getComputedStyle(element);
+        return {
+          fontWeight: Number(style.fontWeight),
+          borderLeftStyle: style.borderLeftStyle,
+          borderLeftWidth: style.borderLeftWidth,
+          paddingLeft: style.paddingLeft,
+        };
+      });
+
+    // 1. JS-on mobile drawer: both <details.mobile-group> elements contain "Downloads"
+    // (one as its direct summary, one as an inner group heading), yet only menu index 0 is active.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(targetUrl);
+    await dismissConsent(page, fixtureSite);
+
+    await expect(page.locator('button[data-nav-trigger="downloads"]')).toHaveAttribute(
+      'data-active-section',
+      'true',
+    );
+    await expect(page.locator('button[data-nav-trigger="support"]')).not.toHaveAttribute(
+      'data-active-section',
+    );
+
+    await page
+      .getByRole('banner')
+      .getByRole('button', { name: t.accessibility.openMenu, exact: true })
+      .click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+
+    const drawerGroups = drawer.locator('details.mobile-group');
+    await expect(drawerGroups).toHaveCount(2);
+    // Confirm the same-name group collision exists in the rendered DOM.
+    await expect(
+      drawer.locator('details.mobile-group', { has: page.getByText('Downloads', { exact: true }) }),
+    ).toHaveCount(2);
+
+    for (const [menuIndex, menu] of fixtureSite.navMenus.entries()) {
+      const labels = fixtureSite.menuLabels(locale, menu);
+      const group = drawerGroups.nth(menuIndex);
+      await expect(group, `JS mobile group ${menu.key} starts collapsed`).not.toHaveAttribute(
+        'open',
+      );
+      const summary = group.locator(':scope > summary.mobile-nav-item');
+      await expect(summary).toHaveText(labels.label);
+      await expect(summary).not.toHaveAttribute('aria-current');
+      const style = await readSummaryLook(summary);
+      if (menu.key === 'downloads') {
+        await expect(summary).toHaveAttribute('data-active-section', 'true');
+        expect(style.borderLeftStyle).toBe('solid');
+        expect(style.borderLeftWidth).toBe('3px');
+        expect(style.paddingLeft).toBe('9px');
+        expect(style.fontWeight).toBe(600);
+      } else {
+        await expect(summary).not.toHaveAttribute('data-active-section');
+        expect(style.borderLeftWidth).toBe('0px');
+        expect(style.fontWeight).toBe(500);
+      }
+    }
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+
+    // 2. JS-off native fallback panel: same collision, same exact active/inactive distinction.
+    const noJsContext = await browser.newContext({
+      javaScriptEnabled: false,
+      viewport: { width: 390, height: 844 },
+    });
+    try {
+      const noJsPage = await noJsContext.newPage();
+      await noJsPage.goto(targetUrl);
+      await noJsPage.locator('[data-mobile-fallback] > summary').click();
+      const fallbackGroups = noJsPage.locator('[data-mobile-fallback-panel] details.mobile-group');
+      await expect(fallbackGroups).toHaveCount(2);
+      await expect(
+        noJsPage.locator('[data-mobile-fallback-panel] details.mobile-group', {
+          has: noJsPage.getByText('Downloads', { exact: true }),
+        }),
+      ).toHaveCount(2);
+
+      for (const [menuIndex, menu] of fixtureSite.navMenus.entries()) {
+        const labels = fixtureSite.menuLabels(locale, menu);
+        const group = fallbackGroups.nth(menuIndex);
+        await expect(group, `no-JS mobile group ${menu.key} starts collapsed`).not.toHaveAttribute(
+          'open',
+        );
+        const summary = group.locator(':scope > summary.mobile-nav-item');
+        await expect(summary).toHaveText(labels.label);
+        await expect(summary).not.toHaveAttribute('aria-current');
+        const style = await readSummaryLook(summary);
+        if (menu.key === 'downloads') {
+          await expect(summary).toHaveAttribute('data-active-section', 'true');
+          expect(style.borderLeftStyle).toBe('solid');
+          expect(style.borderLeftWidth).toBe('3px');
+          expect(style.paddingLeft).toBe('9px');
+          expect(style.fontWeight).toBe(600);
+        } else {
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          expect(style.borderLeftWidth).toBe('0px');
+          expect(style.fontWeight).toBe(500);
+        }
+      }
+    } finally {
+      await noJsContext.close();
+    }
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test('a first visit follows the system theme; light and dark choices persist', async ({
@@ -2135,6 +2834,340 @@ test('on standard phone and desktop viewports, header and cookie card stay stick
       .locator('[data-cookie-banner]')
       .evaluate((el) => el.getBoundingClientRect().height);
     expect(expandedHeight, `${width}x${height} expanded height`).toBeLessThanOrEqual(maxAllowed);
+  }
+});
+
+test('on narrow portrait viewports, cookie card unsticks into flow so contact form and controls stay operable', async ({
+  page,
+  browser,
+  baseURL,
+  site,
+}) => {
+  const width = 320;
+  const height = 568;
+  await page.setViewportSize({ width, height });
+
+  for (const locale of site.locales) {
+    const path = contactPath(site, locale);
+    const { cookie } = site.messages(locale);
+    const labels = form(site, locale);
+    await page.goto(path);
+    await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    await page.reload();
+    await settled(page);
+
+    const banner = page.locator('[data-cookie-banner]');
+    await expect(banner).toBeVisible();
+
+    const metrics = await page.evaluate(() => {
+      const html = getComputedStyle(document.documentElement);
+      const header = getComputedStyle(document.querySelector('.site-header')!);
+      const cardEl = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
+      const card = getComputedStyle(cardEl);
+      const cardRect = cardEl.getBoundingClientRect();
+      return {
+        headerPosition: header.position,
+        scrollPaddingTop: parseFloat(html.scrollPaddingTop),
+        bannerPosition: card.position,
+        bannerMaxHeight: card.maxHeight,
+        bannerOverflowY: card.overflowY,
+        scrollPaddingBottom: html.scrollPaddingBottom,
+        bannerSpace: document.documentElement.style.getPropertyValue('--cookie-banner-space'),
+        bannerWidth: cardRect.width,
+        bannerInternalScroll: cardEl.scrollHeight > cardEl.clientHeight + 1,
+        horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+
+    expect(metrics.headerPosition, `${path} header stays sticky`).toBe('sticky');
+    expect(metrics.scrollPaddingTop, `${path} scroll-padding-top stays active`).toBeGreaterThan(0);
+    expect(metrics.bannerPosition, `${path} banner position`).toBe('static');
+    expect(metrics.bannerMaxHeight, `${path} banner max-height`).toBe('none');
+    expect(metrics.bannerOverflowY, `${path} banner overflow-y`).toBe('visible');
+    expect(metrics.scrollPaddingBottom, `${path} scroll-padding-bottom`).toBe('0px');
+    expect(metrics.bannerSpace, `${path} --cookie-banner-space`).toBe('0px');
+    expect(Math.abs(metrics.bannerWidth - width), `${path} full-width banner`).toBeLessThanOrEqual(
+      1,
+    );
+    expect(metrics.bannerInternalScroll, `${path} collapsed banner has no internal scroll`).toBe(
+      false,
+    );
+    expect(metrics.horizontalOverflow, `${path} no horizontal overflow`).toBe(false);
+
+    const overlapWithBanner = async (selector: string) =>
+      page.evaluate((sel) => {
+        const field = document.querySelector<HTMLElement>(sel)!.getBoundingClientRect();
+        const card = document
+          .querySelector<HTMLElement>('[data-cookie-banner]')!
+          .getBoundingClientRect();
+        return Math.max(0, Math.min(field.bottom, card.bottom) - Math.max(field.top, card.top));
+      }, selector);
+
+    // Contact form fields remain operable with undecided consent (collapsed).
+    const fullName = page.getByLabel(labels.fullName, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    await fullName.click();
+    await fullName.fill('Ada Buyer');
+    expect(await overlapWithBanner('input[name="fullName"]'), `${path} fullName overlap`).toBe(0);
+    await message.focus();
+    await message.fill('Narrow portrait inquiry test');
+    expect(await overlapWithBanner('textarea[name="message"]'), `${path} message overlap`).toBe(0);
+
+    // Expanded cookie options stay in flow without internal scrolling or overlapping the form.
+    const customize = banner.getByRole('button', { name: cookie.customize, exact: true });
+    await customize.click();
+    await settled(page);
+    const expanded = await page.evaluate(() => {
+      const cardEl = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
+      return {
+        internalScroll: cardEl.scrollHeight > cardEl.clientHeight + 1,
+        horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    expect(expanded.internalScroll, `${path} expanded banner has no internal scroll`).toBe(false);
+    expect(expanded.horizontalOverflow, `${path} expanded banner has no horizontal overflow`).toBe(
+      false,
+    );
+    await message.focus();
+    expect(
+      await overlapWithBanner('textarea[name="message"]'),
+      `${path} message overlap when expanded`,
+    ).toBe(0);
+
+    // Enlarged 200% text keeps focused contact fields clear of the cookie banner.
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '200%';
+    });
+    await settled(page);
+    await fullName.focus();
+    expect(
+      await overlapWithBanner('input[name="fullName"]'),
+      `${path} 200% text fullName overlap`,
+    ).toBe(0);
+    await message.focus();
+    expect(
+      await overlapWithBanner('textarea[name="message"]'),
+      `${path} 200% text message overlap`,
+    ).toBe(0);
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '';
+    });
+    await settled(page);
+
+    // Every control inside the expanded banner is reachable by keyboard and within the viewport.
+    const controls = [
+      banner.getByRole('link', { name: cookie.learnMore, exact: true }),
+      banner.getByRole('button', { name: cookie.rejectAll, exact: true }),
+      banner.getByRole('button', { name: cookie.acceptAll, exact: true }),
+      customize,
+      banner.getByRole('checkbox', { name: cookie.analytics }),
+      banner.getByRole('checkbox', { name: cookie.advertising }),
+      banner.getByRole('button', { name: cookie.saveChoices, exact: true }),
+    ];
+    for (const control of controls) {
+      await control.focus();
+      await expect(control).toBeFocused();
+      const box = (await control.boundingBox())!;
+      expect(box.y + box.height, `${path} control bottom`).toBeGreaterThan(0);
+      expect(box.y, `${path} control top`).toBeLessThan(height);
+      expect(box.x, `${path} control left`).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width, `${path} control right`).toBeLessThanOrEqual(width + 1);
+    }
+
+    // First-visit choice hides the banner and moves keyboard focus to #main-content.
+    const rejectAll = banner.getByRole('button', { name: cookie.rejectAll, exact: true });
+    await rejectAll.focus();
+    await page.keyboard.press('Enter');
+    await expect(banner).toBeHidden();
+    await expect(page.locator('#main-content')).toBeFocused();
+
+    // Footer "Cookie settings" reopens the banner, focuses Customize, and returns focus on choice.
+    const settingsButton = page.getByRole('button', { name: cookie.settings, exact: true });
+    await settingsButton.click();
+    await expect(banner).toBeVisible();
+    await expect(customize).toBeFocused();
+    await rejectAll.click();
+    await expect(banner).toBeHidden();
+    await expect(settingsButton).toBeFocused();
+  }
+
+  // No-JS at 320x568 keeps [data-cookie-banner] hidden (height 0, non-blocking).
+  const noJsContext = await browser.newContext({
+    javaScriptEnabled: false,
+    baseURL,
+    viewport: { width, height },
+  });
+  try {
+    const noJsPage = await noJsContext.newPage();
+    for (const locale of site.locales) {
+      const path = contactPath(site, locale);
+      await noJsPage.goto(path);
+      const banner = noJsPage.locator('[data-cookie-banner]');
+      await expect(banner, `${path} no-JS banner hidden`).toBeHidden();
+      const bannerHeight = await banner.evaluate((el) => el.getBoundingClientRect().height);
+      expect(bannerHeight, `${path} no-JS banner height`).toBe(0);
+    }
+  } finally {
+    await noJsContext.close();
+  }
+});
+
+test('resizing the same page across the narrow portrait breakpoint syncs banner scroll padding and keeps Tab targets unobscured', async ({
+  page,
+  site,
+}) => {
+  const readBannerMetrics = () =>
+    page.evaluate(() => {
+      const html = getComputedStyle(document.documentElement);
+      const cardEl = document.querySelector<HTMLElement>('[data-cookie-banner]')!;
+      const card = getComputedStyle(cardEl);
+      const choicesEl = document.querySelector<HTMLElement>('#cookie-category-choices')!;
+      const customizeEl = document.querySelector<HTMLElement>('[data-consent-customize]')!;
+      return {
+        bannerPosition: card.position,
+        bannerOffsetHeight: cardEl.offsetHeight,
+        bannerSpace: document.documentElement.style.getPropertyValue('--cookie-banner-space'),
+        scrollPaddingBottom: html.scrollPaddingBottom,
+        storedConsent: localStorage.getItem('cookie-consent'),
+        choicesHidden: choicesEl.hidden,
+        customizeExpanded: customizeEl.getAttribute('aria-expanded'),
+      };
+    });
+
+  for (const locale of site.locales) {
+    const path = contactPath(site, locale);
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto(path);
+    await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    await page.reload();
+    await settled(page);
+
+    const banner = page.locator('[data-cookie-banner]');
+    await expect(banner).toBeVisible();
+
+    const initialStatic = await readBannerMetrics();
+    expect(initialStatic.bannerPosition, `${path} initial 320x568 position`).toBe('static');
+    expect(initialStatic.bannerSpace, `${path} initial 320x568 --cookie-banner-space`).toBe('0px');
+    expect(initialStatic.scrollPaddingBottom, `${path} initial 320x568 scroll-padding-bottom`).toBe(
+      '0px',
+    );
+    expect(initialStatic.storedConsent, `${path} initial 320x568 consent undecided`).toBeNull();
+    expect(initialStatic.choicesHidden, `${path} initial 320x568 choices collapsed`).toBe(true);
+    expect(initialStatic.customizeExpanded, `${path} initial 320x568 aria-expanded`).toBe('false');
+
+    // Resize the same page taller without reloading: banner returns to sticky and must publish
+    // offsetHeight + 24px scroll-padding-bottom even when its natural height did not change.
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    await settled(page);
+
+    await expect(banner).toBeVisible();
+    const stickyMetrics = await readBannerMetrics();
+    const expectedSpace = `${stickyMetrics.bannerOffsetHeight + 24}px`;
+    expect(stickyMetrics.bannerPosition, `${path} resized 320x640 position`).toBe('sticky');
+    expect(stickyMetrics.bannerSpace, `${path} resized 320x640 --cookie-banner-space`).toBe(
+      expectedSpace,
+    );
+    expect(stickyMetrics.scrollPaddingBottom, `${path} resized 320x640 scroll-padding-bottom`).toBe(
+      expectedSpace,
+    );
+    expect(stickyMetrics.storedConsent, `${path} resized 320x640 consent unchanged`).toBeNull();
+    expect(stickyMetrics.choicesHidden, `${path} resized 320x640 choices collapsed`).toBe(true);
+    expect(stickyMetrics.customizeExpanded, `${path} resized 320x640 aria-expanded`).toBe('false');
+
+    // Tabbing through header, main, and footer at 320x640 keeps every focused target clear of
+    // the sticky cookie card (SC 2.4.11: single-line controls fully clear; tall textarea not
+    // completely covered).
+    const maxSteps = await focusableTabBudget(page);
+    const obscured: string[] = [];
+    let reachedMain = false;
+    let reachedFooterEnd = false;
+    for (let step = 0; step < maxSteps; step++) {
+      await page.keyboard.press('Tab');
+      const stop = await page.evaluate(() => {
+        const card = document.querySelector('[data-cookie-banner]')!.getBoundingClientRect();
+        const focused = document.activeElement as HTMLElement | null;
+        if (!focused || focused === document.body) return null;
+        if (focused.closest('[data-cookie-banner]')) return { inCard: true } as const;
+        const rect = focused.getBoundingClientRect();
+        const covered = Math.max(
+          0,
+          Math.min(rect.bottom, card.bottom) - Math.max(rect.top, card.top),
+        );
+        return {
+          inCard: false,
+          inMain: !!focused.closest('main'),
+          name: `${focused.tagName} ${focused.getAttribute('aria-label') || focused.getAttribute('name') || focused.textContent?.trim()}`,
+          clear: focused.tagName === 'TEXTAREA' ? covered < rect.height : covered === 0,
+        } as const;
+      });
+      if (!stop) continue;
+      if (stop.inCard) break;
+      if (stop.inMain) reachedMain = true;
+      reachedFooterEnd = stop.name === `BUTTON ${site.messages(locale).theme.dark}`;
+      if (!stop.clear) obscured.push(stop.name);
+    }
+    expect(reachedMain, `${path} at 320x640 Tab reached main`).toBe(true);
+    expect(reachedFooterEnd, `${path} at 320x640 Tab reached footer theme switcher`).toBe(true);
+    expect(obscured, `${path} at 320x640 obscured focus stops`).toEqual([]);
+
+    // Resize the same page back to 320x568 without reloading: banner returns to static and 0px.
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    await settled(page);
+
+    await expect(banner).toBeVisible();
+    const returnedStatic = await readBannerMetrics();
+    expect(returnedStatic.bannerPosition, `${path} returned 320x568 position`).toBe('static');
+    expect(returnedStatic.bannerSpace, `${path} returned 320x568 --cookie-banner-space`).toBe(
+      '0px',
+    );
+    expect(
+      returnedStatic.scrollPaddingBottom,
+      `${path} returned 320x568 scroll-padding-bottom`,
+    ).toBe('0px');
+    expect(returnedStatic.storedConsent, `${path} returned 320x568 consent unchanged`).toBeNull();
+    expect(returnedStatic.choicesHidden, `${path} returned 320x568 choices collapsed`).toBe(true);
+    expect(returnedStatic.customizeExpanded, `${path} returned 320x568 aria-expanded`).toBe(
+      'false',
+    );
+
+    // Repeat the same-page transition without reloading (320x640 -> 320x568) to ensure retained
+    // listeners keep syncing across repeated breakpoint crossings.
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    await settled(page);
+
+    await expect(banner).toBeVisible();
+    const secondSticky = await readBannerMetrics();
+    const secondExpectedSpace = `${secondSticky.bannerOffsetHeight + 24}px`;
+    expect(secondSticky.bannerPosition, `${path} second 320x640 position`).toBe('sticky');
+    expect(secondSticky.bannerSpace, `${path} second 320x640 --cookie-banner-space`).toBe(
+      secondExpectedSpace,
+    );
+    expect(secondSticky.scrollPaddingBottom, `${path} second 320x640 scroll-padding-bottom`).toBe(
+      secondExpectedSpace,
+    );
+
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    await settled(page);
+
+    await expect(banner).toBeVisible();
+    const secondStatic = await readBannerMetrics();
+    expect(secondStatic.bannerPosition, `${path} second 320x568 position`).toBe('static');
+    expect(secondStatic.bannerSpace, `${path} second 320x568 --cookie-banner-space`).toBe('0px');
+    expect(secondStatic.scrollPaddingBottom, `${path} second 320x568 scroll-padding-bottom`).toBe(
+      '0px',
+    );
   }
 });
 
@@ -3445,49 +4478,46 @@ test('dark tokens match for the system preference and the explicit choice; main 
   expect(themes['dark (system)']).toEqual(themes['dark (chosen over a light system)']);
   expect(themes['light (system)']).toEqual(themes['light (chosen over a dark system)']);
   expect(themes['dark (system)']).not.toEqual(themes['light (system)']);
-  const ratios = await page.evaluate(
-    (themes) => {
-      const luminance = (token: string, color: string) => {
-        const values = window.rgba(color);
-        if (values[3]! < 255)
-          throw new Error(
-            `${token} resolves to non-opaque ${color}; contrast needs opaque colours`,
-          );
-        const channels = values.slice(0, 3).map((value) => {
-          const channel = Number(value) / 255;
-          return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-        });
-        return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-      };
-      const ratio = (tokens: Record<string, string>, a: string, b: string) => {
-        const [light, dark] = [luminance(a, tokens[a]!), luminance(b, tokens[b]!)].sort(
-          (x, y) => y - x,
-        );
-        return (light! + 0.05) / (dark! + 0.05);
-      };
-      const pairs = [
-        ['--button-primary-fg', '--button-primary-bg'],
-        ['--button-primary-fg', '--button-primary-hover-bg'],
-        ['--foreground', '--background'],
-        ['--muted-foreground', '--background'],
-        ['--muted-foreground', '--card'],
-        ['--muted-foreground', '--popover'],
-        ['--success-foreground', '--success-muted'],
-        ['--warning-foreground', '--warning-muted'],
-        ['--error-foreground', '--error-muted'],
-        ['--info-foreground', '--info-muted'],
-        ['--theme-switch-icon', '--background'],
-      ];
-      const result = Object.entries(themes).flatMap(([name, tokens]) =>
+  const pairs = [
+    ['--button-primary-fg', '--button-primary-bg'],
+    ['--button-primary-fg', '--button-primary-hover-bg'],
+    ['--foreground', '--background'],
+    ['--muted-foreground', '--background'],
+    ['--muted-foreground', '--card'],
+    ['--muted-foreground', '--popover'],
+    ['--success-foreground', '--success-muted'],
+    ['--warning-foreground', '--warning-muted'],
+    ['--error-foreground', '--error-muted'],
+    ['--info-foreground', '--info-muted'],
+    ['--theme-switch-icon', '--background'],
+  ] as const;
+  const resolved = await page.evaluate(
+    ({ themes, pairs }) =>
+      Object.entries(themes).flatMap(([name, tokens]) =>
         pairs.map(([text, background]) => ({
           pair: `${name} ${text} on ${background}`,
-          ratio: ratio(tokens, text!, background!),
+          text,
+          textColor: tokens[text]!,
+          textRgba: window.rgba(tokens[text]!),
+          background,
+          backgroundColor: tokens[background]!,
+          backgroundRgba: window.rgba(tokens[background]!),
         })),
-      );
-      return result;
-    },
-    { light: themes['light (system)']!, dark: themes['dark (system)']! },
+      ),
+    { themes: { light: themes['light (system)']!, dark: themes['dark (system)']! }, pairs },
   );
+  const opaque = (token: string, color: string, values: number[]) => {
+    if (values[3]! < 255)
+      throw new Error(`${token} resolves to non-opaque ${color}; contrast needs opaque colours`);
+    return values;
+  };
+  const ratios = resolved.map((entry) => ({
+    pair: entry.pair,
+    ratio: contrastRatio(
+      opaque(entry.text, entry.textColor, entry.textRgba),
+      opaque(entry.background, entry.backgroundColor, entry.backgroundRgba),
+    ),
+  }));
   for (const { pair, ratio } of ratios)
     // Theme switcher icons are graphics, so they need 3:1 (WCAG 1.4.11), not text contrast.
     expect(ratio, pair).toBeGreaterThanOrEqual(pair.includes('--theme-switch-icon') ? 3 : 4.5);
@@ -4452,33 +5482,26 @@ test('active inquiry field boundaries have at least 3:1 contrast in both themes'
       await expect(field).toBeEditable();
       await field.fill(name === 'email' ? 'contrast@example.test' : 'Editable');
       await field.clear();
-      const colors = await field.evaluate((element) => {
-        const luminance = (color: string) => {
-          const channels = window
-            .rgba(color)
-            .slice(0, 3)
-            .map((value) => {
-              const channel = value / 255;
-              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-            });
-          return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-        };
+      const raw = await field.evaluate((element) => {
         const style = getComputedStyle(element);
         // The form sits on the page itself, without a card.
         const surface = getComputedStyle(document.body);
-        const border = luminance(style.borderColor);
-        const contrast = (background: string) => {
-          const adjacent = luminance(background);
-          return (Math.max(border, adjacent) + 0.05) / (Math.min(border, adjacent) + 0.05);
-        };
         return {
           border: style.borderColor,
           field: style.backgroundColor,
           page: surface.backgroundColor,
-          fieldRatio: contrast(style.backgroundColor),
-          pageRatio: contrast(surface.backgroundColor),
+          borderRgba: window.rgba(style.borderColor),
+          fieldRgba: window.rgba(style.backgroundColor),
+          pageRgba: window.rgba(surface.backgroundColor),
         };
       });
+      const colors = {
+        border: raw.border,
+        field: raw.field,
+        page: raw.page,
+        fieldRatio: contrastRatio(raw.borderRgba, raw.fieldRgba),
+        pageRatio: contrastRatio(raw.borderRgba, raw.pageRgba),
+      };
       measurements.push({ theme, name, ...colors });
       expect(colors.fieldRatio).toBeGreaterThanOrEqual(3);
       expect(colors.pageRatio).toBeGreaterThanOrEqual(3);
@@ -4983,28 +6006,22 @@ test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear
     for (const theme of ['light', 'dark'] as const) {
       await themeButton(page, site, locale, theme).click();
       await settled(page);
-      const metrics = await submit.evaluate((button) => {
-        const luminance = (color: string) => {
-          const channels = window
-            .rgba(color)
-            .slice(0, 3)
-            .map((value) => {
-              const channel = Number(value) / 255;
-              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-            });
-          return channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722;
-        };
+      const raw = await submit.evaluate((button) => {
         const style = getComputedStyle(button);
-        const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort(
-          (a, b) => b - a,
-        );
         return {
-          ratio: (light! + 0.05) / (dark! + 0.05),
+          fg: window.rgba(style.color),
+          bg: window.rgba(style.backgroundColor),
           cursor: style.cursor,
           pointerEvents: style.pointerEvents,
           opacity: Number(style.opacity),
         };
       });
+      const metrics = {
+        ratio: contrastRatio(raw.fg, raw.bg),
+        cursor: raw.cursor,
+        pointerEvents: raw.pointerEvents,
+        opacity: raw.opacity,
+      };
       expect(metrics.ratio, `${locale} ${theme} disabled contrast`).toBeGreaterThanOrEqual(4.5);
       expect(metrics.cursor, `${locale} ${theme} cursor`).toBe('not-allowed');
       expect(metrics.pointerEvents, `${locale} ${theme} pointer-events`).not.toBe('none');
@@ -5032,8 +6049,21 @@ test('disabled submit button has WCAG AA contrast, not-allowed cursor, and clear
       ).__turnstileOptions.callback('fixture-token'),
     );
     await expect(submit).toBeEnabled();
+    await expect(submit).not.toHaveAttribute('aria-describedby');
     await expect(helper).toBeHidden();
     await expect(helper).toHaveText('');
+    expect(
+      await helper.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return {
+          hidden: (el as HTMLElement).hidden,
+          display: style.display,
+          marginTop: style.marginTop,
+          height: el.getBoundingClientRect().height,
+        };
+      }),
+      `${locale} collapsed empty submit-helper`,
+    ).toEqual({ hidden: false, display: 'block', marginTop: '0px', height: 0 });
   }
 });
 
@@ -6097,6 +7127,1353 @@ test('typography scales with browser default font size without overflow or overl
       expect(contactLayout.overlaps, `${viewport.name} ${defaultPx}px form overlaps`).toBe(0);
     }
   }
+
+  // At 200% browser default font size (32px), 52.5em equals 1680px so 840px-1280px viewports
+  // keep the mobile drawer active with zero overflow, overlap, or logo clipping (WCAG 1.4.4).
+  await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+  for (const width of [840, 900, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(site.pathFor(locale, 'home'));
+    await dismissConsent(page, site);
+
+    const metrics = await page.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+      const left = header.querySelector<HTMLElement>('.header-left')!;
+      const brand = header.querySelector<HTMLElement>('.brand');
+      const img = header.querySelector<HTMLImageElement>('.brand img');
+      const controls = [
+        ...header.querySelectorAll<HTMLElement>(
+          '.brand, .header-nav-item, .header-cta, [data-mobile-open]',
+        ),
+      ].filter((el) => el.checkVisibility());
+      const rects = controls.map((el) => el.getBoundingClientRect());
+      let overlaps = 0;
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i];
+          const b = rects[j];
+          if (
+            a.left < b.right - 1 &&
+            a.right > b.left + 1 &&
+            a.top < b.bottom - 1 &&
+            a.bottom > b.top + 1
+          )
+            overlaps++;
+        }
+      }
+      const leftRect = left.getBoundingClientRect();
+      const imgRect = img?.getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+        overlaps,
+        leftClipped: left.scrollWidth > left.clientWidth + 1,
+        hasLogo: Boolean(brand && img),
+        imgInsideLeft:
+          !imgRect || (imgRect.left >= leftRect.left - 1 && imgRect.right <= leftRect.right + 1),
+      };
+    });
+
+    expect(metrics.overflowX, `${width}x800 @32px horizontal overflow`).toBe(false);
+    expect(metrics.overlaps, `${width}x800 @32px header overlaps`).toBe(0);
+    expect(metrics.leftClipped, `${width}x800 @32px header-left clipped`).toBe(false);
+    expect(metrics.imgInsideLeft, `${width}x800 @32px logo inside header-left`).toBe(true);
+
+    await expect(page.locator('.header-nav')).toBeHidden();
+    const opener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+    await expect(opener).toBeVisible();
+    await opener.click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+    await expect(opener).toBeFocused();
+  }
+});
+
+test('header reflows at 320x256 with unclipped logo, >= 24x24px targets, and zero overlap', async ({
+  page,
+  site,
+}) => {
+  await mockWidget(page);
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  await page.setViewportSize({ width: 320, height: 256 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+
+  const metrics = await page.evaluate(() => {
+    const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+    const left = header.querySelector<HTMLElement>('.header-left')!;
+    const brand = header.querySelector<HTMLElement>('.brand');
+    const img = header.querySelector<HTMLImageElement>('.brand img');
+    const cta = header.querySelector<HTMLElement>('.header-cta')!;
+    const opener = header.querySelector<HTMLElement>('[data-mobile-open]')!;
+    const controls = [brand, cta, opener].filter(
+      (el): el is HTMLElement => el !== null && el.checkVisibility(),
+    );
+    const rects = controls.map((el) => el.getBoundingClientRect());
+    let overlaps = 0;
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        if (
+          a.left < b.right - 1 &&
+          a.right > b.left + 1 &&
+          a.top < b.bottom - 1 &&
+          a.bottom > b.top + 1
+        )
+          overlaps++;
+      }
+    }
+    const leftRect = left.getBoundingClientRect();
+    const imgRect = img?.getBoundingClientRect();
+    const naturalRatio =
+      img && img.naturalWidth > 0 && img.naturalHeight > 0
+        ? img.naturalWidth / img.naturalHeight
+        : null;
+    const renderedRatio =
+      imgRect && imgRect.width > 0 && imgRect.height > 0 ? imgRect.width / imgRect.height : null;
+    return {
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      overlaps,
+      leftClipped: left.scrollWidth > left.clientWidth + 1,
+      hasBrand: Boolean(brand),
+      brandBox: brand?.getBoundingClientRect() ?? null,
+      imgInsideLeft:
+        !imgRect || (imgRect.left >= leftRect.left - 1 && imgRect.right <= leftRect.right + 1),
+      ratioDiff:
+        naturalRatio !== null && renderedRatio !== null
+          ? Math.abs(naturalRatio - renderedRatio)
+          : 0,
+      ctaBox: cta.getBoundingClientRect(),
+      openerBox: opener.getBoundingClientRect(),
+    };
+  });
+
+  expect(metrics.overflowX, '320x256 horizontal overflow').toBe(false);
+  expect(metrics.overlaps, '320x256 header control overlaps').toBe(0);
+  expect(metrics.leftClipped, '320x256 header-left clipped').toBe(false);
+  expect(metrics.imgInsideLeft, '320x256 logo inside header-left').toBe(true);
+  expect(metrics.ratioDiff, '320x256 logo aspect ratio preserved').toBeLessThan(0.15);
+  expect(metrics.ctaBox.width, '320x256 CTA width >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.ctaBox.height, '320x256 CTA height >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.openerBox.width, '320x256 menu opener width >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.openerBox.height, '320x256 menu opener height >= 24px').toBeGreaterThanOrEqual(24);
+  if (site.site.brandAssets.logo?.status === 'ready') {
+    expect(metrics.hasBrand, '320x256 configured logo renders .brand').toBe(true);
+    expect(metrics.brandBox!.width, '320x256 .brand width >= 24px').toBeGreaterThanOrEqual(24);
+    expect(metrics.brandBox!.height, '320x256 .brand height >= 24px').toBeGreaterThanOrEqual(24);
+  } else {
+    expect(metrics.hasBrand, '320x256 no-logo omits .brand').toBe(false);
+  }
+
+  const opener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+  await opener.click();
+  const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+type BuiltHeaderFixtureOptions = {
+  prefix: string;
+  siteName?: string;
+  singleLocale?: boolean;
+  logo?: {
+    filename: string;
+    svg: string;
+    width: number;
+    height: number;
+  };
+  pages?: Array<Record<string, unknown>>;
+  menus: Array<Record<string, unknown>>;
+  extraContentPages?: ReadonlyArray<readonly [key: string, title: string]>;
+  mutateMessages: (messages: { navigation: Record<string, unknown> }, locale: string) => void;
+};
+
+async function withBuiltHeaderFixture(
+  options: BuiltHeaderFixtureOptions,
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), `${options.prefix}-`));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    const baseSite = await loadSite(resolve('.'));
+    const keptLocale = baseSite.defaultLocale;
+    const keptLocaleMeta = baseSite.localeTable[keptLocale];
+    const droppedLocales = options.singleLocale
+      ? baseSite.locales.filter((locale) => locale !== keptLocale)
+      : [];
+    const droppedContentDirs = new Set(
+      droppedLocales.map((locale) => resolve('src/content', locale)),
+    );
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ]) {
+      cpSync(resolve(name), join(fixture, name), {
+        recursive: true,
+        filter: (source) => !droppedContentDirs.has(source),
+      });
+    }
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    const nextIdentity: Record<string, unknown> = {
+      ...identity,
+      ...(options.siteName ? { name: options.siteName } : {}),
+    };
+    if (options.singleLocale) {
+      nextIdentity.readiness = {
+        ...identity.readiness,
+        legalReviewed: { [keptLocale]: false },
+      };
+    }
+    if (options.logo) {
+      mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+      writeFileSync(join(fixture, 'public/brand', options.logo.filename), options.logo.svg);
+      nextIdentity.brandAssets = {
+        ...identity.brandAssets,
+        logo: {
+          status: 'ready',
+          horizontal: `/brand/${options.logo.filename}`,
+          width: options.logo.width,
+          height: options.logo.height,
+        },
+      };
+    }
+    if (options.siteName || options.singleLocale || options.logo) {
+      writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(nextIdentity, null, 2));
+    }
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    let routesSource = readFileSync(routesPath, 'utf8');
+    if (options.singleLocale) {
+      routesSource = replaceExportedObjectInitializer(
+        routesPath,
+        routesSource,
+        'localeTable',
+        JSON.stringify({ [keptLocale]: keptLocaleMeta }, null, 2),
+      );
+    }
+    if (options.pages) {
+      routesSource = replaceExportedArrayInitializer(
+        routesPath,
+        routesSource,
+        'pages',
+        JSON.stringify(options.pages, null, 2),
+      );
+    }
+    routesSource = replaceExportedArrayInitializer(
+      routesPath,
+      routesSource,
+      'navMenus',
+      JSON.stringify(options.menus, null, 2),
+    );
+    writeFileSync(routesPath, routesSource);
+    for (const droppedLocale of droppedLocales) {
+      rewriteRemovedLocaleImports(join(fixture, 'src/site.ts'), droppedLocale, keptLocale);
+    }
+
+    const retainedLocales = options.singleLocale ? [keptLocale] : baseSite.locales;
+    if (options.extraContentPages) {
+      for (const locale of retainedLocales) {
+        for (const [key, title] of options.extraContentPages) {
+          writeFileSync(
+            join(fixture, `src/content/${locale}/${key}.ts`),
+            `export default ${JSON.stringify(
+              {
+                metadata: {
+                  title,
+                  description: `${title} synthetic fixture page.`,
+                  updatedAt: '2026-10-01',
+                  seo: { title, description: `${title} synthetic fixture page.` },
+                },
+                content: `## ${title}\n\nSynthetic test page content.`,
+              },
+              null,
+              2,
+            )};\n`,
+          );
+        }
+      }
+    }
+
+    for (const locale of retainedLocales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      options.mutateMessages(messages, locale);
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = new URL(fixtureSite.pathFor(locale, 'home'), harness.url).toString();
+    await run({ fixtureSite, homeUrl, locale });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+function inspectBuiltHeader(targetPage: Page) {
+  return targetPage.evaluate(() => {
+    window.scrollTo(0, 0);
+    const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+    const main = document.querySelector<HTMLElement>('main')!;
+    const left = header.querySelector<HTMLElement>('.header-left')!;
+    const brand = header.querySelector<HTMLAnchorElement>('.brand')!;
+    const img = header.querySelector<HTMLImageElement>('.brand img')!;
+    const controls = [
+      ...header.querySelectorAll<HTMLElement>(
+        '.brand, .header-nav-item, .header-cta, [data-mobile-open], [data-mobile-fallback] > summary',
+      ),
+    ].filter((el) => el.checkVisibility());
+    const rects = controls.map((el) => el.getBoundingClientRect());
+    let overlaps = 0;
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        if (
+          a.left < b.right - 1 &&
+          a.right > b.left + 1 &&
+          a.top < b.bottom - 1 &&
+          a.bottom > b.top + 1
+        )
+          overlaps++;
+      }
+    }
+    const headerRect = header.getBoundingClientRect();
+    const mainRect = main.getBoundingClientRect();
+    const leftRect = left.getBoundingClientRect();
+    const brandRect = brand.getBoundingClientRect();
+    const imgRect = img.getBoundingClientRect();
+    const naturalRatio = img.naturalWidth / img.naturalHeight;
+    const renderedRatio = imgRect.width / imgRect.height;
+    const minTarget = Math.min(...rects.map((r) => Math.min(r.width, r.height)));
+    const inset = 2;
+    const controlHitChecks = controls.map((el) => {
+      const r = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const name = el.classList.contains('brand')
+        ? 'brand'
+        : el.textContent?.trim() || el.tagName.toLowerCase();
+      const points = [
+        { pt: 'center', x: r.left + r.width / 2, y: r.top + r.height / 2 },
+        { pt: 'left', x: r.left + inset, y: r.top + r.height / 2 },
+        { pt: 'right', x: r.right - inset, y: r.top + r.height / 2 },
+        { pt: 'top', x: r.left + r.width / 2, y: r.top + inset },
+        { pt: 'bottom', x: r.left + r.width / 2, y: r.bottom - inset },
+      ].map(({ pt, x, y }) => {
+        const topEl = document.elementFromPoint(x, y);
+        const stack = document.elementsFromPoint(x, y);
+        return {
+          pt,
+          topHitsSelf: Boolean(topEl && el.contains(topEl)),
+          stackHitsSelfFirst: Boolean(stack[0] && el.contains(stack[0])),
+          topTag: topEl
+            ? `${topEl.tagName.toLowerCase()}:${topEl.textContent?.trim() ?? ''}`
+            : 'none',
+        };
+      });
+      return {
+        name,
+        width: r.width,
+        height: r.height,
+        truncated:
+          style.textOverflow === 'ellipsis' ||
+          style.overflowX === 'hidden' ||
+          el.scrollWidth > el.clientWidth + 1,
+        inViewport: r.left >= -1 && r.right <= window.innerWidth + 1,
+        points,
+      };
+    });
+    const mobileVisible =
+      header.querySelector<HTMLElement>('[data-mobile-open]')?.checkVisibility() ||
+      header.querySelector<HTMLElement>('[data-mobile-fallback] > summary')?.checkVisibility() ||
+      false;
+    return {
+      rootFontSize: getComputedStyle(document.documentElement).fontSize,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      overlaps,
+      leftClipped: left.scrollWidth > left.clientWidth,
+      brandWidth: brandRect.width,
+      brandHeight: brandRect.height,
+      brandInsideLeft:
+        brandRect.left >= leftRect.left - 1 &&
+        brandRect.right <= leftRect.right + 1 &&
+        brandRect.width >= 24 &&
+        brandRect.height >= 24,
+      imgInsideLeft:
+        imgRect.left >= leftRect.left - 1 &&
+        imgRect.right <= leftRect.right + 1 &&
+        imgRect.width > 0 &&
+        imgRect.height > 0,
+      ratioDiff: Math.abs(naturalRatio - renderedRatio),
+      minTarget,
+      visibleNavCount: [...header.querySelectorAll<HTMLElement>('.header-nav-item')].filter((el) =>
+        el.checkVisibility(),
+      ).length,
+      mainBelowHeader: mainRect.top >= headerRect.bottom - 1,
+      headerHeight: headerRect.height,
+      scrollPaddingTop: parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop),
+      controlHitChecks,
+      desktopMatches: matchMedia('(min-width: 52.5em)').matches,
+      navVisible: header.querySelector<HTMLElement>('.header-nav')!.checkVisibility(),
+      mobileVisible,
+    };
+  });
+}
+
+function assertBuiltHeaderMetrics(
+  label: string,
+  m: Awaited<ReturnType<typeof inspectBuiltHeader>>,
+  opts: {
+    fontSize: number;
+    expectDesktop: boolean;
+    checkMatchMedia?: boolean;
+    checkAllControls?: boolean;
+    checkTruncation?: boolean;
+    checkMainBelowHeader?: boolean;
+    checkScrollPadding?: boolean;
+    expectedDesktopNavCount?: number;
+  },
+) {
+  expect(m.rootFontSize, `${label} computed root fontSize`).toBe(`${opts.fontSize}px`);
+  expect(m.overflowX, `${label} horizontal overflow`).toBe(false);
+  expect(m.overlaps, `${label} header overlaps`).toBe(0);
+  expect(m.leftClipped, `${label} header-left clipped`).toBe(false);
+  expect(m.brandInsideLeft, `${label} .brand >= 24x24 inside header-left`).toBe(true);
+  expect(m.imgInsideLeft, `${label} logo inside header-left`).toBe(true);
+  expect(m.ratioDiff, `${label} logo aspect ratio`).toBeLessThan(0.2);
+  expect(m.minTarget, `${label} visible targets >= 24px`).toBeGreaterThanOrEqual(24);
+  if (opts.checkMatchMedia !== false) {
+    expect(m.desktopMatches, `${label} matchMedia parity`).toBe(opts.expectDesktop);
+  }
+  expect(m.navVisible, `${label} desktop nav visibility`).toBe(opts.expectDesktop);
+  expect(m.mobileVisible, `${label} mobile opener visibility`).toBe(!opts.expectDesktop);
+  if (opts.checkMainBelowHeader) {
+    expect(m.mainBelowHeader, `${label} main content below header`).toBe(true);
+  }
+  if (opts.checkScrollPadding) {
+    expect(m.scrollPaddingTop, `${label} scroll-padding-top clears header`).toBeGreaterThanOrEqual(
+      m.headerHeight,
+    );
+  }
+  if (opts.expectDesktop && opts.expectedDesktopNavCount !== undefined) {
+    expect(m.visibleNavCount, `${label} desktop nav count`).toBe(opts.expectedDesktopNavCount);
+  }
+  const controlsToCheck = opts.checkAllControls
+    ? m.controlHitChecks
+    : m.controlHitChecks.filter((ctrl) => ctrl.name === 'brand');
+  for (const ctrl of controlsToCheck) {
+    expect(ctrl.inViewport, `${label} ${ctrl.name} within viewport`).toBe(true);
+    if (opts.checkTruncation) {
+      expect(ctrl.truncated, `${label} ${ctrl.name} text not truncated`).toBe(false);
+    }
+    for (const pt of ctrl.points) {
+      expect(
+        pt.topHitsSelf,
+        `${label} ${ctrl.name} elementFromPoint(${pt.pt}) hit ${pt.topTag}`,
+      ).toBe(true);
+      expect(
+        pt.stackHitsSelfFirst,
+        `${label} ${ctrl.name} elementsFromPoint(${pt.pt}) hit ${pt.topTag}`,
+      ).toBe(true);
+    }
+  }
+}
+
+test('wide logo and long translated labels scale cleanly across 16px/24px/32px breakpoints with JS on and off', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated wide-logo header fixture runs once');
+  test.setTimeout(120_000);
+
+  const cdp = await context.newCDPSession(page);
+  const menuKey = 'fixture-solutions';
+  const externalLinks = Array.from({ length: 12 }, (_, index) => ({
+    key: `doc-${index + 1}`,
+    href: `https://docs.valveworks.example.invalid/spec-${index + 1}`,
+    external: true as const,
+  }));
+  const linkLabels = Object.fromEntries(
+    externalLinks.map((link, index) => [link.key, `Ficha Técnica ${index + 1}`]),
+  );
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-header-resize-fixture',
+      siteName: 'Continental Valve Works',
+      logo: {
+        filename: 'wide-logo.svg',
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="32" viewBox="0 0 240 32"><rect width="240" height="32" rx="4" fill="#123"/><text x="12" y="21" fill="#fff" font-family="sans-serif" font-size="14">Continental Valve Works</text></svg>\n',
+        width: 240,
+        height: 32,
+      },
+      menus: [
+        {
+          key: menuKey,
+          groups: [
+            {
+              key: 'overview',
+              links: [...externalLinks, { page: 'privacy' }, { page: 'terms' }],
+            },
+          ],
+        },
+      ],
+      mutateMessages(messages) {
+        messages.navigation.contactSales = 'Solicitar una cotización técnica';
+        const existingMenus =
+          messages.navigation.menus && typeof messages.navigation.menus === 'object'
+            ? messages.navigation.menus
+            : {};
+        messages.navigation.menus = {
+          ...existingMenus,
+          [menuKey]: {
+            label: 'Soluciones Industriales',
+            groups: { overview: 'Documentación Técnica' },
+            links: linkLabels,
+          },
+        };
+      },
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const t = fixtureSite.messages(locale);
+      const menu = fixtureSite.navMenus.find((m) => m.key === menuKey)!;
+      const menuLabel = fixtureSite.menuLabels(locale, menu).label;
+
+      const breakpointScenarios = [
+        { fontSize: 16, width: 320, height: 256, expectDesktop: false },
+        { fontSize: 16, width: 839, height: 800, expectDesktop: false },
+        { fontSize: 16, width: 840, height: 800, expectDesktop: true },
+        { fontSize: 16, width: 841, height: 800, expectDesktop: true },
+        { fontSize: 16, width: 1280, height: 800, expectDesktop: true },
+        { fontSize: 24, width: 1259, height: 800, expectDesktop: false },
+        { fontSize: 24, width: 1260, height: 800, expectDesktop: true },
+        { fontSize: 24, width: 1261, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1280, height: 800, expectDesktop: false },
+        { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
+        { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1681, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1920, height: 800, expectDesktop: true },
+      ];
+
+      for (const scenario of breakpointScenarios) {
+        const label = `JS-on ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+        await page.setViewportSize({ width: scenario.width, height: scenario.height });
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const m = await inspectBuiltHeader(page);
+        assertBuiltHeaderMetrics(label, m, {
+          fontSize: scenario.fontSize,
+          expectDesktop: scenario.expectDesktop,
+        });
+
+        // Real physical click on .brand without force: true (must not be intercepted by adjacent links).
+        await page.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(homeUrl);
+      }
+
+      // Verify the same breakpoint boundaries with JavaScript disabled.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        for (const scenario of breakpointScenarios.filter(
+          (s) =>
+            !(
+              s.width === 320 ||
+              (s.fontSize === 16 && s.width === 1280) ||
+              (s.fontSize === 32 && s.width === 1280)
+            ),
+        )) {
+          const label = `JS-off ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+          await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const m = await inspectBuiltHeader(noJsPage);
+          assertBuiltHeaderMetrics(label, m, {
+            fontSize: scenario.fontSize,
+            expectDesktop: scenario.expectDesktop,
+            checkMatchMedia: false,
+          });
+
+          await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(homeUrl);
+        }
+      } finally {
+        await noJsContext.close();
+      }
+
+      // Breakpoint transition parity: open desktop submenu -> resize below 52.5em -> closes and moves focus to mobile opener.
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+
+      const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+      const submenuTrigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+      await expect(nav.getByRole('button', { name: menuLabel, exact: true })).toBeVisible();
+      const submenuPanel = page.locator(`#${await submenuTrigger.getAttribute('aria-controls')}`);
+      const mobileOpener = page.getByRole('button', {
+        name: t.accessibility.openMenu,
+        exact: true,
+      });
+
+      await submenuTrigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'true');
+
+      await page.setViewportSize({ width: 800, height: 800 });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // Resizing back to desktop keeps the submenu closed.
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+
+      // Font-size increase to 200% (32px) at 1280x800 crosses 52.5em and closes an open desktop submenu.
+      await submenuTrigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // At 32px desktop (1680x800), keyboard submenu open/Escape and 1680 -> 1679 transition work cleanly.
+      await page.setViewportSize({ width: 1680, height: 800 });
+      await expect(submenuTrigger).toBeVisible();
+      await submenuTrigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toBeFocused();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await page.setViewportSize({ width: 1679, height: 800 });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // Restore 16px for language menu & mobile drawer transitions.
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+      await page.setViewportSize({ width: 1280, height: 800 });
+
+      if (fixtureSite.locales.length > 1) {
+        const langMenu = page.locator('[data-language-menu]');
+        const langSummary = langMenu.locator('summary');
+        await langSummary.focus();
+        await page.keyboard.press('ArrowDown');
+        await expect(langMenu).toHaveAttribute('open', '');
+
+        await page.setViewportSize({ width: 800, height: 800 });
+        await expect(langMenu).not.toHaveAttribute('open', '');
+        await expect(mobileOpener).toBeVisible();
+        await expect(mobileOpener).toBeFocused();
+
+        // Resizing back to desktop keeps the language menu closed.
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await expect(langMenu).not.toHaveAttribute('open', '');
+      }
+
+      // Open mobile drawer -> resize above 52.5em -> closes drawer and returns focus to desktop header.
+      await page.setViewportSize({ width: 800, height: 800 });
+      await mobileOpener.focus();
+      await page.keyboard.press('Enter');
+      const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+      await expect(drawer).toBeVisible();
+      await expect(mobileOpener).toHaveAttribute('aria-expanded', 'true');
+
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect(drawer).toBeHidden();
+      await expect(page.locator('[data-mobile-open]')).toHaveAttribute('aria-expanded', 'false');
+      const focusedInDesktopHeader = await page.evaluate(() => {
+        const active = document.activeElement as HTMLElement | null;
+        return Boolean(active && active.closest('[data-site-header]') && active.checkVisibility());
+      });
+      expect(focusedInDesktopHeader, 'focus returns to visible desktop header control').toBe(true);
+    },
+  );
+});
+
+test('short 48x32 logo with long translated menu and CTA fits cleanly at 839/840/1280 @ 16px with JS on and off', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'derived',
+    'isolated short-logo long-menu header fixture runs once',
+  );
+  test.setTimeout(120_000);
+
+  const cdp = await context.newCDPSession(page);
+  const menuKey = 'fixture-industrial-systems';
+  const externalLinks = Array.from({ length: 12 }, (_, index) => ({
+    key: `spec-${index + 1}`,
+    href: `https://docs.valveworks.example.invalid/system-${index + 1}`,
+    external: true as const,
+  }));
+  const linkLabels = Object.fromEntries(
+    externalLinks.map((link, index) => [link.key, `Especificación Técnica ${index + 1}`]),
+  );
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-short-logo-long-menu-fixture',
+      siteName: 'Continental Valve Works',
+      logo: {
+        filename: 'short-logo.svg',
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32" viewBox="0 0 48 32"><rect width="48" height="32" rx="4" fill="#123"/><text x="8" y="21" fill="#fff" font-family="sans-serif" font-size="14">CVW</text></svg>\n',
+        width: 48,
+        height: 32,
+      },
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
+      menus: [
+        {
+          key: menuKey,
+          groups: [
+            {
+              key: 'overview',
+              links: [...externalLinks, { page: 'privacy' }, { page: 'terms' }],
+            },
+          ],
+        },
+      ],
+      mutateMessages(messages) {
+        messages.navigation.home = 'Inicio';
+        messages.navigation.contactSales = 'Solicitar una cotización técnica';
+        const existingMenus =
+          messages.navigation.menus && typeof messages.navigation.menus === 'object'
+            ? messages.navigation.menus
+            : {};
+        messages.navigation.menus = {
+          ...existingMenus,
+          [menuKey]: {
+            label: 'Equipos y sistemas para instalaciones industriales',
+            groups: { overview: 'Documentación Técnica' },
+            links: linkLabels,
+          },
+        };
+      },
+    },
+    async ({ fixtureSite, homeUrl }) => {
+      const inspectOpenPanel = (targetPage: Page) =>
+        targetPage.evaluate((key) => {
+          const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const firstLink = panel.querySelector<HTMLAnchorElement>('a')!;
+          const headerRect = header.getBoundingClientRect();
+          const panelRect = panel.getBoundingClientRect();
+          const linkRect = firstLink.getBoundingClientRect();
+          const topEl = document.elementFromPoint(
+            linkRect.left + linkRect.width / 2,
+            linkRect.top + linkRect.height / 2,
+          );
+          return {
+            visible: panel.checkVisibility(),
+            panelBelowHeader: panelRect.top >= headerRect.bottom - 1,
+            panelInViewport: panelRect.bottom <= window.innerHeight + 1,
+            firstLinkHit: Boolean(topEl && firstLink.contains(topEl)),
+          };
+        }, menuKey);
+
+      const scenarios = [
+        { width: 839, height: 800, expectDesktop: false, expectSingleRow: true },
+        { width: 840, height: 800, expectDesktop: true, expectSingleRow: false },
+        { width: 1280, height: 800, expectDesktop: true, expectSingleRow: true },
+      ];
+      const homeUrlPattern = new RegExp(`^${homeUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?$`);
+
+      for (const scenario of scenarios) {
+        const label = `JS-on short-logo ${scenario.width}x${scenario.height} @16px`;
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+        await page.setViewportSize({ width: scenario.width, height: scenario.height });
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const m = await inspectBuiltHeader(page);
+        assertBuiltHeaderMetrics(label, m, {
+          fontSize: 16,
+          expectDesktop: scenario.expectDesktop,
+          checkAllControls: true,
+          checkTruncation: true,
+          checkMainBelowHeader: true,
+          checkScrollPadding: true,
+        });
+        if (scenario.expectSingleRow) {
+          expect(m.headerHeight, `${label} preserves single-row 4rem header`).toBeLessThanOrEqual(
+            66,
+          );
+        }
+
+        // Real click on .brand without force: true.
+        await page.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(homeUrlPattern);
+
+        if (scenario.expectDesktop) {
+          // Real click on long submenu trigger -> panel opens cleanly below header without obscuring it.
+          const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+          await trigger.click({ timeout: 5_000 });
+          await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+          const panelMetrics = await inspectOpenPanel(page);
+          expect(panelMetrics.visible, `${label} submenu panel visible`).toBe(true);
+          expect(panelMetrics.panelBelowHeader, `${label} submenu panel below header`).toBe(true);
+          expect(panelMetrics.panelInViewport, `${label} submenu panel fits viewport`).toBe(true);
+          expect(panelMetrics.firstLinkHit, `${label} submenu first link not obscured`).toBe(true);
+          await page.keyboard.press('Escape');
+          await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+        }
+      }
+
+      // JS-off verification at 839/840/1280 @ 16px, including no-JS focus-within submenu panel.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        for (const scenario of scenarios) {
+          const label = `JS-off short-logo ${scenario.width}x${scenario.height} @16px`;
+          await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const m = await inspectBuiltHeader(noJsPage);
+          assertBuiltHeaderMetrics(label, m, {
+            fontSize: 16,
+            expectDesktop: scenario.expectDesktop,
+            checkAllControls: true,
+            checkTruncation: true,
+            checkMainBelowHeader: true,
+          });
+          if (scenario.expectSingleRow) {
+            expect(m.headerHeight, `${label} preserves single-row 4rem header`).toBeLessThanOrEqual(
+              66,
+            );
+          }
+
+          await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(homeUrlPattern);
+
+          if (scenario.expectDesktop) {
+            // Focus the trigger to open the CSS :focus-within no-JS submenu panel.
+            const trigger = noJsPage.locator(`[data-nav-trigger="${menuKey}"]`);
+            await trigger.focus();
+            const panelMetrics = await inspectOpenPanel(noJsPage);
+            expect(panelMetrics.visible, `${label} no-JS submenu panel visible`).toBe(true);
+            expect(panelMetrics.panelBelowHeader, `${label} no-JS submenu panel below header`).toBe(
+              true,
+            );
+            expect(
+              panelMetrics.firstLinkHit,
+              `${label} no-JS submenu first link not obscured`,
+            ).toBe(true);
+          }
+        }
+      } finally {
+        await noJsContext.close();
+      }
+    },
+  );
+});
+
+test('single-locale 4 long nav items, CTA, and logo fit cleanly at 1680/1920 @ 32px and 840/1280 @ 16px with JS on and off', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated long-nav header fixture runs once');
+  test.setTimeout(120_000);
+
+  const cdp = await context.newCDPSession(page);
+  const solutionsKey = 'fixture-solutions';
+  const casesKey = 'fixture-cases';
+  const menuKey = 'fixture-specs';
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-long-nav-header-fixture',
+      siteName: 'Apex Fenestration',
+      singleLocale: true,
+      logo: {
+        filename: 'long-nav-logo.svg',
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" rx="6" fill="#123"/><text x="12" y="26" fill="#fff" font-family="sans-serif" font-size="16">Apex Fenestration</text></svg>\n',
+        width: 160,
+        height: 40,
+      },
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        {
+          key: solutionsKey,
+          path: `/${solutionsKey}`,
+          kind: 'content',
+          nav: 'main',
+          sitemap: true,
+        },
+        {
+          key: casesKey,
+          path: `/${casesKey}`,
+          kind: 'content',
+          nav: 'main',
+          sitemap: true,
+        },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
+      menus: [
+        {
+          key: menuKey,
+          groups: [
+            {
+              key: 'specs',
+              links: [
+                { page: 'privacy' },
+                { page: 'terms' },
+                {
+                  key: 'spec-sheet',
+                  href: 'https://docs.apex-fenestration.example.invalid/specs',
+                  external: true as const,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      extraContentPages: [
+        [solutionsKey, '工程门窗解决方案'],
+        [casesKey, '全球工程案例展示'],
+      ],
+      mutateMessages(messages) {
+        messages.navigation.home = '首页';
+        messages.navigation.contactSales = '获取定制工程报价';
+        messages.navigation.menus = {
+          [menuKey]: {
+            label: '产品规格技术资料',
+            groups: { specs: '技术文档' },
+            links: { 'spec-sheet': '产品技术手册' },
+          },
+        };
+      },
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const t = fixtureSite.messages(locale);
+      const scenarios = [
+        { fontSize: 16, width: 840, height: 800, expectDesktop: true },
+        { fontSize: 16, width: 1280, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
+        { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1920, height: 800, expectDesktop: true },
+      ];
+      const contactUrl = new URL(fixtureSite.pathFor(locale, 'contact'), homeUrl).toString();
+
+      for (const scenario of scenarios) {
+        const label = `JS-on ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+        await page.setViewportSize({ width: scenario.width, height: scenario.height });
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const m = await inspectBuiltHeader(page);
+        assertBuiltHeaderMetrics(label, m, {
+          fontSize: scenario.fontSize,
+          expectDesktop: scenario.expectDesktop,
+          checkAllControls: true,
+          expectedDesktopNavCount: 4,
+        });
+
+        // Real Playwright clicks without force: true on brand, submenu trigger, and CTA.
+        await page.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(homeUrl);
+        if (scenario.expectDesktop) {
+          const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+          const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+          await trigger.click({ timeout: 5_000 });
+          await expect(panel).toBeVisible();
+          await page.keyboard.press('Escape');
+          await expect(panel).toBeHidden();
+          await expect(trigger).toBeFocused();
+        }
+        await page.locator('.site-header .header-cta').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(contactUrl);
+      }
+
+      // Keyboard reachability across header controls & 1680 -> 1679 @ 32px transition parity.
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+      await page.setViewportSize({ width: 1680, height: 800 });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+      await page.locator('.site-header .brand').focus();
+      const tabbedLabels: string[] = [];
+      for (let step = 0; step < 5; step++) {
+        await page.keyboard.press('Tab');
+        tabbedLabels.push(
+          await page.evaluate(() => document.activeElement?.textContent?.trim() ?? ''),
+        );
+      }
+      expect(
+        tabbedLabels,
+        'keyboard Tab reaches all 4 nav items and CTA at 1680x800 @ 32px',
+      ).toEqual([
+        '首页',
+        '工程门窗解决方案',
+        '全球工程案例展示',
+        '产品规格技术资料',
+        '获取定制工程报价',
+      ]);
+      const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+      const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+      const mobileOpener = page.getByRole('button', {
+        name: t.accessibility.openMenu,
+        exact: true,
+      });
+      await trigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(panel).toBeVisible();
+      await page.setViewportSize({ width: 1679, height: 800 });
+      await expect(panel).toBeHidden();
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // Verify JS-off parity and real hit targets across 16px & 32px desktop re-entry.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        for (const scenario of scenarios) {
+          const label = `JS-off ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+          await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const m = await inspectBuiltHeader(noJsPage);
+          assertBuiltHeaderMetrics(label, m, {
+            fontSize: scenario.fontSize,
+            expectDesktop: scenario.expectDesktop,
+            checkAllControls: true,
+            expectedDesktopNavCount: 4,
+          });
+
+          await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(homeUrl);
+          await noJsPage.locator('.site-header .header-cta').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(contactUrl);
+        }
+      } finally {
+        await noJsContext.close();
+      }
+    },
+  );
+});
+
+test('multiline wrapped header long submenu stays scrollable and clickable to its last item at 840x530 with JS off and JS on', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'derived',
+    'isolated multiline wrapped header long-submenu fixture runs once',
+  );
+  test.setTimeout(120_000);
+
+  const longMenuKey = 'fixture-product-catalog';
+  const externalLinks = Array.from({ length: 15 }, (_, index) => ({
+    key: `series-${index + 1}`,
+    href: `https://catalog.example.invalid/series-${index + 1}`,
+    external: true as const,
+  }));
+  const siblingCategories = [
+    { key: 'fixture-cat-2', label: 'Industrial Control Valve Systems' },
+    { key: 'fixture-cat-3', label: 'Process Flow Metering Equipment' },
+    { key: 'fixture-cat-4', label: 'High-Pressure Regulator Units' },
+    { key: 'fixture-cat-5', label: 'Thermal Sensor Array Modules' },
+    { key: 'fixture-cat-6', label: 'Plant Safety Relief Assemblies' },
+    { key: 'fixture-cat-7', label: 'Electric Actuator Drive Series' },
+    { key: 'fixture-cat-8', label: 'Global Field Service Programs' },
+  ];
+  const linkLabels = Object.fromEntries(
+    externalLinks.map((link, index) => [link.key, `Product Line ${index + 1}`]),
+  );
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-multiline-long-submenu-fixture',
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
+      menus: [
+        {
+          key: longMenuKey,
+          groups: [
+            {
+              key: 'catalog',
+              links: [...externalLinks, { page: 'terms' }],
+            },
+          ],
+        },
+        ...siblingCategories.map((cat) => ({
+          key: cat.key,
+          groups: [{ key: 'overview', links: [{ page: 'privacy' }] }],
+        })),
+      ],
+      mutateMessages(messages) {
+        messages.navigation.home = 'Home';
+        const existingMenus =
+          messages.navigation.menus && typeof messages.navigation.menus === 'object'
+            ? messages.navigation.menus
+            : {};
+        const addedMenus: Record<string, unknown> = {
+          [longMenuKey]: {
+            label: 'Industrial Product Systems',
+            groups: { catalog: 'System Catalog' },
+            links: linkLabels,
+          },
+        };
+        for (const cat of siblingCategories) {
+          addedMenus[cat.key] = {
+            label: cat.label,
+            groups: { overview: cat.label },
+          };
+        }
+        messages.navigation.menus = { ...existingMenus, ...addedMenus };
+      },
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const termsUrl = new URL(fixtureSite.pathFor(locale, 'terms'), homeUrl).toString();
+      const termsUrlPattern = new RegExp(`^${termsUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?$`);
+      const checkLastLinkHit = (targetPage: Page) =>
+        targetPage.evaluate((key) => {
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const links = [...panel.querySelectorAll<HTMLAnchorElement>('.nav-sub-link')];
+          const last = links.at(-1)!;
+          const rect = last.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const inViewport =
+            rect.width > 0 &&
+            rect.height > 0 &&
+            rect.top >= 0 &&
+            rect.bottom <= window.innerHeight &&
+            rect.left >= 0 &&
+            rect.right <= window.innerWidth;
+          const topEl = inViewport ? document.elementFromPoint(cx, cy) : null;
+          const stackFirst = inViewport ? document.elementsFromPoint(cx, cy)[0] : null;
+          return {
+            inViewport,
+            top: Math.round(rect.top),
+            bottom: Math.round(rect.bottom),
+            viewportHeight: window.innerHeight,
+            topHitsSelf: Boolean(topEl && (topEl === last || last.contains(topEl))),
+            stackHitsSelfFirst: Boolean(
+              stackFirst && (stackFirst === last || last.contains(stackFirst)),
+            ),
+          };
+        }, longMenuKey);
+
+      // 1. JS-off at 840x530 @ 16px: wrapped multi-row header + 16-item dropdown must reach and click last link.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+        await noJsPage.setViewportSize({ width: 840, height: 530 });
+        await noJsPage.goto(homeUrl);
+
+        const trigger = noJsPage.locator(`[data-nav-trigger="${longMenuKey}"]`);
+        await trigger.focus();
+
+        const headerAndPanel = await noJsPage.evaluate((key) => {
+          const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const hRect = header.getBoundingClientRect();
+          const pRect = panel.getBoundingClientRect();
+          return {
+            headerHeight: Math.round(hRect.height),
+            panelVisible: panel.checkVisibility(),
+            panelBelowHeader: pRect.top >= hRect.bottom - 1,
+          };
+        }, longMenuKey);
+        expect(
+          headerAndPanel.headerHeight,
+          'JS-off 840x530 header wraps to multiple rows (>= 130px)',
+        ).toBeGreaterThanOrEqual(130);
+        expect(headerAndPanel.panelVisible, 'JS-off submenu panel visible on focus-within').toBe(
+          true,
+        );
+        expect(headerAndPanel.panelBelowHeader, 'JS-off submenu panel starts below header').toBe(
+          true,
+        );
+
+        // Tab sequentially from the trigger to the 16th (last) submenu link without manual scroll helpers.
+        for (let step = 0; step < 16; step += 1) {
+          await noJsPage.keyboard.press('Tab');
+        }
+        const noJsLastLink = noJsPage
+          .locator(`#header-nav-panel-${longMenuKey} .nav-sub-link`)
+          .last();
+        await expect(
+          noJsLastLink,
+          'JS-off Tab navigation reaches the last submenu link',
+        ).toBeFocused();
+
+        const noJsTabHit = await checkLastLinkHit(noJsPage);
+        expect(
+          noJsTabHit.inViewport,
+          `JS-off Tab-focused last link in viewport (top=${noJsTabHit.top}, bottom=${noJsTabHit.bottom}, vh=${noJsTabHit.viewportHeight})`,
+        ).toBe(true);
+        expect(
+          noJsTabHit.topHitsSelf,
+          'JS-off Tab-focused last link elementFromPoint hits link',
+        ).toBe(true);
+        expect(
+          noJsTabHit.stackHitsSelfFirst,
+          'JS-off Tab-focused last link elementsFromPoint hits link first',
+        ).toBe(true);
+
+        // Also verify scrolling from the top down to the end of the submenu keeps the last link hit-testable and clickable.
+        await noJsPage.evaluate(() => window.scrollTo(0, 0));
+        await trigger.focus();
+        await noJsPage.evaluate((key) => {
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const inner = panel.querySelector<HTMLElement>('.nav-panel-inner')!;
+          inner.scrollTop = inner.scrollHeight;
+          const panelBottomDoc = panel.getBoundingClientRect().bottom + window.scrollY;
+          window.scrollTo(0, Math.max(0, panelBottomDoc - window.innerHeight + 16));
+        }, longMenuKey);
+        const noJsScrollHit = await checkLastLinkHit(noJsPage);
+        expect(
+          noJsScrollHit.inViewport,
+          `JS-off scrolled last link in viewport (top=${noJsScrollHit.top}, bottom=${noJsScrollHit.bottom}, vh=${noJsScrollHit.viewportHeight})`,
+        ).toBe(true);
+        expect(
+          noJsScrollHit.topHitsSelf,
+          'JS-off scrolled last link elementFromPoint hits link',
+        ).toBe(true);
+        expect(
+          noJsScrollHit.stackHitsSelfFirst,
+          'JS-off scrolled last link elementsFromPoint hits link first',
+        ).toBe(true);
+
+        await noJsLastLink.click({ timeout: 5_000 });
+        await expect(noJsPage).toHaveURL(termsUrlPattern);
+      } finally {
+        await noJsContext.close();
+      }
+
+      // 2. JS-on at 840x530 @ 16px: sticky header + dynamic --header-offset keeps panel scrollable within viewport.
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+      await page.setViewportSize({ width: 840, height: 530 });
+      await page.goto(homeUrl);
+
+      const jsTrigger = page.locator(`[data-nav-trigger="${longMenuKey}"]`);
+      await jsTrigger.click();
+
+      const jsMetrics = await page.evaluate((key) => {
+        const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+        const panel = document.getElementById(`header-nav-panel-${key}`)!;
+        const inner = panel.querySelector<HTMLElement>('.nav-panel-inner')!;
+        const hRect = header.getBoundingClientRect();
+        const pRect = panel.getBoundingClientRect();
+        return {
+          headerPosition: getComputedStyle(header).position,
+          headerHeight: Math.round(hRect.height),
+          headerOffset: parseFloat(
+            getComputedStyle(document.documentElement).getPropertyValue('--header-offset'),
+          ),
+          panelBottom: Math.round(pRect.bottom),
+          scrollHeight: inner.scrollHeight,
+          clientHeight: inner.clientHeight,
+        };
+      }, longMenuKey);
+      expect(jsMetrics.headerPosition, 'JS-on header remains sticky').toBe('sticky');
+      expect(
+        jsMetrics.headerHeight,
+        'JS-on 840x530 header wraps to multiple rows',
+      ).toBeGreaterThanOrEqual(130);
+      expect(
+        jsMetrics.headerOffset,
+        'JS-on --header-offset tracks wrapped header height',
+      ).toBeGreaterThanOrEqual(jsMetrics.headerHeight - 1);
+      expect(
+        jsMetrics.panelBottom,
+        'JS-on panel bottom fits within 530px viewport',
+      ).toBeLessThanOrEqual(531);
+      expect(jsMetrics.scrollHeight, 'JS-on panel scrolls internally').toBeGreaterThan(
+        jsMetrics.clientHeight,
+      );
+
+      await page.evaluate((key) => {
+        const inner = document.querySelector<HTMLElement>(
+          `#header-nav-panel-${key} .nav-panel-inner`,
+        )!;
+        inner.scrollTop = inner.scrollHeight;
+      }, longMenuKey);
+      const jsHit = await checkLastLinkHit(page);
+      expect(jsHit.inViewport, 'JS-on last link in viewport after scroll').toBe(true);
+      expect(jsHit.topHitsSelf, 'JS-on last link elementFromPoint hits link').toBe(true);
+      expect(jsHit.stackHitsSelfFirst, 'JS-on last link elementsFromPoint hits link first').toBe(
+        true,
+      );
+
+      await page.locator(`#header-nav-panel-${longMenuKey} .nav-sub-link`).last().click({
+        timeout: 5_000,
+      });
+      await expect(page).toHaveURL(termsUrlPattern);
+    },
+  );
 });
 
 test('in-form direct-email fallback renders only when needed across desktop, mobile, Turnstile failure, and no-JS', async ({
@@ -6230,6 +8607,7 @@ test('pending submission drops redundant submit-helper while keeping single live
   await expect(page.locator('[data-inquiry-form]')).toHaveAttribute('aria-busy', 'true');
   await expect(page.getByRole('button', { name: f.submitting, exact: true })).toBeDisabled();
   await expect(page.locator('[data-form-status]')).toHaveText(f.submitting);
+  await expect(page.locator('[data-submit]')).not.toHaveAttribute('aria-describedby');
   await expect(page.locator('[data-submit-helper]')).toBeHidden();
   await expect(page.locator('[data-submit-helper]')).toHaveText('');
 
@@ -6547,6 +8925,8 @@ test('draft discard preserves pre-populated/edited fields, errors, hidden inputs
       else await expect(notice).toHaveCount(0);
 
       await page.evaluate(() => {
+        const email = document.getElementById('email') as HTMLInputElement;
+        email.value = 'invalid-email';
         const website = document.getElementById('website') as HTMLInputElement;
         website.value = 'hp-after-edit';
         const slot = document.querySelector('[data-turnstile]')!;
@@ -6782,6 +9162,20 @@ test('post-restore SecurityError on removeItem keeps draft notice retryable unti
       }
 
       await expect(notice).toBeVisible();
+      await expect(discard).not.toHaveAttribute('aria-describedby');
+      await expect(draftError).toHaveText('');
+      expect(
+        await draftError.evaluate((el) => {
+          const style = getComputedStyle(el);
+          return {
+            hidden: (el as HTMLElement).hidden,
+            display: style.display,
+            marginTop: style.marginTop,
+            height: el.getBoundingClientRect().height,
+          };
+        }),
+        `${locale} collapsed empty draft-error`,
+      ).toEqual({ hidden: false, display: 'block', marginTop: '0px', height: 0 });
 
       // Only after restoring, fail removeItem('inquiry-draft') with SecurityError.
       await page.evaluate(() => {
@@ -7588,4 +9982,309 @@ test('long submenus scroll within the viewport on desktop and no-JS mobile witho
       await page.emulateMedia({ media: 'screen' });
     },
   );
+});
+
+test('inquiry form does not flag untouched empty fields on blur, validates interacted/autofilled/submitted/rejected values, and resets cleanly', async ({
+  page,
+  site,
+}) => {
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    const fullNameError = page.locator('#fullName-error');
+    const emailError = page.locator('#email-error');
+    const messageError = page.locator('#message-error');
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const status = page.locator('[data-form-status]');
+
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+
+    // 1. Real keyboard Tab through untouched empty required fields produces zero fresh errors.
+    await fullName.focus();
+    await page.keyboard.press('Tab');
+    await expect(email).toBeFocused();
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+    await expect(fullNameError).toHaveText('');
+
+    await page.keyboard.press('Tab');
+    await expect(message).toBeFocused();
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeHidden();
+    await expect(emailError).toHaveText('');
+
+    await page.keyboard.press('Tab');
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(message).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+    await expect(emailError).toBeHidden();
+    await expect(messageError).toBeHidden();
+
+    // 2. Autofill-like non-empty programmatic change (without input/change) validates on blur.
+    await email.evaluate((el: HTMLInputElement) => {
+      el.value = 'autofill-invalid';
+    });
+    await email.focus();
+    await page.keyboard.press('Tab');
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.invalid);
+
+    // Correcting the error clears it immediately.
+    await email.fill('autofill.valid@example.test');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeHidden();
+
+    // 3. Edit-to-empty after interaction + blur validates immediately.
+    await email.clear();
+    await email.press('Tab');
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.required);
+
+    // Malformed edit (whitespace-only) + blur validates immediately, and valid edit clears it.
+    await fullName.fill('   ');
+    await fullName.press('Tab');
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+
+    await fullName.fill('Recovered Buyer');
+    await email.fill('recovered.local@example.test');
+    await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeHidden();
+    await expect(emailError).toBeHidden();
+
+    // 4. Invalid local submission validates all fields and focuses the first invalid control.
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+    await submit.click();
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await expect(email).toHaveAttribute('aria-invalid', 'true');
+    await expect(fullNameError).toBeVisible();
+    await expect(fullNameError).toHaveText(f.errors.fullName.required);
+    await expect(emailError).toBeVisible();
+    await expect(emailError).toHaveText(f.errors.email.required);
+    await expect(fullName).toBeFocused();
+    await expect(status).toContainText(f.errors.fieldSummary);
+
+    // 5. Server-rejected value keeps error on unedited blur, clears on edit, succeeds on re-submit,
+    // and resetting after success restores clean untouched blur behavior.
+    let posts = 0;
+    const actionRoute = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      posts += 1;
+      if (posts === 1) {
+        const payload = route.request().postDataJSON() as Record<string, unknown>;
+        await route.continue({
+          postData: JSON.stringify({ ...payload, email: '+rejected@example.test' }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route('**/_actions/inquiry', actionRoute);
+    try {
+      await fullName.fill('Lifecycle Buyer');
+      await email.fill('first.attempt@example.test');
+      await submit.click();
+      await expect(email).toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeVisible();
+      await expect(emailError).toHaveText(f.errors.email.invalid);
+      await expect(email).toBeFocused();
+
+      // Unedited blur keeps the server-rejected error.
+      await email.press('Tab');
+      await expect(email).toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeVisible();
+      await expect(emailError).toHaveText(f.errors.email.invalid);
+
+      // Valid edit clears error; manual re-submit succeeds and resets the form.
+      await email.fill('second.attempt@example.test');
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+      await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+      await submit.click();
+      await expect(status).toContainText('INQ-');
+      await expect(fullName).toHaveValue('');
+      await expect(email).toHaveValue('');
+      expect(posts).toBe(2);
+
+      // After reset, tabbing through untouched empty fields must not trigger errors.
+      await fullName.focus();
+      await page.keyboard.press('Tab');
+      await expect(email).toBeFocused();
+      await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(fullNameError).toBeHidden();
+      await page.keyboard.press('Tab');
+      await expect(message).toBeFocused();
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+    } finally {
+      await page.unroute('**/_actions/inquiry', actionRoute);
+    }
+
+    // 6. Full draft discard clears interactedFields and resets submitAttempted.
+    if (f.draft) {
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Restored Draft Buyer',
+            email: 'bad-draft-email',
+            message: '',
+          }),
+        );
+      });
+      await page.reload();
+      await submit.click();
+      await expect(email).toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeVisible();
+
+      await page.locator('[data-draft-discard]').click();
+      await expect(fullName).toHaveValue('');
+      await expect(email).toHaveValue('');
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+      await expect(fullName).toBeFocused();
+
+      await page.keyboard.press('Tab');
+      await expect(email).toBeFocused();
+      await expect(fullName).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(fullNameError).toBeHidden();
+      await page.keyboard.press('Tab');
+      await expect(message).toBeFocused();
+      await expect(email).not.toHaveAttribute('aria-invalid', 'true');
+      await expect(emailError).toBeHidden();
+    }
+  }
+});
+
+test('inquiry form marks required fields visibly and programmatically with JS on and JS off', async ({
+  page,
+  browser,
+  site,
+  baseURL,
+}) => {
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const url = contactPath(site, locale);
+
+    // JS on: light, dark, and forced-colors modes.
+    await page.goto(url);
+    await dismissConsent(page, site);
+
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+    const email = page.getByLabel(f.email, { exact: true });
+    const message = page.getByLabel(messageLabel(site, locale), { exact: true });
+    await expect(fullName).toHaveAttribute('id', 'fullName');
+    await expect(email).toHaveAttribute('id', 'email');
+    await expect(page.getByRole('textbox', { name: f.fullName, exact: true })).toHaveAttribute(
+      'id',
+      'fullName',
+    );
+    await expect(page.getByRole('textbox', { name: f.email, exact: true })).toHaveAttribute(
+      'id',
+      'email',
+    );
+    await expect(fullName).toHaveAttribute('required', '');
+    await expect(email).toHaveAttribute('required', '');
+    await expect(message).not.toHaveAttribute('required', '');
+
+    const markers = [
+      page.locator('.field:has(#fullName) .required-marker'),
+      page.locator('.field:has(#email) .required-marker'),
+    ];
+    for (const marker of markers) {
+      await expect(marker).toBeVisible();
+      await expect(marker).toHaveText('*');
+      await expect(marker).toHaveAttribute('aria-hidden', 'true');
+    }
+    await expect(page.locator('.field:has(#message) .required-marker')).toHaveCount(0);
+
+    // Verify required marker text-to-background contrast in light and dark themes
+    // (valid derived themes may reuse a single color that meets contrast on both surfaces).
+    const measureMarkerColors = (marker: ReturnType<Page['locator']>) =>
+      marker.evaluate((el) => {
+        const blend = (fg: number[], bg: number[]) => {
+          const alpha = fg[3]! / 255;
+          return [
+            fg[0]! * alpha + bg[0]! * (1 - alpha),
+            fg[1]! * alpha + bg[1]! * (1 - alpha),
+            fg[2]! * alpha + bg[2]! * (1 - alpha),
+            255,
+          ];
+        };
+        const layers: number[][] = [];
+        for (let node: Element | null = el; node; node = node.parentElement) {
+          const bg = window.rgba(getComputedStyle(node).backgroundColor);
+          if (bg[3]! > 0) {
+            layers.push(bg);
+            if (bg[3] === 255) break;
+          }
+        }
+        let surface = [255, 255, 255, 255];
+        for (let i = layers.length - 1; i >= 0; i -= 1) {
+          surface = blend(layers[i]!, surface);
+        }
+        const style = getComputedStyle(el);
+        const rawFg = window.rgba(style.color);
+        const effectiveFgAlpha = rawFg[3]! * Number(style.opacity);
+        const fg = blend([rawFg[0]!, rawFg[1]!, rawFg[2]!, effectiveFgAlpha], surface);
+        return { alpha: effectiveFgAlpha, fg, bg: surface };
+      });
+
+    for (const theme of ['light', 'dark'] as const) {
+      await themeButton(page, site, locale, theme).click();
+      await settled(page);
+      for (const marker of markers) {
+        const metrics = await measureMarkerColors(marker);
+        expect(metrics.alpha, `${locale} ${theme} marker alpha`).toBeGreaterThan(0);
+        expect(
+          contrastRatio(metrics.fg, metrics.bg),
+          `${locale} ${theme} marker contrast`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
+    await page.emulateMedia({ forcedColors: 'active' });
+    for (const marker of markers) {
+      const forcedColor = await marker.evaluate((el) => getComputedStyle(el).color);
+      expect(forcedColor).not.toBe('rgba(0, 0, 0, 0)');
+    }
+    await page.emulateMedia({ forcedColors: 'none' });
+
+    // JS off: required controls stay visibly and programmatically marked, and <noscript> stays intact.
+    const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const noJsPage = await noJsContext.newPage();
+      await noJsPage.goto(new URL(url, baseURL).toString());
+      await expect(noJsPage.locator('.fallback')).toBeVisible();
+      await expect(noJsPage.locator('.fallback')).toContainText(f.noJsExplanation);
+
+      const noJsFullName = noJsPage.getByLabel(f.fullName, { exact: true });
+      const noJsEmail = noJsPage.getByLabel(f.email, { exact: true });
+      await expect(noJsFullName).toHaveAttribute('required', '');
+      await expect(noJsEmail).toHaveAttribute('required', '');
+
+      for (const fieldId of ['fullName', 'email']) {
+        const marker = noJsPage.locator(`.field:has(#${fieldId}) .required-marker`);
+        await expect(marker).toBeVisible();
+        await expect(marker).toHaveText('*');
+        await expect(marker).toHaveAttribute('aria-hidden', 'true');
+      }
+    } finally {
+      await noJsContext.close();
+    }
+  }
 });

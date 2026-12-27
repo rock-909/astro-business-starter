@@ -5,6 +5,7 @@ import { inflateSync } from 'node:zlib';
 import { experimental_AstroContainer as AstroContainer } from 'astro/container';
 import { getViteConfig } from 'astro/config';
 import { createServer } from 'vite';
+import { contrastRatio, installColorProbe } from './color-contrast';
 import { test, expect, type Page, type Site } from './site-test';
 
 type Locale = Site['locales'][number];
@@ -87,13 +88,15 @@ const renderedIsolatedContactCache = new Map<string, Promise<Map<Locale, string>
 
 async function renderIsolatedContactMains(
   siteRoot: string,
+  siteOrigin: string,
   locales: readonly Locale[],
   contactPageKey: PageKey,
   mutateSiteData: (data: Record<string, unknown>) => void,
   cacheSuffix: string,
+  prependContactMarkdown?: (locale: Locale) => string,
 ): Promise<Map<Locale, string>> {
   const absoluteRoot = resolve(siteRoot);
-  const cacheKey = `${absoluteRoot}::${locales.join(',')}::${contactPageKey}::${cacheSuffix}`;
+  const cacheKey = `${absoluteRoot}::${siteOrigin}::${locales.join(',')}::${contactPageKey}::${cacheSuffix}`;
   const cached = renderedIsolatedContactCache.get(cacheKey);
   if (cached) return cached;
 
@@ -113,11 +116,29 @@ async function renderIsolatedContactMains(
       mutateSiteData(siteData);
       writeFileSync(siteDataPath, JSON.stringify(siteData, null, 2));
 
+      if (prependContactMarkdown) {
+        for (const locale of locales) {
+          const prefix = prependContactMarkdown(locale);
+          if (!prefix) continue;
+          const contactModulePath = join(tempDir, 'src/content', locale, `${contactPageKey}.ts`);
+          const origDir = join(tempDir, 'src/__isolated_orig', locale);
+          cpSync(contactModulePath, join(origDir, `${contactPageKey}.ts`));
+          writeFileSync(
+            contactModulePath,
+            `import orig from '../../__isolated_orig/${locale}/${contactPageKey}';\nexport default { ...orig, content: ${JSON.stringify(prefix)} + '\\n\\n' + orig.content };\n`,
+          );
+        }
+      }
+
       const config = await getViteConfig(
         {
           root: tempDir,
           cacheDir: join(tempDir, '.vite'),
           logLevel: 'silent',
+          define: {
+            // Inject only the already-resolved public origin; never copy dotenv files with secrets.
+            'import.meta.env.PUBLIC_SITE_URL': JSON.stringify(siteOrigin),
+          },
           server: { middlewareMode: true, hmr: false },
         },
         {
@@ -158,43 +179,6 @@ async function renderIsolatedContactMains(
   renderedIsolatedContactCache.set(cacheKey, task);
   return task;
 }
-
-declare global {
-  interface Window {
-    printRgba(color: string): number[];
-  }
-}
-
-const installColorProbe = (page: Page) =>
-  page.addInitScript(() => {
-    const context = document
-      .createElement('canvas')
-      .getContext('2d', { willReadFrequently: true })!;
-    window.printRgba = (color: string) => {
-      context.clearRect(0, 0, 1, 1);
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return [...context.getImageData(0, 0, 1, 1).data];
-    };
-  });
-
-const relativeLuminance = ([r, g, b]: readonly [number, number, number]) => {
-  const linear = [r, g, b].map((channel) => {
-    const s = channel / 255;
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-};
-
-const contrastRatio = (
-  fg: readonly [number, number, number],
-  bg: readonly [number, number, number],
-) => {
-  const l1 = relativeLuminance(fg);
-  const l2 = relativeLuminance(bg);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-};
-
 // Injects a synthetic GA ID into document HTML without touching site config or external networks.
 async function routeSyntheticAnalytics(page: Page) {
   await page.route('**/*', async (route) => {
@@ -226,11 +210,169 @@ const countPdfPages = (pdf: Buffer) => {
 
 const normalizePdfText = (text: string) => text.replace(/\s+/g, '');
 
+type FontCMap = {
+  map: Map<string, string>;
+  codeLengths: number[];
+};
+
+function decodeUtf16BeHex(hex: string): string {
+  if (hex.length <= 2) return String.fromCharCode(parseInt(hex, 16));
+  const padded = hex.length % 4 === 0 ? hex : hex.padStart(Math.ceil(hex.length / 4) * 4, '0');
+  let out = '';
+  for (let i = 0; i < padded.length; i += 4) {
+    out += String.fromCharCode(parseInt(padded.slice(i, i + 4), 16));
+  }
+  return out;
+}
+
+function parseToUnicodeCMap(cmapText: string): FontCMap {
+  const map = new Map<string, string>();
+  const lengths = new Set<number>();
+
+  for (const cs of cmapText.matchAll(/begincodespacerange([\s\S]*?)endcodespacerange/g)) {
+    for (const pair of cs[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      if (pair[1].length > 0) lengths.add(pair[1].length);
+      if (pair[2].length > 0) lengths.add(pair[2].length);
+    }
+  }
+
+  for (const bfchar of cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    for (const pair of bfchar[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
+      const src = pair[1].toUpperCase();
+      lengths.add(src.length);
+      map.set(src, decodeUtf16BeHex(pair[2]));
+    }
+  }
+
+  // Single combined regex so `[...]` array targets cannot be mis-parsed as `<start> <end> <dst>`.
+  const rangeRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
+  for (const bfrange of cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+    for (const entry of bfrange[1].matchAll(rangeRe)) {
+      const start = parseInt(entry[1], 16);
+      const end = parseInt(entry[2], 16);
+      const width = entry[1].length;
+      lengths.add(width);
+
+      if (entry[3] !== undefined) {
+        const dstHex = entry[3];
+        const prefix = dstHex.length > 4 ? decodeUtf16BeHex(dstHex.slice(0, -4)) : '';
+        let lastUnit = parseInt(dstHex.slice(-Math.min(4, dstHex.length)), 16);
+        for (let code = start; code <= end; code++, lastUnit++) {
+          map.set(
+            code.toString(16).toUpperCase().padStart(width, '0'),
+            prefix + String.fromCharCode(lastUnit),
+          );
+        }
+      } else if (entry[4] !== undefined) {
+        const targets = [...entry[4].matchAll(/<([0-9A-Fa-f]+)>/g)].map((item) => item[1]);
+        targets.forEach((dstHex, idx) => {
+          map.set(
+            (start + idx).toString(16).toUpperCase().padStart(width, '0'),
+            decodeUtf16BeHex(dstHex),
+          );
+        });
+      }
+    }
+  }
+
+  const codeLengths = [...lengths].sort((a, b) => b - a);
+  return { map, codeLengths: codeLengths.length > 0 ? codeLengths : [4, 2] };
+}
+
+function extractBalancedPdfDict(text: string, openIndex: number): string {
+  if (text.slice(openIndex, openIndex + 2) !== '<<') return '';
+  let depth = 0;
+  for (let i = openIndex; i < text.length - 1; i++) {
+    const pair = text.slice(i, i + 2);
+    if (pair === '<<') {
+      depth++;
+      i++;
+    } else if (pair === '>>') {
+      depth--;
+      i++;
+      if (depth === 0) return text.slice(openIndex + 2, i - 1);
+    }
+  }
+  return '';
+}
+
+function unescapePdfLiteral(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    i++;
+    if (i >= raw.length) break;
+    const next = raw[i];
+    if (next === '\r') {
+      if (raw[i + 1] === '\n') i++;
+    } else if (next === '\n') {
+      // Line continuation
+    } else if (next === 'n') {
+      out += '\n';
+    } else if (next === 'r') {
+      out += '\r';
+    } else if (next === 't') {
+      out += '\t';
+    } else if (next === 'b') {
+      out += '\b';
+    } else if (next === 'f') {
+      out += '\f';
+    } else if (next >= '0' && next <= '7') {
+      let oct = next;
+      for (let k = 0; k < 2 && i + 1 < raw.length && raw[i + 1] >= '0' && raw[i + 1] <= '7'; k++) {
+        oct += raw[++i];
+      }
+      out += String.fromCharCode(parseInt(oct, 8) & 0xff);
+    } else {
+      out += next;
+    }
+  }
+  return out;
+}
+
+function decodeHexWithFont(rawHex: string, font: FontCMap | null): string {
+  const clean = rawHex.replace(/\s+/g, '').toUpperCase();
+  if (!clean) return '';
+  const hex = clean.length % 2 === 1 ? `${clean}0` : clean;
+  if (!font) {
+    let out = '';
+    for (let i = 0; i < hex.length; i += 2) {
+      out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+    }
+    return out;
+  }
+  let out = '';
+  let i = 0;
+  while (i < hex.length) {
+    let matched = false;
+    for (const len of font.codeLengths) {
+      if (i + len <= hex.length) {
+        const mapped = font.map.get(hex.slice(i, i + len));
+        if (mapped !== undefined) {
+          out += mapped;
+          i += len;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      const step = font.codeLengths.find((len) => i + len <= hex.length) ?? 2;
+      i += step;
+    }
+  }
+  return out;
+}
+
 // Extracts per-page visible text from Chromium FlateDecode PDFs using each font's ToUnicode CMap.
 function extractPdfPagesText(pdf: Buffer): string[] {
   const latin = pdf.toString('latin1');
   const objects = new Map<number, { body: string; start: number }>();
-  const objRegex = /(\d+)\s+0\s+obj\b([\s\S]*?)endobj/g;
+  const objRegex = /(\d+)\s+\d+\s+obj\b([\s\S]*?)endobj/g;
   let match: RegExpExecArray | null;
   while ((match = objRegex.exec(latin)) !== null) {
     objects.set(Number(match[1]), { body: match[2], start: match.index });
@@ -253,7 +395,7 @@ function extractPdfPagesText(pdf: Buffer): string[] {
       streamEnd--;
     }
     const rawBytes = pdf.subarray(streamStart, streamEnd);
-    if (/\/Filter\s*\/FlateDecode/.test(entry.body)) {
+    if (/\/Filter\s*(?:\[\s*)?\/FlateDecode\b/.test(entry.body)) {
       try {
         return inflateSync(rawBytes).toString('latin1');
       } catch {
@@ -263,90 +405,132 @@ function extractPdfPagesText(pdf: Buffer): string[] {
     return rawBytes.toString('latin1');
   };
 
-  const fontCMaps = new Map<number, Map<string, string>>();
+  const fontCMaps = new Map<number, FontCMap>();
   for (const [objNum, entry] of objects) {
-    const toUnicode = /\/ToUnicode\s+(\d+)\s+0\s+R/.exec(entry.body);
+    const toUnicode = /\/ToUnicode\s+(\d+)\s+\d+\s+R/.exec(entry.body);
     if (!toUnicode) continue;
     const cmapText = decodeStream(Number(toUnicode[1]));
-    const map = new Map<string, string>();
-    for (const bfchar of cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-      for (const pair of bfchar[1].matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
-        const dstHex = pair[2];
-        let str = '';
-        for (let i = 0; i < dstHex.length; i += 4) {
-          str += String.fromCharCode(parseInt(dstHex.slice(i, i + 4), 16));
-        }
-        map.set(pair[1].toUpperCase(), str);
-      }
-    }
-    for (const bfrange of cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-      const body = bfrange[1];
-      for (const line of body.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g)) {
-        const start = parseInt(line[1], 16);
-        const end = parseInt(line[2], 16);
-        let dst = parseInt(line[3], 16);
-        const width = line[1].length;
-        for (let code = start; code <= end; code++, dst++) {
-          map.set(code.toString(16).toUpperCase().padStart(width, '0'), String.fromCharCode(dst));
-        }
-      }
-      for (const line of body.matchAll(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[([\s\S]*?)\]/g)) {
-        const start = parseInt(line[1], 16);
-        const width = line[1].length;
-        const targets = [...line[3].matchAll(/<([0-9A-Fa-f]+)>/g)].map((item) => item[1]);
-        targets.forEach((dstHex, idx) => {
-          let str = '';
-          for (let i = 0; i < dstHex.length; i += 4) {
-            str += String.fromCharCode(parseInt(dstHex.slice(i, i + 4), 16));
-          }
-          map.set((start + idx).toString(16).toUpperCase().padStart(width, '0'), str);
-        });
-      }
-    }
-    fontCMaps.set(objNum, map);
+    if (cmapText) fontCMaps.set(objNum, parseToUnicodeCMap(cmapText));
   }
+
+  const resolveSubDict = (container: string, key: string): string => {
+    const inlineRe = new RegExp(`\\/${key}\\s*<<`);
+    const inlineMatch = inlineRe.exec(container);
+    if (inlineMatch) {
+      return extractBalancedPdfDict(container, inlineMatch.index + inlineMatch[0].length - 2);
+    }
+    const refRe = new RegExp(`\\/${key}\\s+(\\d+)\\s+\\d+\\s+R`);
+    const refMatch = refRe.exec(container);
+    if (refMatch) {
+      return objects.get(Number(refMatch[1]))?.body ?? '';
+    }
+    return '';
+  };
+
+  const resolveResourceMaps = (
+    dictBody: string,
+    parentFonts?: Map<string, FontCMap>,
+    parentXObjs?: Map<string, number>,
+  ) => {
+    const resText = resolveSubDict(dictBody, 'Resources') || dictBody;
+    const fontSource = resolveSubDict(resText, 'Font') || resText;
+    const xobjSource = resolveSubDict(resText, 'XObject') || resText;
+    const fontNameToCMap = new Map<string, FontCMap>(parentFonts);
+    const xobjMap = new Map<string, number>(parentXObjs);
+    for (const fm of fontSource.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g)) {
+      const cmap = fontCMaps.get(Number(fm[2]));
+      if (cmap) fontNameToCMap.set(fm[1], cmap);
+    }
+    for (const xm of xobjSource.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g)) {
+      xobjMap.set(xm[1], Number(xm[2]));
+    }
+    return { fontNameToCMap, xobjMap };
+  };
 
   const extractFromStream = (
     streamText: string,
-    fontNameToCMap: Map<string, Map<string, string>>,
+    fontNameToCMap: Map<string, FontCMap>,
     xobjMap: Map<string, number>,
     visited = new Set<number>(),
   ): string => {
-    let currentFont: Map<string, string> | null = null;
+    let currentFont: FontCMap | null = null;
     const chunks: string[] = [];
-    const tokenRe =
-      /\/(F\w+)\s+[\d.]+\s+Tf|\/(X\w+)\s+Do|<([0-9A-Fa-f]+)>|\(([^)\\]*(?:\\.[^)\\]*)*)\)|T[jJ*dD]/g;
-    let token: RegExpExecArray | null;
-    while ((token = tokenRe.exec(streamText)) !== null) {
-      if (token[1]) {
-        currentFont = fontNameToCMap.get(token[1]) ?? null;
-      } else if (token[2]) {
-        const xobjNum = xobjMap.get(token[2]);
-        if (xobjNum && !visited.has(xobjNum)) {
-          visited.add(xobjNum);
-          const xBody = objects.get(xobjNum)?.body ?? '';
-          const xFonts = new Map(fontNameToCMap);
-          for (const fm of xBody.matchAll(/\/(F\w+)\s+(\d+)\s+0\s+R/g)) {
-            const cmap = fontCMaps.get(Number(fm[2]));
-            if (cmap) xFonts.set(fm[1], cmap);
-          }
-          chunks.push(extractFromStream(decodeStream(xobjNum), xFonts, xobjMap, visited));
+    let i = 0;
+
+    while (i < streamText.length) {
+      const ch = streamText[i];
+      if (ch === '<') {
+        if (streamText[i + 1] === '<') {
+          i += 2;
+          continue;
         }
-      } else if (token[3]) {
-        const hex = token[3].toUpperCase();
-        if (currentFont) {
-          let decoded = '';
-          const step = hex.length % 4 === 0 ? 4 : 2;
-          for (let i = 0; i < hex.length; i += step) {
-            decoded += currentFont.get(hex.slice(i, i + step)) ?? '';
-          }
-          chunks.push(decoded);
+        const close = streamText.indexOf('>', i + 1);
+        if (close < 0) break;
+        const inner = streamText.slice(i + 1, close);
+        if (/^[0-9A-Fa-f\s]*$/.test(inner)) {
+          chunks.push(decodeHexWithFont(inner, currentFont));
         }
-      } else if (token[4] !== undefined) {
-        chunks.push(token[4].replace(/\\([()\\])/g, '$1'));
-      } else if (token[0] === 'T*') {
-        chunks.push(' ');
+        i = close + 1;
+        continue;
       }
+      if (ch === '(') {
+        let depth = 1;
+        let j = i + 1;
+        while (j < streamText.length && depth > 0) {
+          if (streamText[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (streamText[j] === '(') depth++;
+          else if (streamText[j] === ')') depth--;
+          j++;
+        }
+        const unescaped = unescapePdfLiteral(streamText.slice(i + 1, j - 1));
+        if (currentFont) {
+          let hex = '';
+          for (let k = 0; k < unescaped.length; k++) {
+            hex += (unescaped.charCodeAt(k) & 0xff).toString(16).toUpperCase().padStart(2, '0');
+          }
+          const decoded = decodeHexWithFont(hex, currentFont);
+          chunks.push(decoded || unescaped);
+        } else {
+          chunks.push(unescaped);
+        }
+        i = j;
+        continue;
+      }
+      if (ch === '/') {
+        const slice = streamText.slice(i);
+        const tfMatch =
+          /^\/([^\s/<>[\]()]+)\s+[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s+Tf\b/.exec(slice);
+        if (tfMatch) {
+          currentFont = fontNameToCMap.get(tfMatch[1]) ?? null;
+          i += tfMatch[0].length;
+          continue;
+        }
+        const doMatch = /^\/([^\s/<>[\]()]+)\s+Do\b/.exec(slice);
+        if (doMatch) {
+          const xobjNum = xobjMap.get(doMatch[1]);
+          if (xobjNum && !visited.has(xobjNum)) {
+            visited.add(xobjNum);
+            const xBody = objects.get(xobjNum)?.body ?? '';
+            const { fontNameToCMap: xFonts, xobjMap: xObjs } = resolveResourceMaps(
+              xBody,
+              fontNameToCMap,
+              xobjMap,
+            );
+            chunks.push(extractFromStream(decodeStream(xobjNum), xFonts, xObjs, visited));
+          }
+          i += doMatch[0].length;
+          continue;
+        }
+      }
+      if (ch === 'T' && streamText[i + 1] === '*') {
+        chunks.push(' ');
+        i += 2;
+        continue;
+      }
+      i++;
     }
     return chunks.join('');
   };
@@ -355,32 +539,15 @@ function extractPdfPagesText(pdf: Buffer): string[] {
   for (const [, entry] of objects) {
     if (!/\/Type\s*\/Page\b(?!s)/.test(entry.body)) continue;
     const pageBody = entry.body;
-    const fontNameToCMap = new Map<string, Map<string, string>>();
-    const xobjMap = new Map<string, number>();
-    const resMatch = /\/Resources\s+(\d+)\s+0\s+R/.exec(pageBody);
-    const resText = resMatch ? (objects.get(Number(resMatch[1]))?.body ?? '') : pageBody;
-    const fontDictMatch = /\/Font\s*<<([\s\S]*?)>>/.exec(resText);
-    const fontDictRef = /\/Font\s+(\d+)\s+0\s+R/.exec(resText);
-    const fontSource = fontDictMatch
-      ? fontDictMatch[1]
-      : fontDictRef
-        ? (objects.get(Number(fontDictRef[1]))?.body ?? '')
-        : resText;
-    for (const fm of fontSource.matchAll(/\/(F\w+)\s+(\d+)\s+0\s+R/g)) {
-      const cmap = fontCMaps.get(Number(fm[2]));
-      if (cmap) fontNameToCMap.set(fm[1], cmap);
-    }
-    for (const xm of resText.matchAll(/\/(X\w+)\s+(\d+)\s+0\s+R/g)) {
-      xobjMap.set(xm[1], Number(xm[2]));
-    }
+    const { fontNameToCMap, xobjMap } = resolveResourceMaps(pageBody);
 
     let streamText = '';
-    const singleContent = /\/Contents\s+(\d+)\s+0\s+R/.exec(pageBody);
+    const singleContent = /\/Contents\s+(\d+)\s+\d+\s+R/.exec(pageBody);
     const arrayContent = /\/Contents\s*\[([\s\S]*?)\]/.exec(pageBody);
     if (singleContent) {
       streamText = decodeStream(Number(singleContent[1]));
     } else if (arrayContent) {
-      for (const ref of arrayContent[1].matchAll(/(\d+)\s+0\s+R/g)) {
+      for (const ref of arrayContent[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
         streamText += '\n' + decodeStream(Number(ref[1]));
       }
     }
@@ -395,7 +562,7 @@ async function measureContrastOnWhite(page: Page, selector: string) {
     .first()
     .evaluate((element) => {
       const color = getComputedStyle(element).color;
-      return window.printRgba(color);
+      return window.rgba(color);
     });
   return contrastRatio([rgba[0], rgba[1], rgba[2]], WHITE_RGB);
 }
@@ -807,7 +974,7 @@ const SYNTHETIC_SEMANTIC_CANDIDATES: Record<SemanticBrandKey, readonly [string, 
 async function readScreenThemeState(page: Page) {
   return page.evaluate(() => {
     const style = getComputedStyle(document.documentElement);
-    const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+    const readRgba = (prop: string) => window.rgba(style.getPropertyValue(prop).trim());
     return {
       background: readRgba('--background'),
       foreground: readRgba('--foreground'),
@@ -823,7 +990,7 @@ async function readScreenThemeState(page: Page) {
 async function readSemanticBrandTokens(page: Page): Promise<SemanticBrandSnapshot> {
   return page.evaluate(() => {
     const style = getComputedStyle(document.documentElement);
-    const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+    const readRgba = (prop: string) => window.rgba(style.getPropertyValue(prop).trim());
     const primaryButton = document.querySelector<HTMLElement>(
       '.header-cta, .button:not(.outline):not(.ghost)',
     );
@@ -835,7 +1002,7 @@ async function readSemanticBrandTokens(page: Page): Promise<SemanticBrandSnapsho
       infoForeground: readRgba('--info-foreground'),
       buttonPrimaryBg: readRgba('--button-primary-bg'),
       primaryButtonComputedBg: primaryButton
-        ? window.printRgba(getComputedStyle(primaryButton).backgroundColor)
+        ? window.rgba(getComputedStyle(primaryButton).backgroundColor)
         : null,
     };
   });
@@ -935,7 +1102,7 @@ test('print preserves configured light-screen semantic brand tokens and restores
     await page.emulateMedia({ media: 'print', colorScheme: scenario.colorScheme });
     const inPrint = await page.evaluate(() => {
       const style = getComputedStyle(document.documentElement);
-      const readRgba = (prop: string) => window.printRgba(style.getPropertyValue(prop).trim());
+      const readRgba = (prop: string) => window.rgba(style.getPropertyValue(prop).trim());
       return {
         background: readRgba('--background'),
         logoFilter: style.getPropertyValue('--logo-filter').trim(),
@@ -1026,7 +1193,7 @@ test('print tracks synthetic light-screen semantic brand tokens rather than hard
       const chosen: Record<string, string> = {};
       for (const { key, cssVar } of tokenSpecs) {
         const picked = candidates[key].find((candidate) => {
-          const rgba = window.printRgba(candidate);
+          const rgba = window.rgba(candidate);
           return !sameRgba(light[key], rgba) && !sameRgba(dark[key], rgba);
         });
         if (!picked) {
@@ -1565,7 +1732,13 @@ test('isolated country-only and phone-only site configs render real contact prin
     'SYNTH_LEAK_HASH',
   ] as const;
 
-  const scenarios = [
+  const scenarios: readonly {
+    name: string;
+    expectPrintUrl: boolean;
+    mutateSiteData: (data: Record<string, unknown>) => void;
+    prependContactMarkdown?: (locale: Locale) => string;
+    requiredPdfTokens: (canonicalUrl: string) => string[];
+  }[] = [
     {
       name: 'country-only',
       expectPrintUrl: true,
@@ -1584,7 +1757,6 @@ test('isolated country-only and phone-only site configs render real contact prin
         'SynthCountryOnly',
         normalizePdfText(canonicalUrl),
       ],
-      forbiddenExtraTokens: () => [] as string[],
     },
     {
       name: 'phone-only',
@@ -1598,17 +1770,32 @@ test('isolated country-only and phone-only site configs render real contact prin
         }
       },
       requiredPdfTokens: () => ['+1-555-0199'],
-      forbiddenExtraTokens: (canonicalUrl: string) => [normalizePdfText(canonicalUrl)],
     },
-  ] as const;
+    {
+      name: 'phone-only-with-body-url',
+      expectPrintUrl: false,
+      mutateSiteData: (data: Record<string, unknown>) => {
+        data.contact = { phone: '+1-555-0199' };
+        if (data.company && typeof data.company === 'object') {
+          const company = { ...(data.company as Record<string, unknown>) };
+          delete company.location;
+          data.company = company;
+        }
+      },
+      prependContactMarkdown: (locale: Locale) => site.canonical(locale, contactPage.key),
+      requiredPdfTokens: (canonicalUrl: string) => ['+1-555-0199', normalizePdfText(canonicalUrl)],
+    },
+  ];
 
   for (const scenario of scenarios) {
     const renderedMains = await renderIsolatedContactMains(
       siteRoot,
+      site.site.baseUrl,
       locales,
       contactPage.key,
       scenario.mutateSiteData,
       scenario.name,
+      scenario.prependContactMarkdown,
     );
 
     for (const locale of locales) {
@@ -1707,10 +1894,7 @@ test('isolated country-only and phone-only site configs render real contact prin
       for (const required of scenario.requiredPdfTokens(canonicalContactUrl)) {
         expect(pdfText, `${label} PDF preserves ${required}`).toContain(required);
       }
-      for (const forbidden of [
-        ...syntheticLeakStrings,
-        ...scenario.forbiddenExtraTokens(canonicalContactUrl),
-      ]) {
+      for (const forbidden of syntheticLeakStrings) {
         expect(pdfText, `${label} PDF must not leak ${forbidden}`).not.toContain(forbidden);
       }
     }
