@@ -17,13 +17,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { createServer } from 'vite';
 import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.ts';
 import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
-import { loadSite, testBuildEnv } from './site-config.mjs';
+import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -721,68 +720,50 @@ test('readiness names a registered page or language whose content is missing ins
 });
 
 test('optional company facts are validated and consumed without requiring an organization', async () => {
-  const server = await createServer({
-    configFile: false,
-    server: { middlewareMode: true },
-    appType: 'custom',
-  });
-  try {
-    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
-    for (const company of [undefined, {}, { established: 2000 }, { name: '' }]) {
-      assertValidSiteConfig({ ...identity, company });
-      site.company = company;
-      const graph = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))['@graph'];
-      assert.ok(!graph.some((item) => item['@type'] === 'Organization'));
-    }
-    const company = {
-      name: 'Configured business',
-      established: 2000,
-      location: { address: '1 Main Street', city: 'Madrid', country: 'ES' },
-    };
-    const parsed = assertValidSiteConfig({
-      ...identity,
-      company,
-      unknown: 'discard',
-    });
-    assert.deepEqual(parsed.company, company);
-    assert.deepEqual(parsed.readiness, identity.readiness);
-    assert.equal(parsed.unknown, undefined);
-    site.company = parsed.company;
-    const organization = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))[
-      '@graph'
-    ].find((item) => item['@type'] === 'Organization');
-    assert.equal(organization.name, company.name);
-    assert.equal(organization.address.addressLocality, 'Madrid');
-    assert.equal(organization.foundingDate, '2000');
-  } finally {
-    await server.close();
+  const { site, jsonLd, defaultLocale } = await loadSite();
+  for (const company of [undefined, {}, { established: 2000 }, { name: '' }]) {
+    assertValidSiteConfig({ ...identity, company });
+    site.company = company;
+    const graph = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))['@graph'];
+    assert.ok(!graph.some((item) => item['@type'] === 'Organization'));
   }
+  const company = {
+    name: 'Configured business',
+    established: 2000,
+    location: { address: '1 Main Street', city: 'Madrid', country: 'ES' },
+  };
+  const parsed = assertValidSiteConfig({
+    ...identity,
+    company,
+    unknown: 'discard',
+  });
+  assert.deepEqual(parsed.company, company);
+  assert.deepEqual(parsed.readiness, identity.readiness);
+  assert.equal(parsed.unknown, undefined);
+  site.company = parsed.company;
+  const organization = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))[
+    '@graph'
+  ].find((item) => item['@type'] === 'Organization');
+  assert.equal(organization.name, company.name);
+  assert.equal(organization.address.addressLocality, 'Madrid');
+  assert.equal(organization.foundingDate, '2000');
 });
 
 test('jsonLd stays inert inside a script element and round-trips hostile names', async () => {
-  const server = await createServer({
-    configFile: false,
-    server: { middlewareMode: true },
-    appType: 'custom',
-  });
-  try {
-    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
-    const hostile = `A&B "Co" 'Ltd' <b>x</b> </script><script>alert(1)</script>\u2028`;
-    site.name = hostile;
-    site.company = { name: hostile };
-    const output = jsonLd(defaultLocale, 'contact', hostile, hostile);
-    for (const raw of ['<', '>', '&', '\u2028']) {
-      assert.ok(!output.includes(raw), `raw ${JSON.stringify(raw)} in JSON-LD`);
-    }
-    const graph = JSON.parse(output)['@graph'];
-    const byType = (type) => graph.find((item) => item['@type'] === type);
-    assert.equal(byType('Organization').name, hostile);
-    assert.equal(byType('WebSite').name, hostile);
-    assert.equal(byType('WebPage').name, hostile);
-    assert.equal(byType('WebPage').description, hostile);
-  } finally {
-    await server.close();
+  const { site, jsonLd, defaultLocale } = await loadSite();
+  const hostile = `A&B "Co" 'Ltd' <b>x</b> </script><script>alert(1)</script>\u2028`;
+  site.name = hostile;
+  site.company = { name: hostile };
+  const output = jsonLd(defaultLocale, 'contact', hostile, hostile);
+  for (const raw of ['<', '>', '&', '\u2028']) {
+    assert.ok(!output.includes(raw), `raw ${JSON.stringify(raw)} in JSON-LD`);
   }
+  const graph = JSON.parse(output)['@graph'];
+  const byType = (type) => graph.find((item) => item['@type'] === type);
+  assert.equal(byType('Organization').name, hostile);
+  assert.equal(byType('WebSite').name, hostile);
+  assert.equal(byType('WebPage').name, hostile);
+  assert.equal(byType('WebPage').description, hostile);
 });
 
 test('company consumer fields reject invalid types at the configuration boundary', () => {
@@ -1317,11 +1298,7 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
         }
         const env = {
           ...process.env,
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-          WRANGLER_HIDE_BANNER: 'true',
-          npm_config_offline: 'true',
-          npm_config_update_notifier: 'false',
+          ...testOfflineEnv,
         };
         delete env.PUBLIC_APP_ENV;
         delete env.PUBLIC_SITE_URL;
@@ -1335,8 +1312,7 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
           cwd: fixture,
           env,
           encoding: 'utf8',
-          timeout: 120_000,
-          maxBuffer: 8 * 1024 * 1024,
+          ...testBuildSpawnOptions,
         });
         assert.ifError(result.error);
         const output = result.stdout + result.stderr;
@@ -1737,16 +1713,12 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     const env = {
       ...process.env,
       PUBLIC_APP_ENV: 'experiment',
-      ASTRO_TELEMETRY_DISABLED: '1',
-      WRANGLER_SEND_METRICS: 'false',
-      WRANGLER_HIDE_BANNER: 'true',
-      npm_config_offline: 'true',
-      npm_config_update_notifier: 'false',
+      ...testOfflineEnv,
     };
     const build = spawnSync(
       process.execPath,
       [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
-      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
     assert.ifError(build.error);
     assert.equal(build.status, 0, build.stdout + build.stderr);
@@ -1848,8 +1820,9 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     const failedBuild = spawnSync(
       process.execPath,
       [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
-      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
+    assert.ifError(failedBuild.error);
     assert.notEqual(failedBuild.status, 0, 'build must fail on whitespace-only metadata.title');
     assert.match(
       failedBuild.stdout + failedBuild.stderr,
@@ -2714,18 +2687,14 @@ test('inquiry form selects unknownNoEmail only when contact email is unset, and 
       }
       const env = {
         ...process.env,
-        ASTRO_TELEMETRY_DISABLED: '1',
-        WRANGLER_SEND_METRICS: 'false',
-        WRANGLER_HIDE_BANNER: 'true',
-        npm_config_offline: 'true',
-        npm_config_update_notifier: 'false',
+        ...testOfflineEnv,
       };
       delete env.PUBLIC_APP_ENV;
       delete env.PUBLIC_SITE_URL;
       const result = spawnSync(
         process.execPath,
         [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
-        { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+        { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
       );
       assert.ifError(result.error);
       assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -2805,11 +2774,12 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
             ...process.env,
             PUBLIC_APP_ENV: 'experiment',
             PUBLIC_SITE_URL: 'https://example.invalid',
-            ASTRO_TELEMETRY_DISABLED: '1',
-            WRANGLER_SEND_METRICS: 'false',
+            ...testOfflineEnv,
           },
+          ...testBuildSpawnOptions,
         },
       );
+      assert.ifError(build.error);
       assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
       return readFileSync(join(fixture, 'dist/client/index.html'), 'utf8');
     };
@@ -2896,17 +2866,13 @@ test('custom footer navigation and support labels are preserved, fall back when 
     ...process.env,
     PUBLIC_APP_ENV: 'experiment',
     PUBLIC_SITE_URL: 'https://example.invalid',
-    ASTRO_TELEMETRY_DISABLED: '1',
-    WRANGLER_SEND_METRICS: 'false',
-    WRANGLER_HIDE_BANNER: 'true',
-    npm_config_offline: 'true',
-    npm_config_update_notifier: 'false',
+    ...testOfflineEnv,
   };
   const buildFixture = (fixtureRoot) => {
     const result = spawnSync(
       process.execPath,
       [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
-      { cwd: fixtureRoot, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      { cwd: fixtureRoot, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
     assert.ifError(result.error);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
@@ -3395,6 +3361,7 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   const env = {
     ...process.env,
     ...testBuildEnv,
+    ...testOfflineEnv,
     PUBLIC_SITE_URL: 'https://alpine-pumps.test',
     PUBLIC_TURNSTILE_SITE_KEY: '1x00000000000000000000AA',
   };
@@ -3406,8 +3373,7 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
         cwd: fixtureRoot,
         encoding: 'utf8',
         env,
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+        ...testBuildSpawnOptions,
       },
     );
     assert.ifError(result.error);

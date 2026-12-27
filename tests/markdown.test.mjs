@@ -12,8 +12,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createServer } from 'vite';
-import { loadSite, testBuildEnv } from './site-config.mjs';
+import {
+  loadSite,
+  loadSsrModule,
+  testBuildEnv,
+  testBuildSpawnOptions,
+  testOfflineEnv,
+} from './site-config.mjs';
 
 const decodeHtml = (text) =>
   text
@@ -25,22 +30,10 @@ const decodeHtml = (text) =>
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-async function loadParser() {
-  const server = await createServer({
-    root: process.cwd(),
-    server: { middlewareMode: true },
-    appType: 'custom',
-    logLevel: 'silent',
-  });
-  try {
-    return await server.ssrLoadModule('/src/components/content/static-markdown-blocks.ts');
-  } finally {
-    await server.close();
-  }
-}
-
 test('parseStaticMarkdownBlocks preserves raw bold syntax for InlineMarkdown', async () => {
-  const { parseStaticMarkdownBlocks } = await loadParser();
+  const { parseStaticMarkdownBlocks } = await loadSsrModule(
+    '/src/components/content/static-markdown-blocks.ts',
+  );
   const blocks = parseStaticMarkdownBlocks(
     [
       '## Overview',
@@ -119,15 +112,10 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
         env: {
           ...process.env,
           ...testBuildEnv,
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-          WRANGLER_HIDE_BANNER: 'true',
-          npm_config_offline: 'true',
-          npm_config_update_notifier: 'false',
+          ...testOfflineEnv,
         },
         encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+        ...testBuildSpawnOptions,
       },
     );
     assert.ifError(result.error);

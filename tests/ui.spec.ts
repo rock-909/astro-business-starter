@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { replaceExportedArrayInitializer } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
-import { loadSite } from './site-config.mjs';
+import { loadSite, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
 
 type Locale = Site['locales'][number];
@@ -3629,11 +3629,12 @@ async function withBuiltLogoFixture(
           ...process.env,
           PUBLIC_APP_ENV: 'experiment',
           PUBLIC_SITE_URL: 'https://example.invalid',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+          ...testOfflineEnv,
         },
+        ...testBuildSpawnOptions,
       },
     );
+    expect(build.error).toBeUndefined();
     expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ root: fixture });
@@ -7267,11 +7268,12 @@ async function withBuiltLongSubmenuFixture(
           ...process.env,
           PUBLIC_APP_ENV: 'experiment',
           PUBLIC_SITE_URL: 'https://example.invalid',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+          ...testOfflineEnv,
         },
+        ...testBuildSpawnOptions,
       },
     );
+    expect(build.error).toBeUndefined();
     expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ root: fixture });
