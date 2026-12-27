@@ -10,7 +10,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { replaceExportedArrayInitializer } from './derived-site.mjs';
+import {
+  replaceExportedArrayInitializer,
+  replaceExportedObjectInitializer,
+  rewriteRemovedLocaleImports,
+} from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
@@ -6036,8 +6040,7 @@ async function withBuiltWideLogoHeaderFixture(
 
     harness = await startHarness({ root: fixture });
     const fixtureSite = await loadSite(fixture);
-    const locale =
-      fixtureSite.locales.find((candidate) => candidate === 'es') ?? homeLocale(fixtureSite);
+    const locale = homeLocale(fixtureSite);
     const homeUrl = new URL(fixtureSite.pathFor(locale, 'home'), harness.url).toString();
     await run({ fixtureSite, homeUrl, locale, menuKey });
   } finally {
@@ -6465,8 +6468,7 @@ async function withBuiltShortLogoLongMenuHeaderFixture(
 
     harness = await startHarness({ root: fixture });
     const fixtureSite = await loadSite(fixture);
-    const locale =
-      fixtureSite.locales.find((candidate) => candidate === 'es') ?? homeLocale(fixtureSite);
+    const locale = homeLocale(fixtureSite);
     const homeUrl = new URL(fixtureSite.pathFor(locale, 'home'), harness.url).toString();
     await run({ fixtureSite, homeUrl, locale, menuKey });
   } finally {
@@ -6761,12 +6763,18 @@ async function withBuiltLongNavHeaderFixture(
     const baseSite = await loadSite(resolve('.'));
     const keptLocale = baseSite.defaultLocale;
     const keptLocaleMeta = baseSite.localeTable[keptLocale];
+    const droppedLocales = baseSite.locales.filter((locale) => locale !== keptLocale);
     const droppedContentDirs = new Set(
-      baseSite.locales
-        .filter((locale) => locale !== keptLocale)
-        .map((locale) => resolve('src/content', locale)),
+      droppedLocales.map((locale) => resolve('src/content', locale)),
     );
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ])
       cpSync(resolve(name), join(fixture, name), {
         recursive: true,
         filter: (source) => !droppedContentDirs.has(source),
@@ -6850,9 +6858,11 @@ async function withBuiltLongNavHeaderFixture(
 
     const routesPath = join(fixture, 'src/site-routes.ts');
     let routesSource = readFileSync(routesPath, 'utf8');
-    routesSource = routesSource.replace(
-      /export const localeTable\s*=\s*\{[\s\S]*?\}\s*as const satisfies Record<string, \{ name: string; ogLocale: string \}>;/,
-      `export const localeTable = {\n  ${JSON.stringify(keptLocale)}: ${JSON.stringify(keptLocaleMeta)},\n} as const satisfies Record<string, { name: string; ogLocale: string }>;`,
+    routesSource = replaceExportedObjectInitializer(
+      routesPath,
+      routesSource,
+      'localeTable',
+      JSON.stringify({ [keptLocale]: keptLocaleMeta }, null, 2),
     );
     routesSource = replaceExportedArrayInitializer(
       routesPath,
@@ -6867,6 +6877,9 @@ async function withBuiltLongNavHeaderFixture(
       JSON.stringify(fixtureMenus, null, 2),
     );
     writeFileSync(routesPath, routesSource);
+    for (const droppedLocale of droppedLocales) {
+      rewriteRemovedLocaleImports(join(fixture, 'src/site.ts'), droppedLocale, keptLocale);
+    }
 
     for (const [key, title] of [
       [solutionsKey, '工程门窗解决方案'],
