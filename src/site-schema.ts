@@ -264,6 +264,7 @@ const messagesSchema = object({
           tooLong: string(),
         }),
         rateLimitSummary: string(),
+        rateLimitReady: string().optional(),
       }),
       website: string(),
       unknown: string(),

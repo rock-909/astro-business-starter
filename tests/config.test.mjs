@@ -3305,7 +3305,13 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   );
 
   // Legacy derived-site locale without inquiry.form.draft, without errors.verificationUnavailable,
-  // and with legacy submitHelper.submitting and errors.rateLimitReady must remain valid.
+  // and with legacy submitHelper.submitting and errors.rateLimitReady (absent, non-empty, or empty)
+  // must remain valid.
+  const absentRateLimitReady = structuredClone(sample);
+  delete absentRateLimitReady.inquiry.form.errors.rateLimitReady;
+  const validatedAbsent = assertValidMessages(sampleLocale, absentRateLimitReady);
+  assert.equal(validatedAbsent.inquiry.form.errors.rateLimitReady, undefined);
+
   const legacyLocale = structuredClone(sample);
   delete legacyLocale.inquiry.form.draft;
   delete legacyLocale.inquiry.form.errors.verificationUnavailable;
@@ -3314,12 +3320,15 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   const validatedLegacy = assertValidMessages(sampleLocale, legacyLocale);
   assert.equal(validatedLegacy.inquiry.form.draft, undefined);
   assert.equal(validatedLegacy.inquiry.form.errors.verificationUnavailable, undefined);
-  assert.equal('rateLimitReady' in validatedLegacy.inquiry.form.errors, false);
+  assert.equal(
+    validatedLegacy.inquiry.form.errors.rateLimitReady,
+    'You can send your inquiry again now.',
+  );
 
   const legacyEmptyRateLimitReady = structuredClone(sample);
   legacyEmptyRateLimitReady.inquiry.form.errors.rateLimitReady = '';
   const validatedLegacyEmpty = assertValidMessages(sampleLocale, legacyEmptyRateLimitReady);
-  assert.equal('rateLimitReady' in validatedLegacyEmpty.inquiry.form.errors, false);
+  assert.equal(validatedLegacyEmpty.inquiry.form.errors.rateLimitReady, '');
 
   const blankVerificationUnavailable = structuredClone(sample);
   blankVerificationUnavailable.inquiry.form.errors.verificationUnavailable = '   ';
