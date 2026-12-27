@@ -20,6 +20,12 @@ type SiteRoutes = {
   unlocalizedPath: Site['unlocalizedPath'];
 };
 
+type SiteTraversal = SiteRoutes & {
+  locales: readonly Site['locales'][number][];
+  pages: readonly { key: Site['pages'][number]['key']; path: string }[];
+  pathFor: Site['pathFor'];
+};
+
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_LOCAL_REDIRECTS = 5;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -197,6 +203,26 @@ async function collectBrokenLocalDownloads(
   return issues;
 }
 
+async function collectSiteBrokenLocalDownloads(
+  page: Page,
+  request: ProbeRequest,
+  site: SiteTraversal,
+  origin = '',
+): Promise<string[]> {
+  const issues: string[] = [];
+
+  for (const locale of site.locales) {
+    for (const { key } of site.pages) {
+      const pagePath = site.pathFor(locale, key);
+      const response = await page.goto(`${origin}${pagePath}`);
+      expect(response?.status(), pagePath).toBe(200);
+      issues.push(...(await collectBrokenLocalDownloads(page, request, site, pagePath)));
+    }
+  }
+
+  return issues;
+}
+
 test('visited pages emit no broken local download links', async ({
   page,
   request,
@@ -207,16 +233,8 @@ test('visited pages emit no broken local download links', async ({
   const allowedOrigin = new URL(baseURL!).origin;
   const network = await isolateContextToOrigin(page.context(), allowedOrigin);
   await request.post(controlURL, { data: { reset: true } });
-  const issues: string[] = [];
 
-  for (const locale of site.locales) {
-    for (const { key } of site.pages) {
-      const pagePath = site.pathFor(locale, key);
-      const response = await page.goto(pagePath);
-      expect(response?.status(), pagePath).toBe(200);
-      issues.push(...(await collectBrokenLocalDownloads(page, request, site, pagePath)));
-    }
-  }
+  const issues = await collectSiteBrokenLocalDownloads(page, request, site);
 
   expect(issues).toEqual([]);
   expect(network.escaped).toEqual([]);
@@ -235,11 +253,13 @@ test('local download link check passes valid controls and flags missing, 204/205
   symlinkSync(resolve(siteRoot, 'dist/server'), join(tmpRoot, 'dist/server'), 'dir');
   cpSync(resolve(siteRoot, 'dist/client'), join(tmpRoot, 'dist/client'), { recursive: true });
 
+  const homePage = site.pages.find((entry) => entry.key === 'home')!;
   const homePath = site.pathFor(site.locales[0], 'home');
   const contactPath = site.pathFor(site.locales[0], 'contact');
-  const altLocale = site.locales[1] ?? site.locales[0];
-  const localizedGuidesPath =
-    altLocale === site.locales[0] ? '/downloads/guides' : `/${altLocale}/downloads/guides`;
+  const nonDefaultLocale = site.locales.find((locale) => locale !== site.locales[0]);
+  const localizedGuidesPath = nonDefaultLocale
+    ? `/${nonDefaultLocale}/downloads/guides`
+    : '/downloads/guides';
   const siteWithDownloadsPage: SiteRoutes = {
     pages: [...site.pages, { path: '/downloads/guides' }],
     unlocalizedPath: site.unlocalizedPath,
@@ -333,6 +353,31 @@ test('local download link check passes valid controls and flags missing, 204/205
       `${homePath}: broken local download link "/files/missing-export" (status 404)`,
       `${homePath}: broken local download link "/downloads/old.pdf" (unexpected text/html response via redirect to ${contactPath})`,
     ]);
+
+    // Localized-only red control: when default-locale pages have no download links, a broken
+    // local download on a non-default locale page (e.g. /es) is still visited and reported.
+    if (nonDefaultLocale) {
+      const localizedSourcePath = site.pathFor(nonDefaultLocale, 'home');
+      syntheticMain = `<main><a href="${contactPath}">Ordinary internal link</a></main>`;
+      await page.route(`${loopbackOrigin}${localizedSourcePath}`, (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: '<!doctype html><html><body><main><a href="/downloads/localized-missing.pdf">Missing localized brochure</a></main></body></html>',
+        }),
+      );
+      const localizedSite: SiteTraversal = {
+        locales: [site.locales[0], nonDefaultLocale],
+        pages: [homePage],
+        pathFor: site.pathFor,
+        unlocalizedPath: site.unlocalizedPath,
+      };
+      expect(
+        await collectSiteBrokenLocalDownloads(page, request, localizedSite, loopbackOrigin),
+      ).toEqual([
+        `${localizedSourcePath}: broken local download link "/downloads/localized-missing.pdf" (status 404)`,
+      ]);
+    }
 
     // Edge HTTP controls (no node:http fixture server): direct 204, 302 -> 204, and direct 205
     // fail with traceable source page + href; 405 on HEAD falls back to lightweight Range GET;
