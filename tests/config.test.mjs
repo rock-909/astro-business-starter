@@ -19,7 +19,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { createServer } from 'vite';
 import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.ts';
 import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
 import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
@@ -733,68 +732,50 @@ test('readiness names a registered page or language whose content is missing ins
 });
 
 test('optional company facts are validated and consumed without requiring an organization', async () => {
-  const server = await createServer({
-    configFile: false,
-    server: { middlewareMode: true },
-    appType: 'custom',
-  });
-  try {
-    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
-    for (const company of [undefined, {}, { established: 2000 }, { name: '' }]) {
-      assertValidSiteConfig({ ...identity, company });
-      site.company = company;
-      const graph = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))['@graph'];
-      assert.ok(!graph.some((item) => item['@type'] === 'Organization'));
-    }
-    const company = {
-      name: 'Configured business',
-      established: 2000,
-      location: { address: '1 Main Street', city: 'Madrid', country: 'ES' },
-    };
-    const parsed = assertValidSiteConfig({
-      ...identity,
-      company,
-      unknown: 'discard',
-    });
-    assert.deepEqual(parsed.company, company);
-    assert.deepEqual(parsed.readiness, identity.readiness);
-    assert.equal(parsed.unknown, undefined);
-    site.company = parsed.company;
-    const organization = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))[
-      '@graph'
-    ].find((item) => item['@type'] === 'Organization');
-    assert.equal(organization.name, company.name);
-    assert.equal(organization.address.addressLocality, 'Madrid');
-    assert.equal(organization.foundingDate, '2000');
-  } finally {
-    await server.close();
+  const { site, jsonLd, defaultLocale } = await loadSite();
+  for (const company of [undefined, {}, { established: 2000 }, { name: '' }]) {
+    assertValidSiteConfig({ ...identity, company });
+    site.company = company;
+    const graph = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))['@graph'];
+    assert.ok(!graph.some((item) => item['@type'] === 'Organization'));
   }
+  const company = {
+    name: 'Configured business',
+    established: 2000,
+    location: { address: '1 Main Street', city: 'Madrid', country: 'ES' },
+  };
+  const parsed = assertValidSiteConfig({
+    ...identity,
+    company,
+    unknown: 'discard',
+  });
+  assert.deepEqual(parsed.company, company);
+  assert.deepEqual(parsed.readiness, identity.readiness);
+  assert.equal(parsed.unknown, undefined);
+  site.company = parsed.company;
+  const organization = JSON.parse(jsonLd(defaultLocale, 'home', 'Title', 'Description'))[
+    '@graph'
+  ].find((item) => item['@type'] === 'Organization');
+  assert.equal(organization.name, company.name);
+  assert.equal(organization.address.addressLocality, 'Madrid');
+  assert.equal(organization.foundingDate, '2000');
 });
 
 test('jsonLd stays inert inside a script element and round-trips hostile names', async () => {
-  const server = await createServer({
-    configFile: false,
-    server: { middlewareMode: true },
-    appType: 'custom',
-  });
-  try {
-    const { site, jsonLd, defaultLocale } = await server.ssrLoadModule('/src/site.ts');
-    const hostile = `A&B "Co" 'Ltd' <b>x</b> </script><script>alert(1)</script>\u2028`;
-    site.name = hostile;
-    site.company = { name: hostile };
-    const output = jsonLd(defaultLocale, 'contact', hostile, hostile);
-    for (const raw of ['<', '>', '&', '\u2028']) {
-      assert.ok(!output.includes(raw), `raw ${JSON.stringify(raw)} in JSON-LD`);
-    }
-    const graph = JSON.parse(output)['@graph'];
-    const byType = (type) => graph.find((item) => item['@type'] === type);
-    assert.equal(byType('Organization').name, hostile);
-    assert.equal(byType('WebSite').name, hostile);
-    assert.equal(byType('WebPage').name, hostile);
-    assert.equal(byType('WebPage').description, hostile);
-  } finally {
-    await server.close();
+  const { site, jsonLd, defaultLocale } = await loadSite();
+  const hostile = `A&B "Co" 'Ltd' <b>x</b> </script><script>alert(1)</script>\u2028`;
+  site.name = hostile;
+  site.company = { name: hostile };
+  const output = jsonLd(defaultLocale, 'contact', hostile, hostile);
+  for (const raw of ['<', '>', '&', '\u2028']) {
+    assert.ok(!output.includes(raw), `raw ${JSON.stringify(raw)} in JSON-LD`);
   }
+  const graph = JSON.parse(output)['@graph'];
+  const byType = (type) => graph.find((item) => item['@type'] === type);
+  assert.equal(byType('Organization').name, hostile);
+  assert.equal(byType('WebSite').name, hostile);
+  assert.equal(byType('WebPage').name, hostile);
+  assert.equal(byType('WebPage').description, hostile);
 });
 
 test('company consumer fields reject invalid types at the configuration boundary', () => {
