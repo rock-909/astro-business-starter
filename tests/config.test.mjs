@@ -20,12 +20,7 @@ import ts from 'typescript';
 import { createServer } from 'vite';
 import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.ts';
 import { locales, navMenuIssues, pages as registeredPages } from '../src/site-routes.ts';
-import {
-  launchEnv,
-  readinessIssues,
-  templateCopy,
-  templateOnlyKeys,
-} from '../scripts/readiness.mjs';
+import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
 import { loadSite } from './site-config.mjs';
@@ -86,27 +81,299 @@ const contentLocales = (root) => {
     throw new Error(`localeTable in ${routesPath} must define at least one locale`);
   return enabled;
 };
-const rewriteTemplateLeaves = (node, path = '') => {
-  for (const [key, value] of Object.entries(node)) {
-    const leaf = path ? `${path}.${key}` : key;
-    if (typeof value !== 'string') rewriteTemplateLeaves(value, leaf);
-    else if (!templateOnlyKeys.test(leaf) && templateCopy.test(value)) node[key] = launchCopy;
+const readStringProperty = (obj, propName) => {
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const name =
+      ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null;
+    if (name !== propName) continue;
+    const val = unwrapTypeExpression(prop.initializer);
+    if (ts.isStringLiteral(val) || ts.isNoSubstitutionTemplateLiteral(val)) return val.text;
   }
+  return undefined;
 };
-const writePage = (root, locale, page, text, comment = '', seoTitle = page) =>
+// Registered non-home pages in declared order from a checkout/fixture's `src/site-routes.ts`,
+// independent of object property order.
+const contentPages = (root) => {
+  const routesPath = join(root, 'src/site-routes.ts');
+  const source = ts.createSourceFile(
+    routesPath,
+    readFileSync(routesPath, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let table;
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'pages' &&
+      node.initializer
+    ) {
+      table = unwrapTypeExpression(node.initializer);
+      return;
+    }
+    if (!table) ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!table || !ts.isArrayLiteralExpression(table)) {
+    throw new Error(`Cannot read pages array literal from ${routesPath}`);
+  }
+  return table.elements
+    .filter(ts.isObjectLiteralExpression)
+    .map((element) => ({
+      key: readStringProperty(element, 'key'),
+      kind: readStringProperty(element, 'kind'),
+    }))
+    .filter((entry) => entry.key && entry.kind && entry.kind !== 'home');
+};
+const readArrayProperty = (obj, propName) => {
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const name =
+      ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null;
+    if (name !== propName) continue;
+    const val = unwrapTypeExpression(prop.initializer);
+    if (ts.isArrayLiteralExpression(val)) return val;
+  }
+  return undefined;
+};
+// Registered header submenus from a checkout/fixture's `src/site-routes.ts`,
+// independent of object property order.
+const contentNavMenus = (root) => {
+  const routesPath = join(root, 'src/site-routes.ts');
+  const source = ts.createSourceFile(
+    routesPath,
+    readFileSync(routesPath, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let table;
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'navMenus' &&
+      node.initializer
+    ) {
+      table = unwrapTypeExpression(node.initializer);
+      return;
+    }
+    if (!table) ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (!table || !ts.isArrayLiteralExpression(table)) {
+    throw new Error(`Cannot read navMenus array literal from ${routesPath}`);
+  }
+  return table.elements
+    .filter(ts.isObjectLiteralExpression)
+    .map((menuObj) => {
+      const key = readStringProperty(menuObj, 'key');
+      const groupsArr = readArrayProperty(menuObj, 'groups');
+      if (!key || !groupsArr) return null;
+      const groups = groupsArr.elements
+        .filter(ts.isObjectLiteralExpression)
+        .map((groupObj) => {
+          const groupKey = readStringProperty(groupObj, 'key');
+          const linksArr = readArrayProperty(groupObj, 'links');
+          if (!groupKey || !linksArr) return null;
+          const links = linksArr.elements
+            .filter(ts.isObjectLiteralExpression)
+            .map((linkObj) => {
+              const page = readStringProperty(linkObj, 'page');
+              if (page !== undefined) return { page };
+              const linkKey = readStringProperty(linkObj, 'key');
+              if (linkKey !== undefined) return { key: linkKey };
+              return null;
+            })
+            .filter(Boolean);
+          return { key: groupKey, links };
+        })
+        .filter(Boolean);
+      return { key, groups };
+    })
+    .filter(Boolean);
+};
+const defaultMenuLabels = (menus) =>
+  menus.length
+    ? Object.fromEntries(
+        menus.map((menu, menuIndex) => {
+          let linkIndex = 0;
+          return [
+            menu.key,
+            {
+              label: `Menu ${menuIndex + 1}`,
+              groups: Object.fromEntries(
+                menu.groups.map((group, groupIndex) => [group.key, `Group ${groupIndex + 1}`]),
+              ),
+              links: Object.fromEntries(
+                menu.groups.flatMap((group) =>
+                  group.links
+                    .filter((link) => 'key' in link)
+                    .map((link) => [link.key, `Link ${++linkIndex}`]),
+                ),
+              ),
+            },
+          ];
+        }),
+      )
+    : undefined;
+// Independent minimal launch-ready messages satisfying messagesSchema without importing
+// production matchers or copying live repository content. Includes valid business terms
+// ("Contact Northwind Valves", "Reference", "Send inquiry") and keeps experiment.label
+// to verify templateOnlyKeys exemption.
+const createLaunchMessages = (menus) => ({
+  theme: { system: 'System', light: 'Light', dark: 'Dark' },
+  accessibility: {
+    skipToContent: 'Skip to main content',
+    mainNavigation: 'Main navigation',
+    themeSelector: 'Theme selector',
+    opensInNewTab: 'opens in a new tab',
+    footerNavigation: 'Footer navigation',
+    openMenu: 'Open navigation menu',
+    closeMenu: 'Close navigation menu',
+    mobileNavigation: 'Mobile navigation menu',
+    language: 'Languages: {language}',
+  },
+  cookie: {
+    title: 'Cookie preferences',
+    description: 'Choose optional cookie preferences for site analytics and advertising.',
+    analytics: 'Analytics',
+    advertising: 'Advertising',
+    learnMore: 'Privacy Policy',
+    acceptAll: 'Allow all',
+    saveChoices: 'Save choices',
+    customize: 'Customize',
+    rejectAll: 'Reject all',
+    settings: 'Cookie settings',
+  },
+  languageSuggestion: {
+    label: 'Language suggestion',
+    message: 'This page is available in another language.',
+    switchAction: 'Switch language',
+    dismiss: 'Close',
+  },
+  'structured-data': {
+    website: { description: 'Industrial valve supplier for water utilities.' },
+  },
+  errors: {
+    notFound: {
+      title: 'Page not found',
+      description: 'The requested page could not be found.',
+      goHome: 'Back to homepage',
+    },
+  },
+  legal: { tableOfContents: 'Table of Contents', faq: 'Frequently asked questions' },
+  navigation: {
+    home: 'Home',
+    contactSales: 'Contact Northwind Valves',
+    language: 'Languages',
+    ...(menus ? { menus } : {}),
+  },
+  footer: {
+    columns: { navigation: 'Site', support: 'Legal', social: 'Connect' },
+    sections: {
+      navigation: { home: 'Home', contact: 'Contact' },
+      support: { privacy: 'Privacy Policy', terms: 'Terms of Service' },
+    },
+  },
+  home: {
+    metadata: {
+      title: 'Northwind Valves — Industrial Valves',
+      description: 'Gate, ball and check valves for water utilities.',
+    },
+    title: 'Valves for water networks',
+    description: 'Gate, ball and check valves shipped directly from our Leeds workshop.',
+    contactLink: 'Contact Northwind Valves',
+  },
+  contact: { panel: { contactTitle: 'Contact Northwind Valves' } },
+  inquiry: {
+    form: {
+      optional: 'optional',
+      fullName: 'Full name',
+      email: 'Email address',
+      message: 'Message',
+      messageHint: 'Share your valve specification, delivery schedule, or project details.',
+      messageCounter: '{count} / {max}',
+      submit: 'Send inquiry',
+      submitting: 'Sending…',
+      submitHelper: {
+        verificationLoading: 'Waiting for security verification to load.',
+        verificationRequired: 'Complete security verification to enable sending.',
+        verificationExpired: 'Complete security verification again to enable sending.',
+        verificationUnavailable: 'Security verification is unavailable right now.',
+        submitting: 'Sending your inquiry…',
+        cooldown: 'Wait about a minute before sending another inquiry.',
+      },
+      success: 'Received. Our engineering team will review your inquiry and reply shortly.',
+      referenceLabel: 'Reference',
+      statusPrefix: { success: 'Done:', warning: 'Notice:', error: 'Error:' },
+      privacyNotice: 'By submitting this form, you agree to our {privacy} and {terms}.',
+      noJsExplanation: 'The secure inquiry form requires JavaScript for bot verification.',
+      noJsEmailPrefix: 'Email us directly at',
+      contactAriaLabel: 'Contact Northwind Valves',
+      turnstile: {
+        loading: 'Loading security check…',
+        unavailable: 'Security verification is temporarily unavailable.',
+        loadFailed: 'Security check did not load.',
+        retry: 'Retry security check',
+        expired: 'Security verification expired. Please complete it again.',
+        rescueAfterEmail: 'Include your requirement and contact details.',
+      },
+      errors: {
+        fieldSummary: 'Please review the highlighted fields and try again.',
+        securitySummary: 'Security verification did not complete. Please try again.',
+        fullName: {
+          required: 'Full name is required',
+          invalid: 'Full name contains invalid characters',
+          tooLong: 'Full name must be 100 characters or fewer',
+        },
+        email: {
+          required: 'Email address is required',
+          invalid: 'Please enter a valid email address',
+          tooLong: 'Email must be 254 characters or fewer',
+        },
+        message: {
+          invalid: 'Message contains invalid characters',
+          tooLong: 'Message must be 2000 characters or fewer',
+        },
+        rateLimitSummary: 'Too many attempts. Wait about a minute, then send your inquiry again.',
+        rateLimitReady: 'You can send your inquiry again now.',
+      },
+      website: 'Website',
+      unknown: 'We could not confirm the result. Your details are kept below.',
+      unknownNoEmail: 'We could not confirm the result. Your details are kept below.',
+      localePending: 'Wait for the inquiry result before switching language.',
+      localeStorageUnavailable: 'Your browser cannot preserve this draft across a language change.',
+    },
+  },
+  experiment: {
+    label: 'REFERENCE SITE',
+    description: 'Isolated preview build',
+  },
+});
+const writePage = (
+  root,
+  locale,
+  page,
+  text,
+  comment = '',
+  seoTitle = 'Northwind Valves Overview',
+  title = 'Northwind Valves Overview',
+) =>
   writeFileSync(
     join(root, `src/content/${locale}/${page}.ts`),
     `${comment}export default ${JSON.stringify({
       metadata: {
-        title: page,
+        title,
         updatedAt: '2026-10-25',
         seo: { title: seoTitle, description: text },
       },
       content: text,
     })};`,
   );
-// Works on whatever copy the checkout has, template or derived. Writes the launch
-// identity's own brand files too, so nothing rests on the checkout's public/ files.
+// Writes independent launch-ready copy for every active locale and registered non-home page,
+// plus the launch identity's own brand files and Worker name.
 function writeLaunchCopy(root) {
   for (const path of Object.values(launchBrandAssets)) {
     const file = join(root, 'public', path);
@@ -115,28 +382,63 @@ function writeLaunchCopy(root) {
   }
   // The site's own Worker name, whatever the checkout ships.
   const wrangler = join(root, 'wrangler.jsonc');
-  writeFileSync(
-    wrangler,
-    readFileSync(wrangler, 'utf8').replace(/"name": "[^"]*"/, '"name": "configured-business"'),
-  );
+  if (existsSync(wrangler)) {
+    writeFileSync(
+      wrangler,
+      readFileSync(wrangler, 'utf8').replace(/"name": "[^"]*"/, '"name": "configured-business"'),
+    );
+  } else {
+    writeFileSync(wrangler, JSON.stringify({ name: 'configured-business' }, null, 2));
+  }
+  const nonHomePages = contentPages(root);
+  const menuLabels = defaultMenuLabels(contentNavMenus(root));
   for (const locale of contentLocales(root)) {
-    const file = join(root, `src/content/${locale}/messages.json`);
-    const messages = JSON.parse(readFileSync(file, 'utf8'));
-    rewriteTemplateLeaves(messages);
-    writeFileSync(file, JSON.stringify(messages));
-    // A leftover comment naming the starter is not page copy.
-    writePage(root, locale, 'contact', launchCopy, '// Replaced reference site copy\n');
-    for (const page of ['privacy', 'terms'])
-      writePage(root, locale, page, 'Owner approved legal copy');
+    const localeDir = join(root, `src/content/${locale}`);
+    mkdirSync(localeDir, { recursive: true });
+    const file = join(localeDir, 'messages.json');
+    writeFileSync(file, JSON.stringify(createLaunchMessages(menuLabels)));
+    for (const { key, kind } of nonHomePages) {
+      if (kind === 'legal') {
+        writePage(
+          root,
+          locale,
+          key,
+          'Owner approved legal copy',
+          '',
+          'Owner approved legal copy',
+          'Owner approved legal copy',
+        );
+      } else if (key === 'contact') {
+        // A leftover comment naming the starter is not page copy.
+        writePage(
+          root,
+          locale,
+          key,
+          'Contact Northwind Valves for industrial valve inquiries.',
+          '// Replaced reference site copy\n',
+          'Contact Northwind Valves',
+          'Contact Northwind Valves',
+        );
+      } else {
+        writePage(
+          root,
+          locale,
+          key,
+          launchCopy,
+          '',
+          'Northwind Valves Overview',
+          'Northwind Valves Overview',
+        );
+      }
+    }
   }
 }
-// A disposable copy of the checkout's content and public files with launch-ready copy.
+// An independent minimal launch-ready fixture derived only from registered routes/locales,
+// without copying live repository content, public assets, or wrangler.jsonc.
 function launchFixture() {
   const fixture = mkdtempSync(join(tmpdir(), 'astro-copy-'));
-  cpSync(resolve('src/content'), join(fixture, 'src/content'), { recursive: true });
+  mkdirSync(join(fixture, 'src'), { recursive: true });
   cpSync(resolve('src/site-routes.ts'), join(fixture, 'src/site-routes.ts'));
-  cpSync(resolve('public'), join(fixture, 'public'), { recursive: true });
-  cpSync(resolve('wrangler.jsonc'), join(fixture, 'wrangler.jsonc'));
   writeLaunchCopy(fixture);
   return fixture;
 }
@@ -521,9 +823,19 @@ test('readiness requires nonblank identity and SEO text even after owner confirm
   }
 });
 
-test('readiness rejects template copy wherever it renders and accepts owner-rewritten copy', () => {
+test('readiness rejects template copy wherever it renders and accepts owner-rewritten copy', async () => {
   const ready = launchFixture();
   try {
+    for (const locale of contentLocales(ready)) {
+      const messages = JSON.parse(
+        readFileSync(join(ready, `src/content/${locale}/messages.json`), 'utf8'),
+      );
+      assertValidMessages(locale, messages);
+      assert.equal(messages.home.contactLink, 'Contact Northwind Valves');
+      assert.equal(messages.inquiry.form.referenceLabel, 'Reference');
+      assert.equal(messages.inquiry.form.submit, 'Send inquiry');
+      assert.equal(messages.experiment.label, 'REFERENCE SITE');
+    }
     assert.deepEqual(
       readinessIssues(productionPrerequisites, launchIdentity, pathToFileURL(`${ready}/`)),
       [],
@@ -587,6 +899,190 @@ test('readiness rejects template copy wherever it renders and accepts owner-rewr
     } finally {
       rmSync(fixture, { recursive: true, force: true });
     }
+    // Explicit negative check for residual template copy in contact.ts metadata.seo.description.
+    const contactResidual = launchFixture();
+    try {
+      writeFileSync(
+        join(contactResidual, `src/content/${locale}/contact.ts`),
+        `export default ${JSON.stringify({
+          metadata: {
+            title: 'Contact Northwind Valves',
+            updatedAt: '2026-10-25',
+            seo: {
+              title: 'Contact Northwind Valves',
+              description: 'This reference site is not ready.',
+            },
+          },
+          content: 'Contact Northwind Valves for industrial valve inquiries.',
+        })};`,
+      );
+      assert.deepEqual(
+        readinessIssues(
+          productionPrerequisites,
+          launchIdentity,
+          pathToFileURL(`${contactResidual}/`),
+        ),
+        [`${locale}/contact metadata.seo.description still contains template copy`],
+      );
+    } finally {
+      rmSync(contactResidual, { recursive: true, force: true });
+    }
+  }
+  // Independent extra registered route (about, kind: 'content'): passes cleanly with owner copy,
+  // and fails when residual template copy remains in metadata.seo.description.
+  const makeExtraRouteFixture = () => {
+    const fixture = mkdtempSync(join(tmpdir(), 'astro-extra-route-'));
+    mkdirSync(join(fixture, 'scripts'), { recursive: true });
+    mkdirSync(join(fixture, 'src/lib'), { recursive: true });
+    cpSync(resolve('scripts/readiness.mjs'), join(fixture, 'scripts/readiness.mjs'));
+    cpSync(resolve('src/lib/inquiry-hosts.ts'), join(fixture, 'src/lib/inquiry-hosts.ts'));
+    cpSync(resolve('src/lib/turnstile-keys.ts'), join(fixture, 'src/lib/turnstile-keys.ts'));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    writeFileSync(
+      join(fixture, 'src/site-routes.ts'),
+      `export const localeTable = { en: { name: 'English', ogLocale: 'en_US' } } as const;
+export const locales = Object.keys(localeTable);
+export const defaultLocale = locales[0];
+export const pages = [
+  { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+  { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+  { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+  { path: '/about', key: 'about', kind: 'content', nav: 'main', sitemap: true },
+] as const;
+export const navMenus = [];
+export function navMenuIssues() { return []; }
+`,
+    );
+    writeLaunchCopy(fixture);
+    return fixture;
+  };
+  const extraIdentity = {
+    ...launchIdentity,
+    readiness: { ownerConfirmedIdentity: true, legalReviewed: { en: true } },
+  };
+  const extraClean = makeExtraRouteFixture();
+  const extraResidual = makeExtraRouteFixture();
+  try {
+    const { readinessIssues: extraReadinessIssues } = await import(
+      pathToFileURL(join(extraClean, 'scripts/readiness.mjs')).href
+    );
+    assert.deepEqual(
+      extraReadinessIssues(productionPrerequisites, extraIdentity, pathToFileURL(`${extraClean}/`)),
+      [],
+    );
+    writeFileSync(
+      join(extraResidual, 'src/content/en/about.ts'),
+      `export default ${JSON.stringify({
+        metadata: {
+          title: 'About Northwind Valves',
+          updatedAt: '2026-10-25',
+          seo: {
+            title: 'About Northwind Valves',
+            description: 'This reference site is not ready.',
+          },
+        },
+        content: 'Northwind Valves manufactures industrial valves.',
+      })};`,
+    );
+    assert.deepEqual(
+      extraReadinessIssues(
+        productionPrerequisites,
+        extraIdentity,
+        pathToFileURL(`${extraResidual}/`),
+      ),
+      ['en/about metadata.seo.description still contains template copy'],
+    );
+  } finally {
+    rmSync(extraClean, { recursive: true, force: true });
+    rmSync(extraResidual, { recursive: true, force: true });
+  }
+  // Spanish-only (en-absent) derived fixture with arbitrary menu/page keys ("sentinel") and
+  // group ("catalogo"): neutral fixture-owned labels pass readiness and schema validation,
+  // while missing registered groups or actual starter residue fail as expected.
+  const makeSpanishMenuFixture = () => {
+    const fixture = mkdtempSync(join(tmpdir(), 'astro-es-sentinel-'));
+    mkdirSync(join(fixture, 'scripts'), { recursive: true });
+    mkdirSync(join(fixture, 'src/lib'), { recursive: true });
+    cpSync(resolve('scripts/readiness.mjs'), join(fixture, 'scripts/readiness.mjs'));
+    cpSync(resolve('src/lib/inquiry-hosts.ts'), join(fixture, 'src/lib/inquiry-hosts.ts'));
+    cpSync(resolve('src/lib/turnstile-keys.ts'), join(fixture, 'src/lib/turnstile-keys.ts'));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    writeFileSync(
+      join(fixture, 'src/site-routes.ts'),
+      frozenSiteRoutes({
+        localeTableCode: `{ es: { name: 'Español', ogLocale: 'es_ES' } }`,
+        extraPagesCode: `{ key: 'sentinel', path: '/sentinel', kind: 'content', nav: 'main', sitemap: true }`,
+        navMenusCode: `[
+  {
+    key: 'sentinel',
+    groups: [
+      {
+        key: 'catalogo',
+        links: [{ page: 'contact' }],
+      },
+    ],
+  },
+]`,
+      }),
+    );
+    writeLaunchCopy(fixture);
+    return fixture;
+  };
+  const spanishIdentity = {
+    ...launchIdentity,
+    readiness: { ownerConfirmedIdentity: true, legalReviewed: { es: true } },
+  };
+  const esClean = makeSpanishMenuFixture();
+  const esMissingGroup = makeSpanishMenuFixture();
+  const esResidual = makeSpanishMenuFixture();
+  try {
+    const { readinessIssues: esReadinessIssues } = await import(
+      pathToFileURL(join(esClean, 'scripts/readiness.mjs')).href
+    );
+    const cleanMessages = JSON.parse(
+      readFileSync(join(esClean, 'src/content/es/messages.json'), 'utf8'),
+    );
+    assertValidMessages('es', cleanMessages);
+    assert.equal(cleanMessages.navigation.menus.sentinel.label, 'Menu 1');
+    assert.equal(cleanMessages.navigation.menus.sentinel.groups.catalogo, 'Group 1');
+    assert.equal(cleanMessages.home.contactLink, 'Contact Northwind Valves');
+    assert.deepEqual(
+      esReadinessIssues(productionPrerequisites, spanishIdentity, pathToFileURL(`${esClean}/`)),
+      [],
+    );
+    // Missing registered group in navigation.menus fails readiness; missing groups object fails schema.
+    const missingGroupFile = join(esMissingGroup, 'src/content/es/messages.json');
+    const missingGroupMessages = JSON.parse(readFileSync(missingGroupFile, 'utf8'));
+    delete missingGroupMessages.navigation.menus.sentinel.groups.catalogo;
+    writeFileSync(missingGroupFile, JSON.stringify(missingGroupMessages));
+    assert.deepEqual(
+      esReadinessIssues(
+        productionPrerequisites,
+        spanishIdentity,
+        pathToFileURL(`${esMissingGroup}/`),
+      ),
+      ['es/messages navigation.menus.sentinel.groups.catalogo is missing'],
+    );
+    const missingGroupsSchema = structuredClone(cleanMessages);
+    delete missingGroupsSchema.navigation.menus.sentinel.groups;
+    assert.throws(
+      () => assertValidMessages('es', missingGroupsSchema),
+      /Invalid messages for "es"[\s\S]*groups/,
+    );
+    // Actual starter residue in Spanish-only derived copy fails readiness.
+    const residualFile = join(esResidual, 'src/content/es/messages.json');
+    const residualMessages = JSON.parse(readFileSync(residualFile, 'utf8'));
+    residualMessages.home.description = 'This reference site is not ready.';
+    writeFileSync(residualFile, JSON.stringify(residualMessages));
+    assert.deepEqual(
+      esReadinessIssues(productionPrerequisites, spanishIdentity, pathToFileURL(`${esResidual}/`)),
+      ['es/messages home.description still contains template copy'],
+    );
+  } finally {
+    rmSync(esClean, { recursive: true, force: true });
+    rmSync(esMissingGroup, { recursive: true, force: true });
+    rmSync(esResidual, { recursive: true, force: true });
   }
   // The starter's Worker name, frozen, in an otherwise launch-ready copy.
   const named = launchFixture();
@@ -1085,7 +1581,7 @@ test('build and readiness reject blank metadata.title on enabled non-home pages 
       readinessIssues(productionPrerequisites, launchIdentity, pathToFileURL(`${fixture}/`)),
       [],
     );
-    await loadSite(fixture);
+    const initial = await loadSite(fixture);
 
     for (const locale of locales) {
       for (const page of ['contact', 'privacy']) {
@@ -1139,7 +1635,10 @@ test('build and readiness reject blank metadata.title on enabled non-home pages 
           // Restoring a valid non-empty title succeeds again.
           writeFileSync(file, original);
           const loaded = await loadSite(fixture);
-          assert.equal(loaded.pageContent(locale, page).metadata.title, page);
+          assert.equal(
+            loaded.pageContent(locale, page).metadata.title,
+            initial.pageContent(locale, page).metadata.title,
+          );
         } finally {
           writeFileSync(file, original);
         }
@@ -1802,12 +2301,199 @@ test('writeDerivedSite adapts to existing navMenus, menu key collisions, non-es 
         const uniquePaths = new Set(loaded.pages.map((page) => page.path));
         assert.equal(uniquePaths.size, loaded.pages.length);
         assert.equal(loaded.pageContent('en', 'company').metadata.title, 'Company Profile');
+        assert.equal(loaded.pageContent('en', 'company').metadata.faq, undefined);
+        const fixtureGuide = loaded.pages.find((page) => page.key === 'fixture-guide');
+        assert.ok(fixtureGuide, 'dedicated fixture page is added when /about already exists');
+        assert.equal(fixtureGuide.path, '/fixture-guide');
+        assert.equal(fixtureGuide.kind, 'content');
+        assert.equal('nav' in fixtureGuide ? fixtureGuide.nav : undefined, undefined);
+        const fixtureGuideContent = loaded.pageContent('en', 'fixture-guide');
+        assert.ok(
+          [...fixtureGuideContent.content.matchAll(/^## (.+)$/gm)].length > 0,
+          'dedicated fixture page has h2 sections for TOC',
+        );
+        assert.ok(
+          (fixtureGuideContent.metadata.faq?.length ?? 0) > 0,
+          'dedicated fixture page has FAQ items for FAQPage verification',
+        );
         const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
         assert.ok(fixtureMenu, 'fixture resources menu is added');
         const pageLinks = fixtureMenu.groups.flatMap((group) =>
           group.links.filter((link) => 'page' in link).map((link) => link.page),
         );
         assert.deepEqual(pageLinks, ['company', 'terms']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'avoids fixture-guide key and path collisions when /about and fixture-guide already exist',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        extraPagesCode: [
+          "{ key: 'company', path: '/about', kind: 'content', nav: 'main', sitemap: true },",
+          "{ key: 'fixture-guide', path: '/fixture-guide', kind: 'content', sitemap: true },",
+          "{ key: 'other', path: '/fixture-guide-2', kind: 'content', sitemap: true },",
+        ].join('\n  '),
+        extraPagesByLocale: {
+          en: {
+            company: 'Company Profile',
+            'fixture-guide': 'Owner Guide',
+            other: 'Owner Other',
+          },
+          es: {
+            company: 'Perfil de Empresa',
+            'fixture-guide': 'Guía Propia',
+            other: 'Otra Página',
+          },
+        },
+      });
+      try {
+        const derived = writeDerivedSite(dir);
+        const loaded = await loadSite(derived);
+        const uniqueKeys = new Set(loaded.pages.map((page) => page.key));
+        const uniquePaths = new Set(loaded.pages.map((page) => page.path));
+        assert.equal(uniqueKeys.size, loaded.pages.length);
+        assert.equal(uniquePaths.size, loaded.pages.length);
+        assert.equal(loaded.pageContent('en', 'company').metadata.title, 'Company Profile');
+        assert.equal(loaded.pageContent('en', 'fixture-guide').metadata.title, 'Owner Guide');
+        assert.equal(loaded.pageContent('en', 'other').metadata.title, 'Owner Other');
+        const dedicated = loaded.pages.find((page) => page.key === 'fixture-guide-3');
+        assert.ok(dedicated, 'picks first non-colliding key and path');
+        assert.equal(dedicated.path, '/fixture-guide-3');
+        assert.equal(dedicated.kind, 'content');
+        const content = loaded.pageContent('en', 'fixture-guide-3');
+        assert.ok([...content.content.matchAll(/^## (.+)$/gm)].length > 0);
+        assert.ok((content.metadata.faq?.length ?? 0) > 0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'preserves unregistered about.ts draft untouched and unregistered while creating a main-nav fixture page',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+      });
+      const draftBody = `export default ${JSON.stringify(
+        {
+          metadata: {
+            title: 'Unregistered About Draft',
+            description: 'Draft without headings or FAQ.',
+            updatedAt: '2026-10-01',
+            seo: { title: 'Unregistered About Draft', description: 'Draft SEO description.' },
+          },
+          content: 'Plain draft body with no secondary headings.',
+        },
+        null,
+        2,
+      )};\n`;
+      const sourceDraft = join(dir, 'src/content/en/about.ts');
+      writeFileSync(sourceDraft, draftBody);
+      try {
+        const derived = writeDerivedSite(dir);
+        const derivedDraft = join(derived, 'src/content/en/about.ts');
+        assert.equal(readFileSync(sourceDraft, 'utf8'), draftBody);
+        assert.equal(readFileSync(derivedDraft, 'utf8'), draftBody);
+        const loaded = await loadSite(derived);
+        assert.equal(
+          loaded.pages.some((page) => page.key === 'about' || page.path === '/about'),
+          false,
+          'unregistered about.ts draft must stay unregistered in site-routes.ts',
+        );
+        const fixtureGuide = loaded.pages.find((page) => page.key === 'fixture-guide');
+        assert.ok(fixtureGuide, 'selects fixture-guide when unregistered about.ts exists');
+        assert.equal(fixtureGuide.path, '/fixture-guide');
+        assert.equal(fixtureGuide.kind, 'content');
+        assert.equal(fixtureGuide.nav, 'main');
+        const content = loaded.pageContent('en', 'fixture-guide');
+        assert.ok([...content.content.matchAll(/^## (.+)$/gm)].length > 0);
+        assert.ok((content.metadata.faq?.length ?? 0) > 0);
+        const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
+        assert.ok(fixtureMenu, 'fixture resources menu is added');
+        const pageLinks = fixtureMenu.groups.flatMap((group) =>
+          group.links.filter((link) => 'page' in link).map((link) => link.page),
+        );
+        assert.deepEqual(pageLinks, ['fixture-guide', 'terms']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  await suite.test(
+    'skips unregistered about and fixture-guide content files across extensions and preserves their exact bytes',
+    async () => {
+      const dir = makeFrozenSite({
+        siteLocales: ['en', 'es'],
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+      });
+      const aboutDraft = `export default ${JSON.stringify({
+        metadata: {
+          title: 'Draft About',
+          updatedAt: '2026-10-01',
+          seo: { title: 'Draft About', description: 'Unregistered about draft.' },
+        },
+        content: 'Unregistered about draft content.',
+      })};\n`;
+      const guideDraft = `export default ${JSON.stringify({
+        metadata: {
+          title: 'Draft Guide',
+          updatedAt: '2026-10-01',
+          seo: { title: 'Draft Guide', description: 'Unregistered fixture-guide draft.' },
+        },
+        content: 'Unregistered fixture-guide draft content.',
+      })};\n`;
+      const guide2MdxDraft = '# Unregistered MDX draft\n\nKeep exact bytes.\n';
+      const draftFiles = [
+        ['src/content/en/about.ts', aboutDraft],
+        ['src/content/en/fixture-guide.ts', guideDraft],
+        ['src/content/en/fixture-guide-2.mdx', guide2MdxDraft],
+      ];
+      for (const [relPath, bytes] of draftFiles) writeFileSync(join(dir, relPath), bytes);
+      try {
+        const derived = writeDerivedSite(dir);
+        for (const [relPath, bytes] of draftFiles) {
+          assert.equal(readFileSync(join(dir, relPath), 'utf8'), bytes);
+          assert.equal(readFileSync(join(derived, relPath), 'utf8'), bytes);
+        }
+        const loaded = await loadSite(derived);
+        for (const slug of ['about', 'fixture-guide', 'fixture-guide-2']) {
+          assert.equal(
+            loaded.pages.some((page) => page.key === slug || page.path === `/${slug}`),
+            false,
+            `unregistered ${slug} draft must stay unregistered`,
+          );
+        }
+        const fixtureGuide3 = loaded.pages.find((page) => page.key === 'fixture-guide-3');
+        assert.ok(fixtureGuide3, 'picks first free synthetic page after unregistered collisions');
+        assert.equal(fixtureGuide3.path, '/fixture-guide-3');
+        assert.equal(fixtureGuide3.kind, 'content');
+        assert.equal(fixtureGuide3.nav, 'main');
+        const content = loaded.pageContent('en', 'fixture-guide-3');
+        assert.ok([...content.content.matchAll(/^## (.+)$/gm)].length > 0);
+        assert.ok((content.metadata.faq?.length ?? 0) > 0);
+        const fixtureMenu = loaded.navMenus.find((menu) => menu.key === 'resources');
+        const pageLinks = fixtureMenu.groups.flatMap((group) =>
+          group.links.filter((link) => 'page' in link).map((link) => link.page),
+        );
+        assert.deepEqual(pageLinks, ['fixture-guide-3', 'terms']);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
