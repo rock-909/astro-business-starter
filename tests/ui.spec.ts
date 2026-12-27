@@ -1442,9 +1442,10 @@ test('current-page navigation indicators use non-color cues across themes, hover
   }
 
   // Submenu active link indicators (derived site configures navMenus).
-  const firstMenu = site.navMenus.find((menu) =>
+  const firstMenuIndex = site.navMenus.findIndex((menu) =>
     menu.groups.some((group) => group.links.some((link) => 'page' in link)),
   );
+  const firstMenu = firstMenuIndex >= 0 ? site.navMenus[firstMenuIndex] : undefined;
   const firstMenuPage = firstMenu?.groups
     .flatMap((group) => group.links)
     .find((link): link is { page: Site['pages'][number]['key'] } => 'page' in link);
@@ -1534,9 +1535,8 @@ test('current-page navigation indicators use non-color cues across themes, hover
       .click();
     const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
     await expect(drawer).toBeVisible();
-    const section = drawer.locator('details.mobile-group', {
-      has: page.getByText(labels.label, { exact: true }),
-    });
+    const section = drawer.locator('details.mobile-group').nth(firstMenuIndex);
+    await expect(section.locator(':scope > summary.mobile-nav-item')).toHaveText(labels.label);
     await section.locator(':scope > summary').click();
     const activeMobileSubs = await section
       .locator(`.mobile-sub-link[aria-current="page"][href="${expectedHref}"]`)
@@ -1897,17 +1897,26 @@ test('submenu parent triggers keep non-color active-section cues across desktop,
         window.rgba(getComputedStyle(el).backgroundColor),
       );
 
-      for (const menu of matchingMenus) {
+      const mobileGroups = drawer.locator('details.mobile-group');
+      await expect(mobileGroups).toHaveCount(site.navMenus.length);
+      for (const [menuIndex, menu] of site.navMenus.entries()) {
         const labels = site.menuLabels(locale, menu);
-        const group = drawer.locator('details.mobile-group', {
-          has: page.getByText(labels.label, { exact: true }),
-        });
+        const group = mobileGroups.nth(menuIndex);
+        const isActive = menuContainsPage(menu, targetPageKey);
         await expect(group, `${locale} ${theme} mobile group starts collapsed`).not.toHaveAttribute(
           'open',
         );
         const summary = group.locator(':scope > summary.mobile-nav-item');
-        await expect(summary).toHaveAttribute('data-active-section', 'true');
+        await expect(summary).toHaveText(labels.label);
         await expect(summary).not.toHaveAttribute('aria-current');
+        if (!isActive) {
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          const inactive = await mobileLook(summary);
+          expect(inactive.borderLeftWidth, `${locale} ${theme} mobile inactive border`).toBe('0px');
+          expect(inactive.fontWeight, `${locale} ${theme} mobile inactive weight`).toBe(500);
+          continue;
+        }
+        await expect(summary).toHaveAttribute('data-active-section', 'true');
         const style = await mobileLook(summary);
         expect(style.color, `${locale} ${theme} mobile active-section color`).toBe(fgColor);
         expect(style.fontWeight, `${locale} ${theme} mobile active-section weight`).toBe(600);
@@ -1987,13 +1996,20 @@ test('submenu parent triggers keep non-color active-section cues across desktop,
       await noJsPage.goto(targetHref);
       await assertAriaCurrentLinksOnly(noJsPage);
       await noJsPage.locator('[data-mobile-fallback] > summary').click();
-      for (const menu of matchingMenus) {
+      const noJsGroups = noJsPage.locator('[data-mobile-fallback-panel] details.mobile-group');
+      await expect(noJsGroups).toHaveCount(site.navMenus.length);
+      for (const [menuIndex, menu] of site.navMenus.entries()) {
         const labels = site.menuLabels(locale, menu);
-        const group = noJsPage.locator('[data-mobile-fallback-panel] details.mobile-group', {
-          has: noJsPage.getByText(labels.label, { exact: true }),
-        });
+        const group = noJsGroups.nth(menuIndex);
+        const isActive = menuContainsPage(menu, targetPageKey);
         await expect(group).not.toHaveAttribute('open');
         const summary = group.locator(':scope > summary.mobile-nav-item');
+        await expect(summary).toHaveText(labels.label);
+        await expect(summary).not.toHaveAttribute('aria-current');
+        if (!isActive) {
+          await expect(summary).not.toHaveAttribute('data-active-section');
+          continue;
+        }
         await expect(summary).toHaveAttribute('data-active-section', 'true');
         const noJsMobileStyle = () =>
           summary.evaluate((element) => {
