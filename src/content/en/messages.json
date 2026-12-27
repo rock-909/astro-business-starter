@@ -100,8 +100,12 @@
         "verificationRequired": "Complete security verification to enable sending.",
         "verificationExpired": "Complete security verification again to enable sending.",
         "verificationUnavailable": "Security verification is unavailable right now.",
-        "submitting": "Sending your inquiry…",
         "cooldown": "Wait about a minute before sending another inquiry."
+      },
+      "draft": {
+        "restored": "Draft restored from this session.",
+        "discard": "Discard draft",
+        "discardFailed": "Could not clear the saved draft from browser storage. Your restored details may return if you reload; try again."
       },
       "success": "Received. The team can review your inquiry and respond with the next useful step or the details still needed.",
       "referenceLabel": "Reference",
