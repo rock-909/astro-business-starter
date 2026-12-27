@@ -33,10 +33,17 @@ import {
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 import ts from 'typescript';
+import { testBuildEnv, testOfflineEnv } from './site-config.mjs';
 
 export const testBuildDir = '.test-build';
 export const templateRoot = `${testBuildDir}/template`;
 export const derivedRoot = `${testBuildDir}/derived-site`;
+
+export const testBuildProcessEnv = (baseEnv = process.env) => ({
+  ...baseEnv,
+  ...testBuildEnv,
+  ...testOfflineEnv,
+});
 
 const coreStagedEntries = ['src', 'scripts', 'astro.config.mjs', 'wrangler.jsonc', 'tsconfig.json'];
 
@@ -175,9 +182,10 @@ const ensureWritableOwnedTree = (entryPath) => {
   if (stat.isFile() && (stat.mode & 0o600) !== 0o600) chmodSync(entryPath, stat.mode | 0o600);
 };
 
-const isSafeStagedRelativeTarget = (value) => {
+const isSafeStagedRelativeTarget = (value, stagedExtraFiles = null) => {
   if (typeof value !== 'string' || !value.startsWith('./') || value.includes('\\')) return false;
   if (value === './package.json') return true;
+  if (stagedExtraFiles?.has(value)) return true;
   const segments = value.slice(2).split('/');
   return (
     segments.length >= 2 &&
@@ -189,9 +197,9 @@ const isSafeStagedRelativeTarget = (value) => {
   );
 };
 
-const isSafeImportTarget = (value) => {
+const isSafeImportTarget = (value, stagedExtraFiles = null) => {
   if (typeof value !== 'string' || value.length === 0 || value.includes('\\')) return false;
-  if (value.startsWith('./')) return isSafeStagedRelativeTarget(value);
+  if (value.startsWith('./')) return isSafeStagedRelativeTarget(value, stagedExtraFiles);
   if (value.startsWith('node:')) {
     const builtin = value.slice(5);
     return (
@@ -223,11 +231,11 @@ const isSafeImportTarget = (value) => {
 // Validates each `#...` import mapping atomically so conditional objects and fallback arrays
 // either keep their exact original branch order or are omitted whole (never silently falling
 // through to a later branch when an earlier branch targets an unstaged or private path).
-const isSafeImportValue = (value) => {
+const isSafeImportValue = (value, stagedExtraFiles = null) => {
   if (value === null) return true;
-  if (typeof value === 'string') return isSafeImportTarget(value);
+  if (typeof value === 'string') return isSafeImportTarget(value, stagedExtraFiles);
   if (Array.isArray(value))
-    return value.length > 0 && value.every((item) => isSafeImportValue(item));
+    return value.length > 0 && value.every((item) => isSafeImportValue(item, stagedExtraFiles));
   if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
     const entries = Object.entries(value);
     return (
@@ -237,7 +245,7 @@ const isSafeImportValue = (value) => {
           key !== '__proto__' &&
           key !== 'constructor' &&
           key !== 'prototype' &&
-          isSafeImportValue(nested),
+          isSafeImportValue(nested, stagedExtraFiles),
       )
     );
   }
@@ -296,23 +304,30 @@ const readSafePackageExports = (rawExports) => {
   return safeEntries.length > 0 ? Object.fromEntries(safeEntries) : undefined;
 };
 
-const readSafePackageMetadata = (repo) => {
+const readRawPackageJson = (repo) => {
   const pkgPath = resolve(repo, 'package.json');
   let stat;
   try {
     stat = lstatSync(pkgPath);
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return {};
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')
+      return null;
     throw error;
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) return {};
+  if (stat.isSymbolicLink() || !stat.isFile()) return null;
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(pkgPath, 'utf8'));
   } catch {
-    return {};
+    return null;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return parsed;
+};
+
+const readSafePackageMetadata = (repo, stagedExtraFiles = null) => {
+  const parsed = readRawPackageJson(repo);
+  if (!parsed) return {};
   const metadata = {};
   if (
     typeof parsed.name === 'string' &&
@@ -338,7 +353,7 @@ const readSafePackageMetadata = (repo) => {
     const safeEntries = [];
     for (const [key, value] of Object.entries(rawImports)) {
       if (!key.startsWith('#') || key === '#' || key === '#/') continue;
-      if (isSafeImportValue(value)) safeEntries.push([key, value]);
+      if (isSafeImportValue(value, stagedExtraFiles)) safeEntries.push([key, value]);
     }
     if (safeEntries.length > 0) metadata.imports = Object.fromEntries(safeEntries);
   }
@@ -347,7 +362,7 @@ const readSafePackageMetadata = (repo) => {
   return metadata;
 };
 
-const extractRelativeSpecifiers = (filePath, text) => {
+const extractConfigSpecifiers = (filePath, text) => {
   const sourceFile = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
   const specifiers = [];
   const visit = (node) => {
@@ -371,7 +386,7 @@ const extractRelativeSpecifiers = (filePath, text) => {
   visit(sourceFile);
   return specifiers.filter(
     (specifier) =>
-      (specifier.startsWith('./') || specifier.startsWith('../')) &&
+      (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('#')) &&
       !specifier.includes('\\') &&
       !specifier.includes('\0'),
   );
@@ -423,29 +438,93 @@ const resolveSafeLocalConfigImport = (repoRoot, fromFile, specifier) => {
   return null;
 };
 
+const collectSafePackageImportTargets = (repoRoot, value) => {
+  const targets = [];
+  const pkgAnchor = join(repoRoot, 'package.json');
+  const visit = (node) => {
+    if (node === null) return true;
+    if (typeof node === 'string') {
+      if (isSafeImportTarget(node)) {
+        if (node.startsWith('./') && node !== './package.json' && !node.includes('*')) {
+          const resolved = resolveSafeLocalConfigImport(repoRoot, pkgAnchor, node);
+          if (resolved) targets.push({ target: node, resolved });
+        }
+        return true;
+      }
+      if (!node.startsWith('./') || node.includes('*') || node.includes('\\')) return false;
+      const relSegments = node.slice(2).split('/');
+      if (
+        relSegments.some(
+          (segment) =>
+            segment.length === 0 || segment === '.' || segment === '..' || isPrivateEntry(segment),
+        )
+      )
+        return false;
+      const resolved = resolveSafeLocalConfigImport(repoRoot, pkgAnchor, node);
+      if (!resolved) return false;
+      targets.push({ target: node, resolved });
+      return true;
+    }
+    if (Array.isArray(node)) return node.length > 0 && node.every((item) => visit(item));
+    if (node && typeof node === 'object' && Object.getPrototypeOf(node) === Object.prototype) {
+      const entries = Object.entries(node);
+      return (
+        entries.length > 0 &&
+        entries.every(
+          ([key, nested]) =>
+            key !== '__proto__' && key !== 'constructor' && key !== 'prototype' && visit(nested),
+        )
+      );
+    }
+    return false;
+  };
+  return visit(value) ? targets : null;
+};
+
 const stageAstroConfigImports = (repo, root) => {
   const repoRoot = resolve(repo);
   const configFile = resolve(repoRoot, 'astro.config.mjs');
+  const rawPkg = readRawPackageJson(repoRoot);
+  const rawImports =
+    rawPkg?.imports &&
+    typeof rawPkg.imports === 'object' &&
+    !Array.isArray(rawPkg.imports) &&
+    Object.getPrototypeOf(rawPkg.imports) === Object.prototype
+      ? rawPkg.imports
+      : null;
   const queue = [configFile];
   const visited = new Set([configFile]);
   const copied = new Set();
+  const stagedExtraFiles = new Set();
+  const stageAndQueue = (resolved, exactTarget = null) => {
+    if (!resolved.alreadyStaged && !copied.has(resolved.relPath)) {
+      copied.add(resolved.relPath);
+      writeOwnedFile(root, join(root, resolved.relPath), readFileSync(resolved.candidate));
+    }
+    if (exactTarget && !resolved.alreadyStaged) stagedExtraFiles.add(exactTarget);
+    if (!visited.has(resolved.candidate)) {
+      visited.add(resolved.candidate);
+      queue.push(resolved.candidate);
+    }
+  };
   while (queue.length > 0) {
     const currentFile = queue.shift();
     if (!currentFile || !jsConfigExtensions.has(extname(currentFile))) continue;
     const text = readFileSync(currentFile, 'utf8');
-    for (const specifier of extractRelativeSpecifiers(currentFile, text)) {
+    for (const specifier of extractConfigSpecifiers(currentFile, text)) {
+      if (specifier.startsWith('#')) {
+        if (!rawImports || !Object.hasOwn(rawImports, specifier)) continue;
+        const targets = collectSafePackageImportTargets(repoRoot, rawImports[specifier]);
+        if (!targets) continue;
+        for (const { target, resolved } of targets) stageAndQueue(resolved, target);
+        continue;
+      }
       const resolved = resolveSafeLocalConfigImport(repoRoot, currentFile, specifier);
       if (!resolved) continue;
-      if (!resolved.alreadyStaged && !copied.has(resolved.relPath)) {
-        copied.add(resolved.relPath);
-        writeOwnedFile(root, join(root, resolved.relPath), readFileSync(resolved.candidate));
-      }
-      if (!visited.has(resolved.candidate)) {
-        visited.add(resolved.candidate);
-        queue.push(resolved.candidate);
-      }
+      stageAndQueue(resolved);
     }
   }
+  return stagedExtraFiles;
 };
 
 export const testBuildConfigFile = 'astro.test-build.config.mjs';
@@ -556,9 +635,11 @@ if (
 }
 
 const outDir = resolve(root, 'dist');
+const cacheDir = resolve(root, '.astro/cache');
 export default {
   ...raw,
   outDir,
+  cacheDir,
   build: {
     ...(raw.build && typeof raw.build === 'object' ? raw.build : {}),
     client: resolve(outDir, 'client'),
@@ -569,14 +650,24 @@ export default {
 
 /**
  * Writes an owned Astro wrapper config inside a staged test root that confines `outDir`,
- * `build.client`, and `build.server` to `<root>/dist` and fails closed on external/symlinked
- * `publicDir` / `srcDir` / `root`, returning the CLI flags for `astro build`.
+ * `cacheDir`, `build.client`, and `build.server` to `<root>` and fails closed on
+ * external/symlinked `publicDir` / `srcDir` / `root`, returning the CLI flags for
+ * `astro sync` / `astro check`.
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function astroConfigFlags(root) {
+  writeOwnedFile(root, join(root, testBuildConfigFile), confinedAstroConfigSource);
+  return ['--config', testBuildConfigFile];
+}
+
+/**
+ * Returns the confined CLI flags for `astro build` in a staged test root.
  * @param {string} root
  * @returns {string[]}
  */
 export function astroBuildFlags(root) {
-  writeOwnedFile(root, join(root, testBuildConfigFile), confinedAstroConfigSource);
-  return ['--config', testBuildConfigFile, '--outDir', resolve(root, 'dist')];
+  return [...astroConfigFlags(root), '--outDir', resolve(root, 'dist')];
 }
 
 const publicDirProbeSentinel = '__ASTRO_PUBLIC_DIR_JSON__';
@@ -618,11 +709,7 @@ const readAstroConfigPublicDirs = (root) => {
     {
       cwd: root,
       encoding: 'utf8',
-      env: {
-        ...process.env,
-        ASTRO_TELEMETRY_DISABLED: '1',
-        WRANGLER_SEND_METRICS: 'false',
-      },
+      env: testBuildProcessEnv(),
     },
   );
   if (result.error || result.status !== 0) return null;
@@ -781,8 +868,8 @@ function stageSiteWithMeta(repo, targetRoot, { filter, assertTestBuildDir = true
     });
     if (existsSync(stagedEntry)) ensureWritableOwnedTree(stagedEntry);
   }
-  stageAstroConfigImports(repo, root);
-  const safePkg = readSafePackageMetadata(repo);
+  const stagedExtraFiles = stageAstroConfigImports(repo, root);
+  const safePkg = readSafePackageMetadata(repo, stagedExtraFiles);
   writeOwnedFile(
     root,
     join(root, 'package.json'),

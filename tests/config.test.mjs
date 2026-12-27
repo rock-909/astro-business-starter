@@ -25,6 +25,7 @@ import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import {
   astroBuildFlags,
+  astroConfigFlags,
   clearTestBuildRoots,
   derivedRoot,
   minimalPng,
@@ -4026,13 +4027,17 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
     );
 
     const astroBin = resolve('node_modules/astro/bin/astro.mjs');
-    const runSync = (cwd) =>
-      spawnSync(process.execPath, [astroBin, 'sync'], {
-        cwd,
-        encoding: 'utf8',
-        env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
-        ...testBuildSpawnOptions,
-      });
+    const runSync = (cwd, useWrapper = false) =>
+      spawnSync(
+        process.execPath,
+        [astroBin, 'sync', ...(useWrapper ? astroConfigFlags(cwd) : [])],
+        {
+          cwd,
+          encoding: 'utf8',
+          env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+          ...testBuildSpawnOptions,
+        },
+      );
 
     const sourceSync = runSync(tempRepo);
     assert.ifError(sourceSync.error);
@@ -4049,7 +4054,47 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
       assert.ok(existsSync(join(staged, 'config/brand.json')));
       assert.ok(!existsSync(join(staged, '.env.local')));
       assert.ok(!existsSync(join(staged, 'linked-helper.mjs')));
-      const syncRes = runSync(staged);
+      const syncRes = runSync(staged, true);
+      assert.ifError(syncRes.error);
+      assert.equal(syncRes.status, 0, `${syncRes.stdout}\n${syncRes.stderr}`);
+    }
+
+    // Same internal file (`config/brand.mjs`) imported via `#brand` in package.json `imports`
+    // behaves identically to relative import, staging `config/brand.mjs` + transitive
+    // `config/brand.json` while atomically omitting `#brand-unsafe` (which branches on a symlink).
+    const pkg = JSON.parse(readFileSync(join(tempRepo, 'package.json'), 'utf8'));
+    writeFileSync(
+      join(tempRepo, 'package.json'),
+      JSON.stringify(
+        {
+          ...pkg,
+          imports: {
+            '#brand': './config/brand.mjs',
+            '#brand-unsafe': { node: './linked-helper.mjs', default: './config/brand.mjs' },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      `import { brandCompressHtml } from '#brand';\n${configSource.replace(
+        "trailingSlash: 'never'",
+        "trailingSlash: 'never',\n  compressHTML: brandCompressHtml",
+      )}`,
+    );
+    const hashSourceSync = runSync(tempRepo);
+    assert.ifError(hashSourceSync.error);
+    assert.equal(hashSourceSync.status, 0, `${hashSourceSync.stdout}\n${hashSourceSync.stderr}`);
+    for (const staged of [writeTemplateSite(tempRepo), writeDerivedSite(tempRepo)]) {
+      assert.ok(existsSync(join(staged, 'config/brand.mjs')));
+      assert.ok(existsSync(join(staged, 'config/brand.json')));
+      assert.ok(!existsSync(join(staged, 'linked-helper.mjs')));
+      const stagedPkg = JSON.parse(readFileSync(join(staged, 'package.json'), 'utf8'));
+      assert.deepEqual(stagedPkg.imports, { '#brand': './config/brand.mjs' });
+      const syncRes = runSync(staged, true);
       assert.ifError(syncRes.error);
       assert.equal(syncRes.status, 0, `${syncRes.stdout}\n${syncRes.stderr}`);
     }
@@ -4067,7 +4112,7 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
     );
     const unsafeStaged = writeTemplateSite(tempRepo);
     assert.ok(!existsSync(join(unsafeStaged, 'linked-helper.mjs')));
-    const unsafeSync = runSync(unsafeStaged);
+    const unsafeSync = runSync(unsafeStaged, true);
     assert.ifError(unsafeSync.error);
     assert.notEqual(
       unsafeSync.status,
@@ -4080,23 +4125,28 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
   }
 });
 
-test('scripts/build-test.mjs confines custom outDir, build.server, and build.client and fails closed on external publicDir', () => {
+test('scripts/build-test.mjs confines custom outDir, cacheDir, build.server, and build.client and fails closed on external publicDir', () => {
   const tempRepo = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-repo-'));
   const customOutDir = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-target-'));
+  const protectedCacheDir = mkdtempSync(join(tmpdir(), 'astro-custom-cache-target-'));
   const protectedServerDir = mkdtempSync(join(tmpdir(), 'astro-custom-server-target-'));
   const protectedClientDir = mkdtempSync(join(tmpdir(), 'astro-custom-client-target-'));
   const externalPublicDir = mkdtempSync(join(tmpdir(), 'astro-external-public-target-'));
   const outMarkerPath = join(customOutDir, 'marker.txt');
+  const cacheMarkerPath = join(protectedCacheDir, 'cache-marker.txt');
   const serverMarkerPath = join(protectedServerDir, 'server-marker.txt');
   const clientMarkerPath = join(protectedClientDir, 'client-marker.txt');
   const markerBytes = 'harmless-custom-outdir-marker\n';
   try {
     stageFixtureSite(tempRepo);
     writeFileSync(outMarkerPath, markerBytes);
+    writeFileSync(cacheMarkerPath, markerBytes);
     writeFileSync(serverMarkerPath, markerBytes);
     writeFileSync(clientMarkerPath, markerBytes);
     writeFileSync(join(externalPublicDir, 'leaked-sentinel.txt'), 'external-public-sentinel\n');
-    // Protect custom server/client dirs so any attempted write (e.g. `.prerender`) fails hard.
+    // Protect custom cache/server/client dirs so any attempted write (e.g. `vite-sync` or
+    // `.prerender`) fails hard.
+    chmodSync(protectedCacheDir, 0o555);
     chmodSync(protectedServerDir, 0o555);
     chmodSync(protectedClientDir, 0o555);
 
@@ -4110,10 +4160,11 @@ test('scripts/build-test.mjs confines custom outDir, build.server, and build.cli
       join(tempRepo, 'astro.config.mjs'),
       baseConfigSource.replace(
         'export default defineConfig({',
-        `export default defineConfig({\n  outDir: ${JSON.stringify(customOutDir)},\n  build: { server: ${JSON.stringify(protectedServerDir)}, client: ${JSON.stringify(protectedClientDir)} },`,
+        `export default defineConfig({\n  outDir: ${JSON.stringify(customOutDir)},\n  cacheDir: ${JSON.stringify(protectedCacheDir)},\n  build: { server: ${JSON.stringify(protectedServerDir)}, client: ${JSON.stringify(protectedClientDir)} },`,
       ),
     );
     const buildTestScript = resolve('scripts/build-test.mjs');
+    const astroBin = resolve('node_modules/astro/bin/astro.mjs');
     const runBuildTest = () =>
       spawnSync(process.execPath, [buildTestScript], {
         cwd: tempRepo,
@@ -4122,17 +4173,37 @@ test('scripts/build-test.mjs confines custom outDir, build.server, and build.cli
         maxBuffer: 8 * 1024 * 1024,
       });
 
-    // 1. Success path: custom outDir, protected build.server, and protected build.client stay
-    // byte-for-byte untouched while real adapter outputs and default `public/` assets land inside
-    // `.test-build/*/dist`.
+    // 1. Success path: custom outDir, protected cacheDir, protected build.server, and protected
+    // build.client stay byte-for-byte untouched across build + check + sync while real adapter
+    // outputs and default `public/` assets land inside `.test-build/*/dist`.
     const defaultProbeBytes = 'default-public-probe-bytes-v1\n';
     writeFileSync(join(tempRepo, 'public/default-public-probe.txt'), defaultProbeBytes);
     const okRun = runBuildTest();
     assert.ifError(okRun.error);
     assert.equal(okRun.status, 0, `${okRun.stdout}\n${okRun.stderr}`);
     assert.equal(readFileSync(outMarkerPath, 'utf8'), markerBytes);
+    assert.equal(readFileSync(cacheMarkerPath, 'utf8'), markerBytes);
+    assert.deepEqual(readdirSync(protectedCacheDir), ['cache-marker.txt']);
     assert.equal(readFileSync(serverMarkerPath, 'utf8'), markerBytes);
     assert.equal(readFileSync(clientMarkerPath, 'utf8'), markerBytes);
+    // Direct staged `astro sync` and `astro check` with `astroConfigFlags` must also keep
+    // `protectedCacheDir` untouched.
+    for (const subcommand of ['sync', 'check']) {
+      const stagedTemplateDir = join(tempRepo, templateRoot);
+      const res = spawnSync(
+        process.execPath,
+        [astroBin, subcommand, ...astroConfigFlags(stagedTemplateDir)],
+        {
+          cwd: stagedTemplateDir,
+          encoding: 'utf8',
+          env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+          ...testBuildSpawnOptions,
+        },
+      );
+      assert.ifError(res.error);
+      assert.equal(res.status, 0, `${subcommand}: ${res.stdout}\n${res.stderr}`);
+      assert.deepEqual(readdirSync(protectedCacheDir), ['cache-marker.txt']);
+    }
     assert.ok(!existsSync(join(customOutDir, 'client')));
     assert.ok(!existsSync(join(customOutDir, 'server')));
     assert.ok(!existsSync(join(protectedServerDir, '.prerender')));
@@ -4197,10 +4268,12 @@ test('scripts/build-test.mjs confines custom outDir, build.server, and build.cli
     );
     assert.ok(!existsSync(join(tempRepo, templateRoot, 'dist/client/leaked-sentinel.txt')));
   } finally {
+    chmodSync(protectedCacheDir, 0o700);
     chmodSync(protectedServerDir, 0o700);
     chmodSync(protectedClientDir, 0o700);
     rmSync(tempRepo, { recursive: true, force: true });
     rmSync(customOutDir, { recursive: true, force: true });
+    rmSync(protectedCacheDir, { recursive: true, force: true });
     rmSync(protectedServerDir, { recursive: true, force: true });
     rmSync(protectedClientDir, { recursive: true, force: true });
     rmSync(externalPublicDir, { recursive: true, force: true });
@@ -4346,7 +4419,73 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
       rmSync(logoFixture, { recursive: true, force: true });
     }
 
-    // 2. Custom harmless in-root `vite.publicDir: './owner-vite-public'` is resolved, safely
+    // 2. Env-conditional `publicDir` choosing `./preview-public` only under
+    // `PUBLIC_APP_ENV=experiment` (when both `public/` and `preview-public/` exist) must agree
+    // between staging and test build even when `PUBLIC_APP_ENV` is absent or `production` in the
+    // caller's shell.
+    const previewPublicDir = join(tempRepo, 'preview-public');
+    const previewProbeBytes = 'preview-public-only-bytes-v1\n';
+    mkdirSync(previewPublicDir, { recursive: true });
+    writeFileSync(join(previewPublicDir, 'preview-only.txt'), previewProbeBytes);
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      baseConfigSource.replace(
+        'export default defineConfig({',
+        "export default defineConfig({\n  publicDir: process.env.PUBLIC_APP_ENV === 'experiment' ? './preview-public' : './public',",
+      ),
+    );
+    const envWithoutAppEnv = { ...process.env };
+    delete envWithoutAppEnv.PUBLIC_APP_ENV;
+    const envConditionalRun = spawnSync(process.execPath, [buildTestScript], {
+      cwd: tempRepo,
+      encoding: 'utf8',
+      env: envWithoutAppEnv,
+      timeout: 180_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    assert.ifError(envConditionalRun.error);
+    assert.equal(
+      envConditionalRun.status,
+      0,
+      `absent PUBLIC_APP_ENV: ${envConditionalRun.stdout}\n${envConditionalRun.stderr}`,
+    );
+    for (const buildRoot of [templateRoot, derivedRoot]) {
+      assert.equal(
+        readFileSync(join(tempRepo, buildRoot, 'dist/client/preview-only.txt'), 'utf8'),
+        previewProbeBytes,
+      );
+      assert.ok(!existsSync(join(tempRepo, buildRoot, 'dist/client/unused-default-public.txt')));
+    }
+    const envFixtureDir = mkdtempSync(join(tmpdir(), 'astro-env-public-fixture-'));
+    try {
+      const stageProbe = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import { stageFixtureSite } from ${JSON.stringify(pathToFileURL(resolve('tests/derived-site.mjs')).href)};
+           const { publicDir } = stageFixtureSite(${JSON.stringify(envFixtureDir)}, ${JSON.stringify(tempRepo)});
+           process.stdout.write(publicDir);`,
+        ],
+        {
+          cwd: tempRepo,
+          encoding: 'utf8',
+          env: { ...process.env, PUBLIC_APP_ENV: 'production' },
+        },
+      );
+      assert.ifError(stageProbe.error);
+      assert.equal(stageProbe.status, 0, `${stageProbe.stdout}\n${stageProbe.stderr}`);
+      assert.equal(stageProbe.stdout.trim(), join(envFixtureDir, 'preview-public'));
+      assert.equal(
+        readFileSync(join(envFixtureDir, 'preview-public/preview-only.txt'), 'utf8'),
+        previewProbeBytes,
+      );
+    } finally {
+      rmSync(envFixtureDir, { recursive: true, force: true });
+    }
+
+    // 3. Custom harmless in-root `vite.publicDir: './owner-vite-public'` is resolved, safely
     // staged, and emitted into BOTH template and derived client outputs with matching bytes.
     const vitePublicDir = join(tempRepo, 'owner-vite-public');
     const viteProbeBytes = 'vite-public-probe-exact-bytes-v1\n';
