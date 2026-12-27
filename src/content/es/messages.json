@@ -104,7 +104,8 @@
       },
       "draft": {
         "restored": "Borrador restaurado de esta sesión.",
-        "discard": "Descartar borrador"
+        "discard": "Descartar borrador",
+        "discardFailed": "No se pudo borrar el borrador guardado del almacenamiento del navegador. Es posible que los datos restaurados vuelvan al recargar; inténtalo de nuevo."
       },
       "success": "Recibido. El equipo puede revisar tu consulta y responder con el siguiente paso útil o con los datos que aún falten.",
       "referenceLabel": "Referencia",

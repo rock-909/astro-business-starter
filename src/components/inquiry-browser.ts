@@ -1,6 +1,6 @@
 import { actions, isInputError } from 'astro:actions';
 import { getAttributionSnapshot } from './attribution';
-import { saveDraft, restoreDraft, clearDraft } from './inquiry-draft';
+import { saveDraft, saveDraftValues, restoreDraft, clearDraft } from './inquiry-draft';
 import { inquiryLimits, isValidBuyerEmail } from '../lib/inquiry-limits';
 import type { Locale } from '../site-routes';
 import type { Messages } from '../site';
@@ -31,6 +31,7 @@ const submit = form.querySelector<HTMLButtonElement>('[data-submit]')!;
 const submitLabel = submit.querySelector<HTMLElement>('[data-submit-label]')!;
 const submitHelper = form.querySelector<HTMLElement>('[data-submit-helper]')!;
 const draftNotice = form.querySelector<HTMLElement>('[data-draft-notice]');
+const draftError = form.querySelector<HTMLElement>('[data-draft-error]');
 const discardDraftButton = form.querySelector<HTMLButtonElement>('[data-draft-discard]');
 const messageCounter = form.querySelector<HTMLElement>('[data-message-counter]')!;
 const status = form.querySelector<HTMLElement>('[data-form-status]')!;
@@ -74,7 +75,30 @@ function disabledReason(): string {
   }
   return '';
 }
+function clearDraftDiscardError() {
+  if (draftNotice) delete draftNotice.dataset.state;
+  if (draftError) {
+    draftError.replaceChildren();
+    draftError.hidden = true;
+  }
+  discardDraftButton?.removeAttribute('aria-describedby');
+}
+function showDraftDiscardError() {
+  if (draftNotice) draftNotice.dataset.state = 'error';
+  if (draftError && copy.draft?.discardFailed) {
+    const prefix = document.createElement('strong');
+    prefix.textContent = copy.statusPrefix.error;
+    draftError.replaceChildren(prefix, ` ${copy.draft.discardFailed}`);
+    draftError.hidden = false;
+    discardDraftButton?.setAttribute('aria-describedby', draftError.id);
+  } else if (draftError) {
+    draftError.replaceChildren();
+    draftError.hidden = true;
+    discardDraftButton?.removeAttribute('aria-describedby');
+  }
+}
 function setDraftNoticeVisible(visible: boolean) {
+  if (!visible) clearDraftDiscardError();
   if (draftNotice) draftNotice.hidden = !visible;
 }
 function retireDraftNotice() {
@@ -304,7 +328,7 @@ setDraftNoticeVisible(fieldNames.some((name) => untouchedRestored[name] !== unde
 updateMessageCounter();
 discardDraftButton?.addEventListener('click', () => {
   if (pending) return;
-  let firstCleared: HTMLInputElement | HTMLTextAreaElement | null = null;
+  const fieldsToClear: FieldName[] = [];
   for (const name of fieldNames) {
     const restoredValue = untouchedRestored[name];
     if (restoredValue === undefined) continue;
@@ -313,14 +337,27 @@ discardDraftButton?.addEventListener('click', () => {
       delete untouchedRestored[name];
       continue;
     }
+    fieldsToClear.push(name);
+  }
+  const nextValues = Object.fromEntries(
+    fieldNames.map((name) => [name, fieldsToClear.includes(name) ? '' : fieldControl(name).value]),
+  ) as Record<FieldName, string>;
+  const hasRemaining = fieldNames.some((name) => nextValues[name].trim());
+  const cleared = hasRemaining ? saveDraftValues(nextValues) : clearDraft();
+  if (!cleared) {
+    showDraftDiscardError();
+    discardDraftButton.focus();
+    return;
+  }
+  let firstCleared: HTMLInputElement | HTMLTextAreaElement | null = null;
+  for (const name of fieldsToClear) {
+    const control = fieldControl(name);
     control.value = '';
     clearFieldError(name);
     delete rejectedValues[name];
     delete untouchedRestored[name];
     if (!firstCleared) firstCleared = control;
   }
-  if (fieldNames.some((name) => fieldControl(name).value.trim())) saveDraft(form);
-  else clearDraft();
   updateMessageCounter();
   if (showingFieldSummary && !form.querySelector('[aria-invalid="true"]')) clearStatus();
   setDraftNoticeVisible(false);

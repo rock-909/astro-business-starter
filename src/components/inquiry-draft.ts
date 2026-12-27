@@ -2,11 +2,12 @@
 import { inquiryLimits } from '../lib/inquiry-limits';
 
 const key = 'inquiry-draft';
-export function saveDraft(form: HTMLFormElement): boolean {
+export type DraftFieldName = keyof typeof inquiryLimits;
+export function saveDraftValues(values: Record<DraftFieldName, string>): boolean {
   const draft = Object.fromEntries(
-    Object.entries(inquiryLimits).map(([name, limit]) => [
+    (Object.entries(inquiryLimits) as [DraftFieldName, number][]).map(([name, limit]) => [
       name,
-      (form.elements.namedItem(name) as HTMLInputElement).value.slice(0, limit),
+      values[name].slice(0, limit),
     ]),
   );
   try {
@@ -17,7 +18,15 @@ export function saveDraft(form: HTMLFormElement): boolean {
     return false;
   }
 }
-export type DraftFieldName = keyof typeof inquiryLimits;
+export function saveDraft(form: HTMLFormElement): boolean {
+  const values = Object.fromEntries(
+    (Object.keys(inquiryLimits) as DraftFieldName[]).map((name) => [
+      name,
+      (form.elements.namedItem(name) as HTMLInputElement).value,
+    ]),
+  ) as Record<DraftFieldName, string>;
+  return saveDraftValues(values);
+}
 export function restoreDraft(form: HTMLFormElement): Partial<Record<DraftFieldName, string>> {
   const restored: Partial<Record<DraftFieldName, string>> = {};
   try {
@@ -32,7 +41,11 @@ export function restoreDraft(form: HTMLFormElement): Partial<Record<DraftFieldNa
           HTMLInputElement | HTMLTextAreaElement | null;
         if (!control || control.value !== '') continue;
         control.value = clamped;
-        restored[name] = clamped;
+        if (!control.value.trim()) {
+          control.value = '';
+          continue;
+        }
+        restored[name] = control.value;
       }
     }
     return restored;
@@ -41,10 +54,11 @@ export function restoreDraft(form: HTMLFormElement): Partial<Record<DraftFieldNa
     return restored;
   }
 }
-export function clearDraft(): void {
+export function clearDraft(): boolean {
   try {
     sessionStorage.removeItem(key);
+    return true;
   } catch {
-    /* Already accepted. */
+    return false;
   }
 }

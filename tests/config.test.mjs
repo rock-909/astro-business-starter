@@ -3323,6 +3323,17 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
     customDraft.inquiry.form.draft,
   );
 
+  const customDraftWithError = structuredClone(sample);
+  customDraftWithError.inquiry.form.draft = {
+    restored: 'Saved inquiry draft loaded.',
+    discard: 'Clear saved draft',
+    discardFailed: 'Could not remove saved draft from browser storage.',
+  };
+  assert.deepEqual(
+    assertValidMessages(sampleLocale, customDraftWithError).inquiry.form.draft,
+    customDraftWithError.inquiry.form.draft,
+  );
+
   // Legacy derived-site locale without inquiry.form.draft and with legacy submitHelper.submitting must remain valid.
   const legacyLocale = structuredClone(sample);
   delete legacyLocale.inquiry.form.draft;
@@ -3357,6 +3368,13 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
       () => assertValidMessages(sampleLocale, blankDiscard),
       /Invalid messages[\s\S]*discard/,
     );
+
+    const blankDiscardFailed = structuredClone(customDraftWithError);
+    blankDiscardFailed.inquiry.form.draft.discardFailed = blank;
+    assert.throws(
+      () => assertValidMessages(sampleLocale, blankDiscardFailed),
+      /Invalid messages[\s\S]*discardFailed/,
+    );
   }
 
   const wrongType = structuredClone(customDraft);
@@ -3364,6 +3382,13 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   assert.throws(
     () => assertValidMessages(sampleLocale, wrongType),
     /Invalid messages[\s\S]*discard/,
+  );
+
+  const wrongDiscardFailedType = structuredClone(customDraftWithError);
+  wrongDiscardFailedType.inquiry.form.draft.discardFailed = 42;
+  assert.throws(
+    () => assertValidMessages(sampleLocale, wrongDiscardFailedType),
+    /Invalid messages[\s\S]*discardFailed/,
   );
 
   // Derived-site HTML verification: configured .test email vs empty email vs single-locale custom/legacy draft copy.
@@ -3547,6 +3572,11 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
     );
     assert.ok(singleContactHtml.includes('Custom restored draft notice.'));
     assert.ok(singleContactHtml.includes('Clear saved draft'));
+    assert.equal(
+      singleContactHtml.includes('Could not clear the saved draft'),
+      false,
+      'derived locale without inquiry.form.draft.discardFailed must not receive fallback English copy',
+    );
     const singleInquiryMatch = singleContactHtml.match(
       /<section class="inquiry"[\s\S]*?<\/section>/,
     );

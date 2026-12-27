@@ -224,6 +224,7 @@ const messagesSchema = object({
       draft: object({
         restored: nonBlankString,
         discard: nonBlankString,
+        discardFailed: nonBlankString.optional(),
       }).optional(),
       success: string(),
       referenceLabel: string(),

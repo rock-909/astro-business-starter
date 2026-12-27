@@ -1516,10 +1516,19 @@ input[type='checkbox'] {
   font-size: 0.875rem;
   line-height: 1.25rem;
 }
-.draft-notice p {
-  margin: 0;
+.draft-notice[data-state='error'] {
+  border-color: var(--error);
+}
+.draft-notice-copy {
   flex: 1 1 14rem;
   min-width: 0;
+}
+.draft-notice p {
+  margin: 0;
+}
+.draft-notice .draft-notice-error {
+  margin-top: 6px;
+  color: var(--error-foreground);
 }
 .draft-discard {
   height: auto;

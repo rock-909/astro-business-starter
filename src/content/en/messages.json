@@ -104,7 +104,8 @@
       },
       "draft": {
         "restored": "Draft restored from this session.",
-        "discard": "Discard draft"
+        "discard": "Discard draft",
+        "discardFailed": "Could not clear the saved draft from browser storage. Your restored details may return if you reload; try again."
       },
       "success": "Received. The team can review your inquiry and respond with the next useful step or the details still needed.",
       "referenceLabel": "Reference",

@@ -6399,6 +6399,366 @@ test('change event alone without input does not save inquiry draft or restore va
   }
 });
 
+test('post-restore SecurityError on removeItem keeps draft notice retryable until storage recovers across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const draftError = page.locator('[data-draft-error]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      const seededDraft = {
+        fullName: 'Privacy Buyer',
+        email: 'privacy.buyer@example.test',
+        message: 'Sensitive draft message',
+      };
+      await page.evaluate((draft) => {
+        sessionStorage.setItem('unrelated-app-key', 'keep-intact');
+        sessionStorage.setItem('inquiry-draft', JSON.stringify(draft));
+      }, seededDraft);
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue(seededDraft.fullName);
+      await expect(emailInput).toHaveValue(seededDraft.email);
+      await expect(messageInput).toHaveValue(seededDraft.message);
+
+      if (!f.draft) {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+        await context.close();
+        continue;
+      }
+
+      await expect(notice).toBeVisible();
+
+      // Only after restoring, fail removeItem('inquiry-draft') with SecurityError.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+        w.__origRemoveItem = Storage.prototype.removeItem;
+        Storage.prototype.removeItem = function (key: string) {
+          if (this === window.sessionStorage && key === 'inquiry-draft') {
+            throw new DOMException('Storage removal denied', 'SecurityError');
+          }
+          return w.__origRemoveItem!.call(this, key);
+        };
+      });
+
+      await discard.click();
+
+      // Must not pretend the draft was cleared: keep notice, retryable focus, fields, and storage intact.
+      await expect(notice).toBeVisible();
+      await expect(notice).toHaveAttribute('data-state', 'error');
+      await expect(discard).toBeVisible();
+      await expect(discard).toBeEnabled();
+      await expect(discard).toBeFocused();
+      if (f.draft.discardFailed) {
+        await expect(draftError).toBeVisible();
+        await expect(draftError).toHaveAttribute('role', 'alert');
+        await expect(draftError).toContainText(f.statusPrefix.error);
+        await expect(draftError).toContainText(f.draft.discardFailed);
+        await expect(discard).toHaveAttribute('aria-describedby', 'draft-error');
+      } else {
+        await expect(draftError).toBeHidden();
+      }
+      await expect(fullNameInput).toHaveValue(seededDraft.fullName);
+      await expect(emailInput).toHaveValue(seededDraft.email);
+      await expect(messageInput).toHaveValue(seededDraft.message);
+      expect(
+        await page.evaluate(() => ({
+          draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({ draft: seededDraft, other: 'keep-intact' });
+
+      // Fix storage and retry via keyboard while discard button is focused.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origRemoveItem?: typeof Storage.prototype.removeItem };
+        if (w.__origRemoveItem) {
+          Storage.prototype.removeItem = w.__origRemoveItem;
+          delete w.__origRemoveItem;
+        }
+      });
+
+      await page.keyboard.press('Enter');
+
+      await expect(notice).toBeHidden();
+      await expect(draftError).toBeHidden();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+      await expect(fullNameInput).toBeFocused();
+      expect(
+        await page.evaluate(() => ({
+          draft: sessionStorage.getItem('inquiry-draft'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({ draft: null, other: 'keep-intact' });
+
+      // Reload confirms discarded fields do not return.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(notice).toBeHidden();
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+      await context.close();
+    }
+  }
+});
+
+test('post-restore QuotaExceededError on setItem during partial discard keeps independent field and retries cleanly across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const draftError = page.locator('[data-draft-error]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      const partialDraft = {
+        fullName: 'Partial Buyer',
+        email: '',
+        message: 'Partial draft message',
+      };
+      await page.evaluate((draft) => {
+        sessionStorage.setItem('unrelated-app-key', 'keep-intact');
+        sessionStorage.setItem('inquiry-draft', JSON.stringify(draft));
+      }, partialDraft);
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue(partialDraft.fullName);
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue(partialDraft.message);
+
+      if (!f.draft) {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+        await context.close();
+        continue;
+      }
+
+      await expect(notice).toBeVisible();
+
+      // Fill a separate email via the control without input/change events, plus trigger validation error on it.
+      await page.evaluate(() => {
+        const email = document.getElementById('email') as HTMLInputElement;
+        email.value = 'bad-independent-email';
+      });
+      await emailInput.focus();
+      await emailInput.blur();
+      await expect(page.locator('#email-error')).toBeVisible();
+      await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Only now fail setItem('inquiry-draft', ...) with QuotaExceededError.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origSetItem?: typeof Storage.prototype.setItem };
+        w.__origSetItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key: string, value: string) {
+          if (this === window.sessionStorage && key === 'inquiry-draft') {
+            throw new DOMException('Quota exceeded', 'QuotaExceededError');
+          }
+          return w.__origSetItem!.call(this, key, value);
+        };
+      });
+
+      await discard.click();
+
+      // Must keep notice/retry UI, untouched restored fields, independent field + validation error, and storage intact.
+      await expect(notice).toBeVisible();
+      await expect(notice).toHaveAttribute('data-state', 'error');
+      await expect(discard).toBeVisible();
+      await expect(discard).toBeEnabled();
+      await expect(discard).toBeFocused();
+      if (f.draft.discardFailed) {
+        await expect(draftError).toBeVisible();
+        await expect(draftError).toHaveAttribute('role', 'alert');
+        await expect(draftError).toContainText(f.draft.discardFailed);
+      }
+      await expect(fullNameInput).toHaveValue(partialDraft.fullName);
+      await expect(messageInput).toHaveValue(partialDraft.message);
+      await expect(emailInput).toHaveValue('bad-independent-email');
+      await expect(page.locator('#email-error')).toBeVisible();
+      await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+      expect(
+        await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null')),
+      ).toEqual(partialDraft);
+
+      // Fix storage and retry discard via keyboard.
+      await page.evaluate(() => {
+        const w = window as unknown as { __origSetItem?: typeof Storage.prototype.setItem };
+        if (w.__origSetItem) {
+          Storage.prototype.setItem = w.__origSetItem;
+          delete w.__origSetItem;
+        }
+      });
+
+      await page.keyboard.press('Enter');
+
+      await expect(notice).toBeHidden();
+      await expect(draftError).toBeHidden();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('bad-independent-email');
+      await expect(page.locator('#email-error')).toBeVisible();
+      await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+      await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+      await expect(fullNameInput).toBeFocused();
+      expect(
+        await page.evaluate(() => ({
+          draft: JSON.parse(sessionStorage.getItem('inquiry-draft') || 'null'),
+          other: sessionStorage.getItem('unrelated-app-key'),
+        })),
+      ).toEqual({
+        draft: { fullName: '', email: 'bad-independent-email', message: '' },
+        other: 'keep-intact',
+      });
+
+      // Reload confirms discarded fields do not return while independent email survives.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('bad-independent-email');
+
+      await context.close();
+    }
+  }
+});
+
+test('discard clears normalized restored email whitespace and CRLF message on first click across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    const numberFormat = new Intl.NumberFormat(locale);
+    const expectedCounter = (count: number) =>
+      f.messageCounter
+        .replace('{count}', numberFormat.format(count))
+        .replace('{max}', numberFormat.format(2000));
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const discard = page.locator('[data-draft-discard]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      await page.evaluate(() => {
+        sessionStorage.setItem(
+          'inquiry-draft',
+          JSON.stringify({
+            fullName: 'Legacy Buyer',
+            email: '  buyer@example.test  ',
+            message: 'Line 1\r\nLine 2',
+          }),
+        );
+      });
+      await page.reload();
+
+      await expect(fullNameInput).toHaveValue('Legacy Buyer');
+      await expect(emailInput).toHaveValue('buyer@example.test');
+      await expect(messageInput).toHaveValue('Line 1\nLine 2');
+
+      if (!f.draft) {
+        await expect(notice).toHaveCount(0);
+        await expect(discard).toHaveCount(0);
+        await context.close();
+        continue;
+      }
+
+      await expect(notice).toBeVisible();
+      await discard.click();
+
+      await expect(notice).toBeHidden();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+      // Reload confirms normalized email and CRLF message do not return.
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      await expect(notice).toBeHidden();
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+
+      await context.close();
+    }
+  }
+});
+
 async function withBuiltLongSubmenuFixture(
   run: (ctx: {
     fixtureSite: Awaited<ReturnType<typeof loadSite>>;

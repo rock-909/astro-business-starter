@@ -46,7 +46,10 @@ const initialMessageCounter = t.messageCounter
   >
     {t.draft && (
       <div class="draft-notice" data-draft-notice hidden>
-        <p>{t.draft.restored}</p>
+        <div class="draft-notice-copy">
+          <p>{t.draft.restored}</p>
+          <p class="draft-notice-error" id="draft-error" data-draft-error role="alert" hidden></p>
+        </div>
         <button type="button" class="button outline draft-discard" data-draft-discard>
           {t.draft.discard}
         </button>
