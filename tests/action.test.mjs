@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parse } from 'devalue';
-import { parse as parseHtml, ELEMENT_NODE } from 'ultrahtml';
 import { readFileSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import {
@@ -802,33 +801,63 @@ function assertNonBlankString(value, message) {
   assert.ok(typeof value === 'string' && value.trim().length > 0, message);
 }
 
-function parseHeadElements(html) {
-  const doc = parseHtml(html);
-  const htmlEl = (doc.children ?? []).find(
-    (node) => node.type === ELEMENT_NODE && node.name.toLowerCase() === 'html',
+function stripNestedBlocks(html, tagName) {
+  const tokenPattern = new RegExp(`<(\\/)?${tagName}(?:\\s[^>]*)?>`, 'gi');
+  let result = '';
+  let depth = 0;
+  let lastIndex = 0;
+  for (const match of html.matchAll(tokenPattern)) {
+    const isClosing = match[1] === '/';
+    if (!isClosing) {
+      if (depth === 0) result += html.slice(lastIndex, match.index);
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0) lastIndex = match.index + match[0].length;
+    }
+  }
+  if (depth === 0) result += html.slice(lastIndex);
+  return result;
+}
+
+function extractActiveHeadHtml(html, path) {
+  const withoutCommentsAndRawText = html.replace(
+    /<!--[\s\S]*?-->|<script(?:\s[^>]*)?>[\s\S]*?<\/script\s*>|<style(?:\s[^>]*)?>[\s\S]*?<\/style\s*>/gi,
+    '',
   );
-  const container = htmlEl ?? doc;
-  const head = (container.children ?? []).find(
-    (node) => node.type === ELEMENT_NODE && node.name.toLowerCase() === 'head',
-  );
-  const tags = (tagName) =>
-    (head?.children ?? [])
-      .filter((node) => node.type === ELEMENT_NODE && node.name.toLowerCase() === tagName)
-      .map((node) => {
-        const attrs = {};
-        for (const [name, value] of Object.entries(node.attributes ?? {})) {
-          attrs[name.toLowerCase()] = decodeHtmlEntities(String(value ?? ''));
-        }
-        return attrs;
-      });
-  return { links: tags('link'), metas: tags('meta') };
+  const headMatch = withoutCommentsAndRawText.match(/<head(?:\s[^>]*)?>([\s\S]*?)<\/head\s*>/i);
+  assert.ok(headMatch, `${path} must contain <head>...</head>`);
+  let headInner = stripNestedBlocks(headMatch[1], 'noscript');
+  headInner = stripNestedBlocks(headInner, 'template');
+  return headInner;
+}
+
+function parseHtmlTags(html, tagName) {
+  const tags = [];
+  const tagPattern = new RegExp(`<${tagName}(?:\\s((?:[^>"']|"[^"]*"|'[^']*')*)|\\s*)\\/?>`, 'gi');
+  const attrPattern = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  for (const [, rawAttrs = ''] of html.matchAll(tagPattern)) {
+    const attrs = {};
+    for (const [, name, doubleQuoted, singleQuoted, unquoted] of rawAttrs.matchAll(attrPattern)) {
+      attrs[name.toLowerCase()] = decodeHtmlEntities(
+        doubleQuoted ?? singleQuoted ?? unquoted ?? '',
+      );
+    }
+    tags.push(attrs);
+  }
+  return tags;
+}
+
+function parseHeadElements(html, path) {
+  const headHtml = extractActiveHeadHtml(html, path);
+  return { links: parseHtmlTags(headHtml, 'link'), metas: parseHtmlTags(headHtml, 'meta') };
 }
 
 function assertPageSeoAndBrandHead(
   html,
   { path, locale, key, locales, defaultLocale, localeTable, canonical, site },
 ) {
-  const { links, metas } = parseHeadElements(html);
+  const { links, metas } = parseHeadElements(html, path);
 
   const canonicals = links.filter((link) => link.rel === 'canonical');
   assert.equal(canonicals.length, 1, `${path} canonical link count`);
@@ -1611,6 +1640,10 @@ test('SEO and brand head validator checks exact canonical, hreflang, og:locale a
   for (const [label, fakeHtml] of [
     ['commented-out canonical', validHtml.replace(canonicalTag, `<!-- ${canonicalTag} -->`)],
     [
+      'template-wrapped og:image',
+      validHtml.replace(ogImageTag, `<template>${ogImageTag}</template>`),
+    ],
+    [
       'template-wrapped og:locale',
       validHtml.replace(ogLocaleTag, `<template>${ogLocaleTag}</template>`),
     ],
@@ -1634,6 +1667,14 @@ test('SEO and brand head validator checks exact canonical, hreflang, og:locale a
     [
       'body-placed og:locale',
       `<!doctype html><html>${validHtml.replace(ogLocaleTag, '')}<body>${ogLocaleTag}</body></html>`,
+    ],
+    [
+      'missing head element',
+      `<!doctype html><html><body>${validHtml.replace(/^<head>|<\/head>$/g, '')}</body></html>`,
+    ],
+    [
+      'commented-out head element',
+      `<!doctype html><html><!-- ${validHtml} --><body></body></html>`,
     ],
   ]) {
     assert.throws(() => assertPageSeoAndBrandHead(fakeHtml, ctx), { code: 'ERR_ASSERTION' }, label);
