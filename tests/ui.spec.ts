@@ -5306,7 +5306,13 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
   for (const locale of site.locales) {
     const f = form(site, locale);
     const expectedUnavailable =
-      f.errors.verificationUnavailable ?? f.submitHelper.verificationUnavailable;
+      [
+        f.errors.verificationUnavailable,
+        f.submitHelper.verificationUnavailable,
+        f.errors.securitySummary,
+      ]
+        .map((candidate) => candidate?.trim())
+        .find(Boolean) ?? f.errors.securitySummary;
 
     const submit = page.getByRole('button', { name: f.submit, exact: true });
     const status = page.locator('[data-form-status]');
@@ -5384,7 +5390,6 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
 
   // Distinct sentinels prove 503 reads errors.verificationUnavailable (and legacy submitHelper fallback), not turnstile.unavailable.
   const locale = homeLocale(site);
-  const f = form(site, locale);
   const runPatchedUnavailableCase = async (
     mutateCopy: (parsed: {
       errors?: Record<string, unknown>;
@@ -5461,15 +5466,16 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
     serverSentinel,
   );
 
-  // Older locale dictionary without optional errors.verificationUnavailable falls back to localized helper text.
+  // Older locale dictionary without optional errors.verificationUnavailable falls back to nonblank helper text.
   await runPatchedUnavailableCase(
     (parsed) => {
       if (parsed.errors) delete parsed.errors.verificationUnavailable;
+      if (parsed.submitHelper) parsed.submitHelper.verificationUnavailable = helperSentinel;
       if (parsed.turnstile) parsed.turnstile.unavailable = widgetSentinel;
     },
     'Old Locale Buyer',
     'old-locale@example.test',
-    f.submitHelper.verificationUnavailable,
+    helperSentinel,
   );
 
   // Legacy locale dictionary omitting errors.verificationUnavailable with empty or whitespace+tab
