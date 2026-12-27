@@ -1,7 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { testBuildDir, writeDerivedSite, writeTemplateSite } from '../tests/derived-site.mjs';
+import {
+  clearTestBuildRoots,
+  writeDerivedSite,
+  writeTemplateSite,
+} from '../tests/derived-site.mjs';
 import { testBuildEnv } from '../tests/site-config.mjs';
 const astro = (command, cwd) => {
   const result = spawnSync(
@@ -21,9 +24,10 @@ const astro = (command, cwd) => {
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 };
-// Clear previous isolated test builds before staging so a failed or interrupted run
-// cannot leave stale template or derived output behind.
-rmSync(resolve(testBuildDir), { recursive: true, force: true });
+// Clear only the two owned test build roots before staging so a failed or interrupted
+// run cannot leave stale template or derived output behind, while preserving any
+// unrelated files under `.test-build/`.
+clearTestBuildRoots();
 const template = writeTemplateSite();
 astro('build', template);
 const derived = writeDerivedSite();

@@ -23,9 +23,11 @@ import { locales, navMenuIssues, pages as registeredPages } from '../src/site-ro
 import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import {
+  clearTestBuildRoots,
   derivedRoot,
   minimalPng,
   templateRoot,
+  testBuildDir,
   writeDerivedSite,
   writeTemplateSite,
 } from './derived-site.mjs';
@@ -3387,10 +3389,23 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
       'symlinked src/.env.local must not be staged',
     );
 
-    // Re-staging reflects working-copy updates/deletions without stale reuse or recursion.
+    // Pre-existing unrelated file inside .test-build/ outside templateRoot and derivedRoot.
+    const unrelatedTestBuildFile = join(repo, testBuildDir, 'unrelated-keep.txt');
+    const unrelatedTestBuildBytes = 'pre-existing-unrelated-test-build-file\n';
+    mkdirSync(join(repo, testBuildDir), { recursive: true });
+    writeFileSync(unrelatedTestBuildFile, unrelatedTestBuildBytes);
+
+    // Re-staging and scoped cleanup reflect working-copy updates/deletions without stale
+    // reuse, recursion, or removing unrelated files in .test-build/.
     writeFileSync(join(repo, 'src/index.ts'), 'export const page = "v2";\n');
     rmSync(uncommittedAsset);
     writeFileSync(join(staged, 'stale-marker.txt'), 'stale\n');
+    mkdirSync(join(repo, derivedRoot), { recursive: true });
+    writeFileSync(join(repo, derivedRoot, 'stale-derived.txt'), 'stale-derived\n');
+    clearTestBuildRoots(repo);
+    assert.ok(!existsSync(join(repo, templateRoot)));
+    assert.ok(!existsSync(join(repo, derivedRoot)));
+    assert.equal(readFileSync(unrelatedTestBuildFile, 'utf8'), unrelatedTestBuildBytes);
     const restaged = writeTemplateSite(repo);
     assert.equal(restaged, staged);
     assert.equal(
@@ -3401,6 +3416,7 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
     assert.ok(!existsSync(join(restaged, 'stale-marker.txt')));
     assert.ok(!existsSync(join(restaged, '.test-build')));
     assert.ok(!readdirSync(join(restaged, 'src')).includes('.env.local'));
+    assert.equal(readFileSync(unrelatedTestBuildFile, 'utf8'), unrelatedTestBuildBytes);
 
     // Checkout dist/, .wrangler/deploy/config.json, and external sentinel remain byte-for-byte untouched.
     assert.equal(readFileSync(join(repo, 'dist/client/index.html'), 'utf8'), distSentinel);

@@ -44,6 +44,19 @@ const isPrivateEntry = (source) => {
   );
 };
 
+const writeOwnedFile = (filePath, content) => {
+  // Unlink first so fixture writes can never follow a copied symlink back to an owner file.
+  rmSync(filePath, { force: true });
+  writeFileSync(filePath, content);
+};
+
+// Clears only the two test output roots owned by `npm run build:test` without removing
+// unrelated files that may exist directly under `.test-build/`.
+export function clearTestBuildRoots(repo = '.') {
+  rmSync(resolve(repo, templateRoot), { recursive: true, force: true });
+  rmSync(resolve(repo, derivedRoot), { recursive: true, force: true });
+}
+
 function stageSite(repo, targetRoot, { filter } = {}) {
   const root = resolve(repo, targetRoot);
   rmSync(root, { recursive: true, force: true });
@@ -53,7 +66,7 @@ function stageSite(repo, targetRoot, { filter } = {}) {
       recursive: true,
       filter: (source) => !isPrivateEntry(source) && (!filter || filter(name, source)),
     });
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+  writeOwnedFile(join(root, 'package.json'), JSON.stringify({ type: 'module', private: true }));
   symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
   return root;
 }
@@ -269,7 +282,7 @@ const rewriteRemovedLocaleImports = (filePath, removedLocale, fallbackLocale) =>
       edits.push({ start, end, text: `${quote}${replacementSpecifier}${quote}` });
     }
   }
-  if (edits.length > 0) writeFileSync(filePath, applyEdits(text, edits));
+  if (edits.length > 0) writeOwnedFile(filePath, applyEdits(text, edits));
 };
 const normalizePagePath = (path) => (path.length > 1 ? path.replace(/\/+$/, '') : path);
 const pickMenuKey = (existingKeys, preferred) => {
@@ -434,16 +447,16 @@ export function writeDerivedSite(repo = '.') {
       (name !== 'public' ||
         !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
   });
-  writeFileSync(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
+  writeOwnedFile(join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
   if (removedLocale)
     rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
   for (const locale of keptLocales) {
     const file = join(root, `src/content/${locale}/${fixturePage.key}.ts`);
     if (!existsSync(file))
-      writeFileSync(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
+      writeOwnedFile(file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
   }
   const identity = createIdentity(keptLocales);
-  writeFileSync(join(root, 'src/site-data.json'), JSON.stringify(identity, null, 2));
+  writeOwnedFile(join(root, 'src/site-data.json'), JSON.stringify(identity, null, 2));
   for (const [path, bytes] of [
     [identity.brandAssets.logo.horizontal, logo],
     [identity.brandAssets.favicon, favicon],
@@ -451,7 +464,7 @@ export function writeDerivedSite(repo = '.') {
   ]) {
     const file = join(root, 'public', path);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, bytes);
+    writeOwnedFile(file, bytes);
   }
   for (const locale of keptLocales) {
     const file = join(root, `src/content/${locale}/messages.json`);
@@ -465,10 +478,10 @@ export function writeDerivedSite(repo = '.') {
         ? messages.navigation.menus
         : {};
     messages.navigation.menus = { ...existingMenus, [fixtureMenu.key]: menuLabels };
-    writeFileSync(file, JSON.stringify(messages, null, 2));
+    writeOwnedFile(file, JSON.stringify(messages, null, 2));
     if (locale in copy) {
       for (const [page, title] of Object.entries(copy[locale].pages))
-        writeFileSync(
+        writeOwnedFile(
           join(root, `src/content/${locale}/${page}.ts`),
           `export default ${JSON.stringify(
             {
