@@ -3,8 +3,39 @@ export {};
 // Without this script the language menu and phone menu still open as plain <details>,
 // and a submenu panel shows while its button is hovered or focused.
 const header = document.querySelector<HTMLElement>('[data-site-header]')!;
-const desktop = matchMedia('(min-width: 840px)');
+const desktop = matchMedia('(min-width: 52.5em)');
+const breakpointListeners: Array<(matches: boolean) => void> = [];
+const headerResizeListeners: Array<() => void> = [];
+let isDesktop = desktop.matches;
+const syncHeaderOffset = () => {
+  const height = Math.ceil(header.getBoundingClientRect().height);
+  if (height > 0) document.documentElement.style.setProperty('--header-offset', `${height}px`);
+};
+const syncBreakpoint = () => {
+  if (desktop.matches === isDesktop) return;
+  isDesktop = desktop.matches;
+  for (const listener of breakpointListeners) listener(isDesktop);
+};
+const syncHeaderMetrics = () => {
+  syncHeaderOffset();
+  syncBreakpoint();
+  for (const listener of headerResizeListeners) listener();
+};
+syncHeaderOffset();
+desktop.addEventListener('change', syncHeaderMetrics);
+if (typeof ResizeObserver === 'function') new ResizeObserver(syncHeaderMetrics).observe(header);
 const isTouch = (event: PointerEvent) => event.pointerType === 'touch';
+const focusMobileOpener = () => {
+  const mobileOpener = header.querySelector<HTMLElement>('[data-mobile-open]');
+  if (mobileOpener && !mobileOpener.hidden) mobileOpener.focus();
+  else header.querySelector<HTMLElement>('[data-mobile-fallback] > summary')?.focus();
+};
+const focusDesktopControl = () => {
+  const target = header.querySelector<HTMLElement>(
+    '.header-nav a, .header-nav button, .header-cta',
+  );
+  if (target?.checkVisibility()) target.focus();
+};
 
 /* Desktop submenus: the WAI-ARIA disclosure pattern, timed like the reference site. */
 const HOVER_OPEN_DELAY_MS = 100;
@@ -154,7 +185,13 @@ if (list) {
   document.addEventListener('pointerdown', (event) => {
     if (openKey !== null && !list.contains(event.target as Node)) close();
   });
-  desktop.addEventListener('change', close);
+  breakpointListeners.push((matches) => {
+    if (matches) return;
+    const shouldFocusMobile = openKey !== null && !openedByPointer;
+    close();
+    if (shouldFocusMobile) focusMobileOpener();
+  });
+  headerResizeListeners.push(syncPanelOffset);
   addEventListener('resize', syncPanelOffset, { passive: true });
   addEventListener('scroll', syncPanelOffset, { passive: true });
 }
@@ -240,6 +277,14 @@ for (const menu of header.querySelectorAll<HTMLDetailsElement>('[data-language-m
   });
   document.addEventListener('pointerdown', (event) => {
     if (menu.open && !menu.contains(event.target as Node)) menu.open = false;
+  });
+  breakpointListeners.push((matches) => {
+    if (matches || !menu.open) return;
+    clearTimeout(timer);
+    const shouldFocusMobile = !openedByPointer;
+    openedByPointer = false;
+    menu.open = false;
+    if (shouldFocusMobile) focusMobileOpener();
   });
   // A page restored from the back/forward cache comes back with the menu closed.
   addEventListener('pageshow', () => (menu.open = false));
@@ -340,8 +385,10 @@ if (fallback && drawer && body && opener && navigation && typeof drawer.showModa
     },
     true,
   );
-  desktop.addEventListener('change', (event) => {
-    if (event.matches) finishClose();
+  breakpointListeners.push((matches) => {
+    if (!matches || !drawer.open) return;
+    finishClose();
+    focusDesktopControl();
   });
   addEventListener('pageshow', finishClose);
 }

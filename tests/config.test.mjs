@@ -24,7 +24,7 @@ import { locales, navMenuIssues, pages as registeredPages } from '../src/site-ro
 import { launchEnv, readinessIssues } from '../scripts/readiness.mjs';
 import { startHarness } from './harness.mjs';
 import { derivedRoot, minimalPng, writeDerivedSite } from './derived-site.mjs';
-import { loadSite, testBuildEnv } from './site-config.mjs';
+import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -1300,11 +1300,7 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
         }
         const env = {
           ...process.env,
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-          WRANGLER_HIDE_BANNER: 'true',
-          npm_config_offline: 'true',
-          npm_config_update_notifier: 'false',
+          ...testOfflineEnv,
         };
         delete env.PUBLIC_APP_ENV;
         delete env.PUBLIC_SITE_URL;
@@ -1318,8 +1314,7 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
           cwd: fixture,
           env,
           encoding: 'utf8',
-          timeout: 120_000,
-          maxBuffer: 8 * 1024 * 1024,
+          ...testBuildSpawnOptions,
         });
         assert.ifError(result.error);
         const output = result.stdout + result.stderr;
@@ -1720,16 +1715,12 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     const env = {
       ...process.env,
       PUBLIC_APP_ENV: 'experiment',
-      ASTRO_TELEMETRY_DISABLED: '1',
-      WRANGLER_SEND_METRICS: 'false',
-      WRANGLER_HIDE_BANNER: 'true',
-      npm_config_offline: 'true',
-      npm_config_update_notifier: 'false',
+      ...testOfflineEnv,
     };
     const build = spawnSync(
       process.execPath,
       [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
-      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
     assert.ifError(build.error);
     assert.equal(build.status, 0, build.stdout + build.stderr);
@@ -1831,8 +1822,9 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     const failedBuild = spawnSync(
       process.execPath,
       [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
-      { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
+    assert.ifError(failedBuild.error);
     assert.notEqual(failedBuild.status, 0, 'build must fail on whitespace-only metadata.title');
     assert.match(
       failedBuild.stdout + failedBuild.stderr,
@@ -2697,18 +2689,14 @@ test('inquiry form selects unknownNoEmail only when contact email is unset, and 
       }
       const env = {
         ...process.env,
-        ASTRO_TELEMETRY_DISABLED: '1',
-        WRANGLER_SEND_METRICS: 'false',
-        WRANGLER_HIDE_BANNER: 'true',
-        npm_config_offline: 'true',
-        npm_config_update_notifier: 'false',
+        ...testOfflineEnv,
       };
       delete env.PUBLIC_APP_ENV;
       delete env.PUBLIC_SITE_URL;
       const result = spawnSync(
         process.execPath,
         [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
-        { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+        { cwd: fixture, env, encoding: 'utf8', ...testBuildSpawnOptions },
       );
       assert.ifError(result.error);
       assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -2788,11 +2776,12 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
             ...process.env,
             PUBLIC_APP_ENV: 'experiment',
             PUBLIC_SITE_URL: 'https://example.invalid',
-            ASTRO_TELEMETRY_DISABLED: '1',
-            WRANGLER_SEND_METRICS: 'false',
+            ...testOfflineEnv,
           },
+          ...testBuildSpawnOptions,
         },
       );
+      assert.ifError(build.error);
       assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
       return readFileSync(join(fixture, 'dist/client/index.html'), 'utf8');
     };
@@ -2879,17 +2868,13 @@ test('custom footer navigation and support labels are preserved, fall back when 
     ...process.env,
     PUBLIC_APP_ENV: 'experiment',
     PUBLIC_SITE_URL: 'https://example.invalid',
-    ASTRO_TELEMETRY_DISABLED: '1',
-    WRANGLER_SEND_METRICS: 'false',
-    WRANGLER_HIDE_BANNER: 'true',
-    npm_config_offline: 'true',
-    npm_config_update_notifier: 'false',
+    ...testOfflineEnv,
   };
   const buildFixture = (fixtureRoot) => {
     const result = spawnSync(
       process.execPath,
       [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
-      { cwd: fixtureRoot, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+      { cwd: fixtureRoot, env, encoding: 'utf8', ...testBuildSpawnOptions },
     );
     assert.ifError(result.error);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
@@ -3378,6 +3363,7 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   const env = {
     ...process.env,
     ...testBuildEnv,
+    ...testOfflineEnv,
     PUBLIC_SITE_URL: 'https://alpine-pumps.test',
     PUBLIC_TURNSTILE_SITE_KEY: '1x00000000000000000000AA',
   };
@@ -3389,8 +3375,7 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
         cwd: fixtureRoot,
         encoding: 'utf8',
         env,
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+        ...testBuildSpawnOptions,
       },
     );
     assert.ifError(result.error);
