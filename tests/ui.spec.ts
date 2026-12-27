@@ -76,7 +76,7 @@ const form = (site: Site, locale: Locale) => site.messages(locale).inquiry.form;
 const messageLabel = (site: Site, locale: Locale) =>
   `${form(site, locale).message} (${form(site, locale).optional})`;
 // Each language is offered under its own name, in the header menu on wide screens and in
-// the phone drawer below 840px.
+// the phone drawer below 52.5em (840px at 16px).
 const languageLink = (page: Page, site: Site, locale: Locale) =>
   page.getByRole('link', { name: site.localeTable[locale].name, exact: true });
 const languageTrigger = (page: Page, site: Site, locale: Locale) =>
@@ -5772,6 +5772,432 @@ test('typography scales with browser default font size without overflow or overl
       expect(contactLayout.overlaps, `${viewport.name} ${defaultPx}px form overlaps`).toBe(0);
     }
   }
+
+  // At 200% browser default font size (32px), 52.5em equals 1680px so 840px-1280px viewports
+  // keep the mobile drawer active with zero overflow, overlap, or logo clipping (WCAG 1.4.4).
+  await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+  for (const width of [840, 900, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(site.pathFor(locale, 'home'));
+    await dismissConsent(page, site);
+
+    const metrics = await page.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+      const left = header.querySelector<HTMLElement>('.header-left')!;
+      const brand = header.querySelector<HTMLElement>('.brand');
+      const img = header.querySelector<HTMLImageElement>('.brand img');
+      const controls = [
+        ...header.querySelectorAll<HTMLElement>(
+          '.brand, .header-nav-item, .header-cta, [data-mobile-open]',
+        ),
+      ].filter((el) => el.checkVisibility());
+      const rects = controls.map((el) => el.getBoundingClientRect());
+      let overlaps = 0;
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i];
+          const b = rects[j];
+          if (
+            a.left < b.right - 1 &&
+            a.right > b.left + 1 &&
+            a.top < b.bottom - 1 &&
+            a.bottom > b.top + 1
+          )
+            overlaps++;
+        }
+      }
+      const leftRect = left.getBoundingClientRect();
+      const imgRect = img?.getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+        overlaps,
+        leftClipped: left.scrollWidth > left.clientWidth + 1,
+        hasLogo: Boolean(brand && img),
+        imgInsideLeft:
+          !imgRect || (imgRect.left >= leftRect.left - 1 && imgRect.right <= leftRect.right + 1),
+      };
+    });
+
+    expect(metrics.overflowX, `${width}x800 @32px horizontal overflow`).toBe(false);
+    expect(metrics.overlaps, `${width}x800 @32px header overlaps`).toBe(0);
+    expect(metrics.leftClipped, `${width}x800 @32px header-left clipped`).toBe(false);
+    expect(metrics.imgInsideLeft, `${width}x800 @32px logo inside header-left`).toBe(true);
+
+    await expect(page.locator('.header-nav')).toBeHidden();
+    const opener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+    await expect(opener).toBeVisible();
+    await opener.click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+    await expect(opener).toBeFocused();
+  }
+});
+
+test('header reflows at 320x256 with unclipped logo, >= 24x24px targets, and zero overlap', async ({
+  page,
+  site,
+}) => {
+  await mockWidget(page);
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  await page.setViewportSize({ width: 320, height: 256 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+
+  const metrics = await page.evaluate(() => {
+    const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+    const left = header.querySelector<HTMLElement>('.header-left')!;
+    const brand = header.querySelector<HTMLElement>('.brand');
+    const img = header.querySelector<HTMLImageElement>('.brand img');
+    const cta = header.querySelector<HTMLElement>('.header-cta')!;
+    const opener = header.querySelector<HTMLElement>('[data-mobile-open]')!;
+    const controls = [brand, cta, opener].filter(
+      (el): el is HTMLElement => el !== null && el.checkVisibility(),
+    );
+    const rects = controls.map((el) => el.getBoundingClientRect());
+    let overlaps = 0;
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        if (
+          a.left < b.right - 1 &&
+          a.right > b.left + 1 &&
+          a.top < b.bottom - 1 &&
+          a.bottom > b.top + 1
+        )
+          overlaps++;
+      }
+    }
+    const leftRect = left.getBoundingClientRect();
+    const imgRect = img?.getBoundingClientRect();
+    const naturalRatio =
+      img && img.naturalWidth > 0 && img.naturalHeight > 0
+        ? img.naturalWidth / img.naturalHeight
+        : null;
+    const renderedRatio =
+      imgRect && imgRect.width > 0 && imgRect.height > 0 ? imgRect.width / imgRect.height : null;
+    return {
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      overlaps,
+      leftClipped: left.scrollWidth > left.clientWidth + 1,
+      hasBrand: Boolean(brand),
+      brandBox: brand?.getBoundingClientRect() ?? null,
+      imgInsideLeft:
+        !imgRect || (imgRect.left >= leftRect.left - 1 && imgRect.right <= leftRect.right + 1),
+      ratioDiff:
+        naturalRatio !== null && renderedRatio !== null
+          ? Math.abs(naturalRatio - renderedRatio)
+          : 0,
+      ctaBox: cta.getBoundingClientRect(),
+      openerBox: opener.getBoundingClientRect(),
+    };
+  });
+
+  expect(metrics.overflowX, '320x256 horizontal overflow').toBe(false);
+  expect(metrics.overlaps, '320x256 header control overlaps').toBe(0);
+  expect(metrics.leftClipped, '320x256 header-left clipped').toBe(false);
+  expect(metrics.imgInsideLeft, '320x256 logo inside header-left').toBe(true);
+  expect(metrics.ratioDiff, '320x256 logo aspect ratio preserved').toBeLessThan(0.15);
+  expect(metrics.ctaBox.width, '320x256 CTA width >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.ctaBox.height, '320x256 CTA height >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.openerBox.width, '320x256 menu opener width >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.openerBox.height, '320x256 menu opener height >= 24px').toBeGreaterThanOrEqual(24);
+  if (site.site.brandAssets.logo?.status === 'ready') {
+    expect(metrics.hasBrand, '320x256 configured logo renders .brand').toBe(true);
+    expect(metrics.brandBox!.width, '320x256 .brand width >= 24px').toBeGreaterThanOrEqual(24);
+    expect(metrics.brandBox!.height, '320x256 .brand height >= 24px').toBeGreaterThanOrEqual(24);
+  } else {
+    expect(metrics.hasBrand, '320x256 no-logo omits .brand').toBe(false);
+  }
+
+  const opener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+  await opener.click();
+  const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+async function withBuiltWideLogoHeaderFixture(
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+    menuKey: string;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-header-resize-fixture-'));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
+      cpSync(resolve(name), join(fixture, name), { recursive: true });
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const wideLogoSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="32" viewBox="0 0 240 32"><rect width="240" height="32" rx="4" fill="#123"/><text x="12" y="21" fill="#fff" font-family="sans-serif" font-size="14">Continental Valve Works</text></svg>\n';
+    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+    writeFileSync(join(fixture, 'public/brand/wide-logo.svg'), wideLogoSvg);
+
+    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify(
+        {
+          ...identity,
+          name: 'Continental Valve Works',
+          brandAssets: {
+            ...identity.brandAssets,
+            logo: {
+              status: 'ready',
+              horizontal: '/brand/wide-logo.svg',
+              width: 240,
+              height: 32,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const menuKey = 'fixture-solutions';
+    const fixtureMenus = [
+      {
+        key: menuKey,
+        groups: [{ key: 'overview', links: [{ page: 'privacy' }, { page: 'terms' }] }],
+      },
+    ];
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    const routesSource = readFileSync(routesPath, 'utf8');
+    writeFileSync(
+      routesPath,
+      replaceExportedArrayInitializer(
+        routesPath,
+        routesSource,
+        'navMenus',
+        JSON.stringify(fixtureMenus, null, 2),
+      ),
+    );
+
+    const baseSite = await loadSite(resolve('.'));
+    for (const locale of baseSite.locales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      messages.navigation.contactSales = 'Solicitar una cotización técnica';
+      const existingMenus =
+        messages.navigation.menus && typeof messages.navigation.menus === 'object'
+          ? messages.navigation.menus
+          : {};
+      messages.navigation.menus = {
+        ...existingMenus,
+        [menuKey]: {
+          label: 'Soluciones Industriales',
+          groups: { overview: 'Documentación Técnica' },
+        },
+      };
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = `${harness.url}${fixtureSite.pathFor(locale, 'home')}`;
+    await run({ fixtureSite, homeUrl, locale, menuKey });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+test('wide logo and long translated labels scale cleanly across 16px/32px viewports and breakpoint transitions', async ({
+  page,
+  context,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated wide-logo header fixture runs once');
+  test.setTimeout(90_000);
+
+  const cdp = await context.newCDPSession(page);
+
+  await withBuiltWideLogoHeaderFixture(async ({ fixtureSite, homeUrl, locale, menuKey }) => {
+    const t = fixtureSite.messages(locale);
+    const menu = fixtureSite.navMenus.find((m) => m.key === menuKey)!;
+    const menuLabel = fixtureSite.menuLabels(locale, menu).label;
+
+    const inspectHeader = () =>
+      page.evaluate(() => {
+        const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+        const left = header.querySelector<HTMLElement>('.header-left')!;
+        const img = header.querySelector<HTMLImageElement>('.brand img')!;
+        const controls = [
+          ...header.querySelectorAll<HTMLElement>(
+            '.brand, .header-nav-item, .header-cta, [data-mobile-open]',
+          ),
+        ].filter((el) => el.checkVisibility());
+        const rects = controls.map((el) => el.getBoundingClientRect());
+        let overlaps = 0;
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i];
+            const b = rects[j];
+            if (
+              a.left < b.right - 1 &&
+              a.right > b.left + 1 &&
+              a.top < b.bottom - 1 &&
+              a.bottom > b.top + 1
+            )
+              overlaps++;
+          }
+        }
+        const leftRect = left.getBoundingClientRect();
+        const imgRect = img.getBoundingClientRect();
+        const naturalRatio = img.naturalWidth / img.naturalHeight;
+        const renderedRatio = imgRect.width / imgRect.height;
+        const minTarget = Math.min(...rects.map((r) => Math.min(r.width, r.height)));
+        return {
+          overflowX: document.documentElement.scrollWidth > window.innerWidth,
+          overlaps,
+          leftClipped: left.scrollWidth > left.clientWidth + 1,
+          imgInsideLeft:
+            imgRect.left >= leftRect.left - 1 &&
+            imgRect.right <= leftRect.right + 1 &&
+            imgRect.width > 0 &&
+            imgRect.height > 0,
+          ratioDiff: Math.abs(naturalRatio - renderedRatio),
+          minTarget,
+          desktopMatches: matchMedia('(min-width: 52.5em)').matches,
+          navVisible: header.querySelector<HTMLElement>('.header-nav')!.checkVisibility(),
+          openerVisible: header.querySelector<HTMLElement>('[data-mobile-open]')!.checkVisibility(),
+        };
+      });
+
+    for (const scenario of [
+      { fontSize: 16, width: 320, height: 256, expectDesktop: false },
+      { fontSize: 16, width: 840, height: 800, expectDesktop: true },
+      { fontSize: 16, width: 960, height: 800, expectDesktop: true },
+      { fontSize: 16, width: 1024, height: 800, expectDesktop: true },
+      { fontSize: 16, width: 1280, height: 800, expectDesktop: true },
+      { fontSize: 32, width: 320, height: 256, expectDesktop: false },
+      { fontSize: 32, width: 840, height: 800, expectDesktop: false },
+      { fontSize: 32, width: 960, height: 800, expectDesktop: false },
+      { fontSize: 32, width: 1024, height: 800, expectDesktop: false },
+      { fontSize: 32, width: 1280, height: 800, expectDesktop: false },
+    ]) {
+      const label = `${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+      await page.setViewportSize({ width: scenario.width, height: scenario.height });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+
+      const m = await inspectHeader();
+      expect(m.overflowX, `${label} horizontal overflow`).toBe(false);
+      expect(m.overlaps, `${label} header overlaps`).toBe(0);
+      expect(m.leftClipped, `${label} header-left clipped`).toBe(false);
+      expect(m.imgInsideLeft, `${label} wide logo inside header-left`).toBe(true);
+      expect(m.ratioDiff, `${label} wide logo aspect ratio`).toBeLessThan(0.2);
+      expect(m.minTarget, `${label} visible targets >= 24px`).toBeGreaterThanOrEqual(24);
+      expect(m.desktopMatches, `${label} matchMedia parity`).toBe(scenario.expectDesktop);
+      expect(m.navVisible, `${label} desktop nav visibility`).toBe(scenario.expectDesktop);
+      expect(m.openerVisible, `${label} mobile opener visibility`).toBe(!scenario.expectDesktop);
+    }
+
+    // Breakpoint transition parity: open desktop submenu -> resize below 52.5em -> closes and moves focus to mobile opener.
+    await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(homeUrl);
+    await dismissConsent(page, fixtureSite);
+
+    const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+    const submenuTrigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+    await expect(nav.getByRole('button', { name: menuLabel, exact: true })).toBeVisible();
+    const submenuPanel = page.locator(`#${await submenuTrigger.getAttribute('aria-controls')}`);
+    const mobileOpener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+
+    await submenuTrigger.focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(submenuPanel).toBeVisible();
+    await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'true');
+
+    await page.setViewportSize({ width: 800, height: 800 });
+    await expect(submenuPanel).toBeHidden();
+    await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(mobileOpener).toBeVisible();
+    await expect(mobileOpener).toBeFocused();
+
+    // Resizing back to desktop keeps the submenu closed.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(submenuPanel).toBeHidden();
+    await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+
+    // Font-size increase to 200% (32px) at 1280x800 crosses 52.5em and closes an open desktop submenu.
+    await submenuTrigger.focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(submenuPanel).toBeVisible();
+    await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+    await expect(submenuPanel).toBeHidden();
+    await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(mobileOpener).toBeVisible();
+    await expect(mobileOpener).toBeFocused();
+
+    // Restore 16px for language menu & mobile drawer transitions.
+    await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    if (fixtureSite.locales.length > 1) {
+      const langMenu = page.locator('[data-language-menu]');
+      const langSummary = langMenu.locator('summary');
+      await langSummary.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(langMenu).toHaveAttribute('open', '');
+
+      await page.setViewportSize({ width: 800, height: 800 });
+      await expect(langMenu).not.toHaveAttribute('open', '');
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // Resizing back to desktop keeps the language menu closed.
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect(langMenu).not.toHaveAttribute('open', '');
+    }
+
+    // Open mobile drawer -> resize above 52.5em -> closes drawer and returns focus to desktop header.
+    await page.setViewportSize({ width: 800, height: 800 });
+    await mobileOpener.focus();
+    await page.keyboard.press('Enter');
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    await expect(mobileOpener).toHaveAttribute('aria-expanded', 'true');
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(drawer).toBeHidden();
+    await expect(page.locator('[data-mobile-open]')).toHaveAttribute('aria-expanded', 'false');
+    const focusedInDesktopHeader = await page.evaluate(() => {
+      const active = document.activeElement as HTMLElement | null;
+      return Boolean(active && active.closest('[data-site-header]') && active.checkVisibility());
+    });
+    expect(focusedInDesktopHeader, 'focus returns to visible desktop header control').toBe(true);
+  });
 });
 
 async function withBuiltLongSubmenuFixture(
