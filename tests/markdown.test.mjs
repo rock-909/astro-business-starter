@@ -100,7 +100,12 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
 
     const result = spawnSync(
       process.execPath,
-      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      [
+        join(checkout, 'node_modules/astro/bin/astro.mjs'),
+        'build',
+        '--outDir',
+        join(fixture, 'dist'),
+      ],
       {
         cwd: fixture,
         env: {

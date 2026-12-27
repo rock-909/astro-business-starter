@@ -341,7 +341,12 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
 
     const result = spawnSync(
       process.execPath,
-      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      [
+        join(checkout, 'node_modules/astro/bin/astro.mjs'),
+        'build',
+        '--outDir',
+        join(fixture, 'dist'),
+      ],
       {
         cwd: fixture,
         env: {

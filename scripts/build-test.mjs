@@ -7,20 +7,18 @@ import {
 } from '../tests/derived-site.mjs';
 import { testBuildEnv } from '../tests/site-config.mjs';
 const astro = (command, cwd) => {
-  const result = spawnSync(
-    process.execPath,
-    [resolve('node_modules/astro/bin/astro.mjs'), command],
-    {
-      cwd,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        ...testBuildEnv,
-        ASTRO_TELEMETRY_DISABLED: '1',
-        WRANGLER_SEND_METRICS: 'false',
-      },
+  const args = [resolve('node_modules/astro/bin/astro.mjs'), command];
+  if (command === 'build') args.push('--outDir', resolve(cwd, 'dist'));
+  const result = spawnSync(process.execPath, args, {
+    cwd,
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      ...testBuildEnv,
+      ASTRO_TELEMETRY_DISABLED: '1',
+      WRANGLER_SEND_METRICS: 'false',
     },
-  );
+  });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 };

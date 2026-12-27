@@ -1014,7 +1014,7 @@ async function withIsolatedCookieCopyBuild(
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(tempRoot, 'dist')],
       {
         cwd: tempRoot,
         encoding: 'utf8',

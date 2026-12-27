@@ -145,34 +145,68 @@ const ensureWritableOwnedTree = (entryPath) => {
 };
 
 const isSafeImportTarget = (value) => {
-  if (typeof value !== 'string' || !value.startsWith('./') || value.includes('\\')) return false;
-  const segments = value.slice(2).split('/');
-  if (segments.length < 2 || !stagedImportRoots.has(segments[0])) return false;
+  if (typeof value !== 'string' || value.length === 0 || value.includes('\\')) return false;
+  if (value.startsWith('./')) {
+    const segments = value.slice(2).split('/');
+    return (
+      segments.length >= 2 &&
+      stagedImportRoots.has(segments[0]) &&
+      segments.every(
+        (segment) =>
+          segment.length > 0 && segment !== '.' && segment !== '..' && !isPrivateEntry(segment),
+      )
+    );
+  }
+  if (value.startsWith('node:')) {
+    const builtin = value.slice(5);
+    return (
+      builtin.length > 0 &&
+      builtin
+        .split('/')
+        .every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+    );
+  }
+  if (
+    value.startsWith('.') ||
+    value.startsWith('/') ||
+    value.startsWith('#') ||
+    value.includes(':')
+  )
+    return false;
+  const segments = value.split('/');
+  if (
+    value.startsWith('@') &&
+    (segments.length < 2 || segments[0].length < 2 || segments[0].startsWith('@.'))
+  )
+    return false;
   return segments.every(
     (segment) =>
       segment.length > 0 && segment !== '.' && segment !== '..' && !isPrivateEntry(segment),
   );
 };
 
-const sanitizeImportValue = (value) => {
-  if (value === null) return null;
-  if (typeof value === 'string') return isSafeImportTarget(value) ? value : undefined;
-  if (Array.isArray(value)) {
-    const items = value
-      .map((item) => sanitizeImportValue(item))
-      .filter((item) => item !== undefined);
-    return items.length > 0 ? items : undefined;
-  }
+// Validates each `#...` import mapping atomically so conditional objects and fallback arrays
+// either keep their exact original branch order or are omitted whole (never silently falling
+// through to a later branch when an earlier branch targets an unstaged or private path).
+const isSafeImportValue = (value) => {
+  if (value === null) return true;
+  if (typeof value === 'string') return isSafeImportTarget(value);
+  if (Array.isArray(value))
+    return value.length > 0 && value.every((item) => isSafeImportValue(item));
   if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
-    const entries = [];
-    for (const [key, nested] of Object.entries(value)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-      const sanitized = sanitizeImportValue(nested);
-      if (sanitized !== undefined) entries.push([key, sanitized]);
-    }
-    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+    const entries = Object.entries(value);
+    return (
+      entries.length > 0 &&
+      entries.every(
+        ([key, nested]) =>
+          key !== '__proto__' &&
+          key !== 'constructor' &&
+          key !== 'prototype' &&
+          isSafeImportValue(nested),
+      )
+    );
   }
-  return undefined;
+  return false;
 };
 
 const readSafePackageImports = (repo) => {
@@ -203,8 +237,7 @@ const readSafePackageImports = (repo) => {
   const safeEntries = [];
   for (const [key, value] of Object.entries(rawImports)) {
     if (!key.startsWith('#') || key === '#' || key === '#/') continue;
-    const sanitized = sanitizeImportValue(value);
-    if (sanitized !== undefined) safeEntries.push([key, sanitized]);
+    if (isSafeImportValue(value)) safeEntries.push([key, value]);
   }
   return safeEntries.length > 0 ? Object.fromEntries(safeEntries) : undefined;
 };

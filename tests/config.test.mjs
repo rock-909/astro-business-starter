@@ -1322,6 +1322,8 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
         const args = [
           join(root, 'node_modules/astro/bin/astro.mjs'),
           'build',
+          '--outDir',
+          join(fixture, 'dist'),
           ...(scenario.mode ? ['--mode', scenario.mode] : []),
         ];
         const result = spawnSync(process.execPath, args, {
@@ -1738,7 +1740,12 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     };
     const build = spawnSync(
       process.execPath,
-      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      [
+        join(checkout, 'node_modules/astro/bin/astro.mjs'),
+        'build',
+        '--outDir',
+        join(fixture, 'dist'),
+      ],
       { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
     );
     assert.ifError(build.error);
@@ -1840,7 +1847,12 @@ test('optional metadata.seo.title falls back to localized metadata.title without
     );
     const failedBuild = spawnSync(
       process.execPath,
-      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      [
+        join(checkout, 'node_modules/astro/bin/astro.mjs'),
+        'build',
+        '--outDir',
+        join(fixture, 'dist'),
+      ],
       { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
     );
     assert.notEqual(failedBuild.status, 0, 'build must fail on whitespace-only metadata.title');
@@ -2717,7 +2729,12 @@ test('inquiry form selects unknownNoEmail only when contact email is unset, and 
       delete env.PUBLIC_SITE_URL;
       const result = spawnSync(
         process.execPath,
-        [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+        [
+          join(checkout, 'node_modules/astro/bin/astro.mjs'),
+          'build',
+          '--outDir',
+          join(fixture, 'dist'),
+        ],
         { cwd: fixture, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
       );
       assert.ifError(result.error);
@@ -2796,7 +2813,7 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
       );
       const build = spawnSync(
         process.execPath,
-        [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+        [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixture, 'dist')],
         {
           cwd: fixture,
           encoding: 'utf8',
@@ -2904,7 +2921,7 @@ test('custom footer navigation and support labels are preserved, fall back when 
   const buildFixture = (fixtureRoot) => {
     const result = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixtureRoot, 'dist')],
       { cwd: fixtureRoot, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
     );
     assert.ifError(result.error);
@@ -3743,11 +3760,15 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
     assert.ok(!existsSync(join(staged, 'public/brand/external-sentinel.svg')));
 
     const astroBin = resolve('node_modules/astro/bin/astro.mjs');
-    const build = spawnSync(process.execPath, [astroBin, 'build'], {
-      cwd: staged,
-      encoding: 'utf8',
-      env: { ...process.env, ...testBuildEnv },
-    });
+    const build = spawnSync(
+      process.execPath,
+      [astroBin, 'build', '--outDir', join(staged, 'dist')],
+      {
+        cwd: staged,
+        encoding: 'utf8',
+        env: { ...process.env, ...testBuildEnv },
+      },
+    );
     assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
 
     harness = await startHarness({ root: staged });
@@ -3781,7 +3802,7 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
     mkdirSync(join(repo, 'src/lib'), { recursive: true });
     mkdirSync(join(repo, 'public'), { recursive: true });
     mkdirSync(join(repo, 'scripts'), { recursive: true });
-    mkdirSync(join(repo, 'node_modules'), { recursive: true });
+    symlinkSync(resolve('node_modules'), join(repo, 'node_modules'), 'dir');
     writeFileSync(
       join(repo, 'src/site-routes.ts'),
       "export const localeTable = { fr: { label: 'Français' } } as const;\nexport const pages = [] as const;\nexport const navMenus = [] as const;\n",
@@ -3797,9 +3818,12 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
     writeFileSync(join(repo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
   };
   try {
-    // 1. True inputs present in staged tree succeed, and safe package.json `imports` are preserved
-    // while unsafe targets and unrelated manifest fields are dropped.
+    // 1. True inputs present in staged tree succeed, and safe package.json `imports` (including
+    // installed bare package specifiers and exact conditional/fallback order) are preserved while
+    // entries with any unsafe/unstaged branch are omitted atomically without silent takeover.
     seedRepo(baseRepo);
+    mkdirSync(join(baseRepo, 'docs'), { recursive: true });
+    writeFileSync(join(baseRepo, 'docs/node-impl.mjs'), "export const label = 'from-docs';\n");
     writeFileSync(
       join(baseRepo, 'package.json'),
       JSON.stringify({
@@ -3810,13 +3834,19 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
         dependencies: { astro: '7.5.2' },
         imports: {
           '#lib/*': './src/lib/*',
-          '#site-data': { default: './src/site-data.json', invalid: '../outside.json' },
+          '#site-data': { default: './src/site-data.json' },
+          '#astro-pkg': 'astro/package.json',
+          '#cond-dep': { node: 'astro/package.json', default: './src/lib/banner.mjs' },
+          '#array-dep': ['astro/package.json', './src/lib/banner.mjs'],
           '#blocked': null,
+          '#cond-unsafe': { node: './docs/node-impl.mjs', default: './src/lib/banner.mjs' },
+          '#array-unsafe': ['../outside.mjs', './src/lib/banner.mjs'],
           '#escape/*': '../external/*',
           '#traversal': './src/../.env',
           '#secret': './src/.env.local',
           '#unstaged': './docs/notes.md',
-          '#external-pkg': 'astro',
+          '#file-url': 'file:///etc/passwd',
+          '#abs': '/etc/passwd',
           notAHash: './src/lib/banner.mjs',
         },
       }),
@@ -3833,16 +3863,34 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
       imports: {
         '#lib/*': './src/lib/*',
         '#site-data': { default: './src/site-data.json' },
+        '#astro-pkg': 'astro/package.json',
+        '#cond-dep': { node: 'astro/package.json', default: './src/lib/banner.mjs' },
+        '#array-dep': ['astro/package.json', './src/lib/banner.mjs'],
         '#blocked': null,
       },
     });
-    const resolvedAlias = spawnSync(
-      process.execPath,
-      ['--input-type=module', '-e', "import { label } from '#lib/banner.mjs'; console.log(label);"],
-      { cwd: stagedTemplate, encoding: 'utf8' },
+    const runNode = (cwd, code) =>
+      spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd, encoding: 'utf8' });
+    for (const [code, expected] of [
+      ["import { label } from '#lib/banner.mjs'; console.log(label);", 'synthetic-alias-ok'],
+      ["import pkg from '#astro-pkg' with { type: 'json' }; console.log(pkg.name);", 'astro'],
+      ["import pkg from '#cond-dep' with { type: 'json' }; console.log(pkg.name);", 'astro'],
+      ["import pkg from '#array-dep' with { type: 'json' }; console.log(pkg.name);", 'astro'],
+    ]) {
+      const realRes = runNode(baseRepo, code);
+      const stagedRes = runNode(stagedTemplate, code);
+      assert.equal(realRes.status, 0, realRes.stderr);
+      assert.equal(stagedRes.status, 0, stagedRes.stderr);
+      assert.equal(stagedRes.stdout.trim(), expected);
+      assert.equal(stagedRes.stdout.trim(), realRes.stdout.trim());
+    }
+    // Unstaged earlier condition must not silently fall through to `default` in the staged tree.
+    const condUnsafeRes = runNode(
+      stagedTemplate,
+      "import { label } from '#cond-unsafe'; console.log(label);",
     );
-    assert.equal(resolvedAlias.status, 0, resolvedAlias.stderr);
-    assert.equal(resolvedAlias.stdout.trim(), 'synthetic-alias-ok');
+    assert.notEqual(condUnsafeRes.status, 0);
+    assert.match(condUnsafeRes.stderr, /ERR_PACKAGE_IMPORT_NOT_DEFINED/);
 
     // 2. Symlinked src/site-routes.ts is skipped by staging, so writeDerivedSite fails with ENOENT
     // instead of silently reading the un-staged source path.
@@ -3899,6 +3947,69 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
     rmSync(symPkgRepo, { recursive: true, force: true });
     rmSync(externalDir, { recursive: true, force: true });
     rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+test('scripts/build-test.mjs isolates custom absolute outDir under both success and failure', () => {
+  const tempRepo = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-repo-'));
+  const customOutDir = mkdtempSync(join(tmpdir(), 'astro-custom-outdir-target-'));
+  const markerPath = join(customOutDir, 'marker.txt');
+  const markerBytes = 'harmless-custom-outdir-marker\n';
+  try {
+    stageFixtureSite(tempRepo);
+    writeFileSync(markerPath, markerBytes);
+    const configSource = readFileSync(join(tempRepo, 'astro.config.mjs'), 'utf8');
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      configSource.replace(
+        'export default defineConfig({',
+        `export default defineConfig({\n  outDir: ${JSON.stringify(customOutDir)},`,
+      ),
+    );
+    const buildTestScript = resolve('scripts/build-test.mjs');
+    const runBuildTest = () =>
+      spawnSync(process.execPath, [buildTestScript], {
+        cwd: tempRepo,
+        encoding: 'utf8',
+        timeout: 180_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+
+    // 1. Success path: custom absolute outDir stays byte-for-byte untouched while outputs land
+    // in `.test-build/template/dist` and `.test-build/derived-site/dist`.
+    const okRun = runBuildTest();
+    assert.ifError(okRun.error);
+    assert.equal(okRun.status, 0, `${okRun.stdout}\n${okRun.stderr}`);
+    assert.equal(readFileSync(markerPath, 'utf8'), markerBytes);
+    assert.ok(!existsSync(join(customOutDir, 'client')));
+    assert.ok(!existsSync(join(customOutDir, 'server')));
+    assert.ok(existsSync(join(tempRepo, templateRoot, 'dist/client/index.html')));
+    assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/client/index.html')));
+
+    // 2. Failure path: deliberate invalid page metadata fails the build while still keeping the
+    // custom absolute outDir byte-for-byte untouched.
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, `src/content/${locales[0]}/contact.ts`),
+      `export default ${JSON.stringify({
+        metadata: {
+          title: '   ',
+          updatedAt: '2026-10-25',
+          seo: { title: 'Contact', description: 'Contact description' },
+        },
+        content: 'Contact body',
+      })};\n`,
+    );
+    const failRun = runBuildTest();
+    assert.ifError(failRun.error);
+    assert.notEqual(failRun.status, 0, 'invalid contact metadata must fail build:test');
+    assert.equal(readFileSync(markerPath, 'utf8'), markerBytes);
+    assert.ok(!existsSync(join(customOutDir, 'client')));
+    assert.ok(!existsSync(join(customOutDir, 'server')));
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+    rmSync(customOutDir, { recursive: true, force: true });
   }
 });
 
@@ -3995,7 +4106,7 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   const buildInFixture = (fixtureRoot) => {
     const result = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixtureRoot, 'dist')],
       {
         cwd: fixtureRoot,
         encoding: 'utf8',

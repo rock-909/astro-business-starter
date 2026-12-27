@@ -3614,7 +3614,7 @@ async function withBuiltLogoFixture(
     );
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixture, 'dist')],
       {
         cwd: fixture,
         encoding: 'utf8',
@@ -7252,7 +7252,7 @@ async function withBuiltLongSubmenuFixture(
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', '--outDir', join(fixture, 'dist')],
       {
         cwd: fixture,
         encoding: 'utf8',
