@@ -482,9 +482,40 @@ export const replaceExportedArrayInitializer = (filePath, text, name, replacemen
     { start: initializer.getStart(sourceFile), end: initializer.getEnd(), text: replacement },
   ]);
 };
-// When the derived copy drops the locale that `src/site.ts` imports for `Messages` (for example,
-// an `es, en` bilingual site keeping the default `en` type import), point the copy at a kept locale.
-const rewriteRemovedLocaleImports = (root, filePath, removedLocale, fallbackLocale) => {
+/**
+ * Replaces the object literal initialiser of an exported binding in a TypeScript file
+ * without depending on its type annotation or `as const` / `satisfies` syntax.
+ * @param {string} filePath
+ * @param {string} text
+ * @param {string} name
+ * @param {string} replacement
+ * @returns {string}
+ */
+export const replaceExportedObjectInitializer = (filePath, text, name, replacement) => {
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  const initializer = findExportedInitializer(sourceFile, name);
+  if (!ts.isObjectLiteralExpression(initializer))
+    throw new Error(`Derived fixture expects ${name} in site-routes to be an object literal`);
+  return applyEdits(text, [
+    { start: initializer.getStart(sourceFile), end: initializer.getEnd(), text: replacement },
+  ]);
+};
+/**
+ * When a derived copy drops a locale that `src/site.ts` imports for `Messages` (for example,
+ * an `es, en` bilingual site keeping the default `en` type import), point the copy at a kept locale.
+ * @param {string} filePath
+ * @param {string} removedLocale
+ * @param {string} fallbackLocale
+ * @param {string} [root]
+ * @returns {void}
+ */
+export const rewriteRemovedLocaleImports = (filePath, removedLocale, fallbackLocale, root) => {
   if (!existsSync(filePath)) return;
   const text = readFileSync(filePath, 'utf8');
   const sourceFile = ts.createSourceFile(
@@ -510,7 +541,11 @@ const rewriteRemovedLocaleImports = (root, filePath, removedLocale, fallbackLoca
       edits.push({ start, end, text: `${quote}${replacementSpecifier}${quote}` });
     }
   }
-  if (edits.length > 0) writeOwnedFile(root, filePath, applyEdits(text, edits));
+  if (edits.length > 0) {
+    const next = applyEdits(text, edits);
+    if (root) writeOwnedFile(root, filePath, next);
+    else writeFileSync(filePath, next);
+  }
 };
 const normalizePagePath = (path) => (path.length > 1 ? path.replace(/\/+$/, '') : path);
 const pickMenuKey = (existingKeys, preferred) => {
@@ -678,7 +713,7 @@ export function writeDerivedSite(repo = '.') {
     rmSync(join(root, 'src/content', removedLocale), { recursive: true, force: true });
   writeOwnedFile(root, stagedRoutes, applyEdits(registry, edits));
   if (removedLocale)
-    rewriteRemovedLocaleImports(root, join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
+    rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0], root);
   for (const locale of keptLocales) {
     const file = join(root, `src/content/${locale}/${fixturePage.key}.ts`);
     if (!existsSync(file))
