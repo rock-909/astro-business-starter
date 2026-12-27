@@ -777,7 +777,7 @@ summary::-webkit-details-marker {
   color: var(--muted-foreground);
   font-size: 1rem;
   font-weight: 500;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .mobile-nav-item:is(:hover, [aria-current='page'], [data-active-section='true']),
 details[open] > .mobile-nav-item {
@@ -818,7 +818,7 @@ details[open] > .mobile-nav-item {
   border-radius: var(--control-radius);
   color: var(--foreground);
   font-size: 1rem;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .mobile-sub-link[aria-current='page'] {
   padding-left: 9px;
@@ -849,7 +849,7 @@ details[open] > .mobile-nav-item {
   font-size: 1rem;
   text-align: center;
   white-space: normal;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .mobile-language {
   /* 16px plus the 4px the reference site's stacked navigation adds between blocks. */
@@ -864,7 +864,7 @@ details[open] > .mobile-nav-item {
   gap: 8px;
   min-width: 0;
   max-width: 100%;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .mobile-language ul {
   display: flex;
@@ -885,7 +885,7 @@ details[open] > .mobile-nav-item {
   color: var(--muted-foreground);
   font-size: 1rem;
   font-weight: 500;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .mobile-language-option:is(:hover, :focus-visible, [aria-current='true']) {
   color: var(--foreground);

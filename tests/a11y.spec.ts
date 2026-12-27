@@ -1811,6 +1811,12 @@ async function assertMobileDrawerGeometry(page: Page, contextLabel: string) {
       control.right,
       `${contextLabel}: ${control.selector} ("${control.text}") right (${control.right.toFixed(1)}) <= drawer innerRight (${metrics.innerRight.toFixed(1)})`,
     ).toBeLessThanOrEqual(metrics.innerRight + 0.5);
+    if (control.clientWidth > 0) {
+      expect(
+        control.scrollWidth,
+        `${contextLabel}: ${control.selector} ("${control.text}") scrollWidth (${control.scrollWidth}) <= clientWidth (${control.clientWidth})`,
+      ).toBeLessThanOrEqual(control.clientWidth);
+    }
   }
 }
 
@@ -1838,17 +1844,23 @@ async function assertMobileDrawerAtRoute(
 
   await assertMobileDrawerGeometry(page, `${label} (closed disclosures)`);
 
-  for (const menu of site.navMenus) {
-    const summary = drawer
-      .locator('.mobile-group > summary.mobile-nav-item')
-      .filter({ hasText: site.menuLabels(locale, menu).label })
-      .first();
+  const groups = drawer.locator('.mobile-group');
+  await expect(groups, `${label}: submenu count matches site.navMenus`).toHaveCount(
+    site.navMenus.length,
+  );
+  for (const [index, menu] of site.navMenus.entries()) {
+    const group = groups.nth(index);
+    const summary = group.locator('> summary.mobile-nav-item');
+    await expect(summary, `${label}: submenu "${menu.key}" label`).toContainText(
+      site.menuLabels(locale, menu).label,
+    );
     if (inputMode === 'keyboard') {
       await summary.focus();
       await page.keyboard.press('Enter');
     } else {
       await summary.tap();
     }
+    await expect(group, `${label}: submenu "${menu.key}" expanded`).toHaveAttribute('open', '');
     await assertMobileDrawerGeometry(page, `${label} (submenu "${menu.key}" open)`);
   }
 
@@ -1949,82 +1961,94 @@ test('mobile drawer wraps controls without clipping or horizontal overflow at 10
   }
 });
 
-test('mobile drawer wraps longer localized navigation, language, and CTA labels at 200% text resize', async ({
-  page,
+test('mobile drawer wraps longer spaced and unbroken localized navigation, language, and CTA labels at 100% and 200% text resize', async ({
+  browser,
+  baseURL,
   site,
-}, testInfo) => {
-  test.skip(testInfo.project.name !== 'template', 'isolated long-label drawer fixture runs once');
-  test.setTimeout(120_000);
+}) => {
+  test.setTimeout(90_000);
 
-  const tempRoot = mkdtempSync(join(tmpdir(), 'astro-drawer-copy-fixture-'));
-  let harness: Awaited<ReturnType<typeof startHarness>> | null = null;
-  try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-    ]) {
-      cpSync(resolve('.', name), join(tempRoot, name), { recursive: true });
-    }
-    writeFileSync(
-      join(tempRoot, 'package.json'),
-      JSON.stringify({ type: 'module', private: true }),
+  const variants = [
+    {
+      name: 'long-spaced',
+      nav: 'Industrial Manufacturing Overview',
+      cta: 'Request a Comprehensive Enterprise Quotation',
+      language: 'Preferred Display Language',
+    },
+    {
+      name: 'long-unbroken',
+      nav: 'Industrieproduktionsübersicht',
+      cta: 'Produktkonfigurationsanfrage',
+      language: 'SpracheinstellungenAuswahl',
+    },
+  ] as const;
+
+  const rewriteDrawerHtml = (html: string, variant: (typeof variants)[number]) => {
+    let updated = html.replace(
+      /(<a[^>]*class="mobile-nav-item"[^>]*>)[\s\S]*?(<\/a>)/,
+      (_, open: string, close: string) => `${open}${variant.nav}${close}`,
     );
-    symlinkSync(resolve('.', 'node_modules'), join(tempRoot, 'node_modules'), 'dir');
-
-    for (const locale of site.locales) {
-      const messagesPath = join(tempRoot, `src/content/${locale}/messages.json`);
-      const messages = JSON.parse(readFileSync(messagesPath, 'utf8')) as {
-        navigation: { home: string; contactSales: string; language: string };
-      };
-      messages.navigation.home = 'Industrial Manufacturing Overview';
-      messages.navigation.contactSales = 'Request a Comprehensive Enterprise Quotation';
-      messages.navigation.language = 'Preferred Display Language';
-      writeFileSync(messagesPath, JSON.stringify(messages, null, 2));
-    }
-
-    const build = spawnSync(
-      process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
-      {
-        cwd: tempRoot,
-        encoding: 'utf8',
-        env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
-        ...testBuildSpawnOptions,
-      },
+    updated = updated.replace(
+      /(<li[^>]*class="mobile-cta"[^>]*>\s*<a[^>]*class="button"[^>]*>)[\s\S]*?(<\/a>)/,
+      (_, open: string, close: string) => `${open}${variant.cta}${close}`,
     );
-    expect(build.error).toBeUndefined();
-    expect(build.status, `isolated drawer copy build failed:\n${build.stderr}`).toBe(0);
+    updated = updated.replace(
+      /(<details[^>]*class="mobile-language"[^>]*>[\s\S]*?<span[^>]*class="mobile-language-label"[^>]*>[\s\S]*?<\/svg>)[\s\S]*?(<\/span>)/,
+      (_, open: string, close: string) => `${open}${variant.language}${close}`,
+    );
+    return updated;
+  };
 
-    harness = await startHarness({ port: 0, root: tempRoot });
-    const cdp = await page.context().newCDPSession(page);
+  for (const inputMode of ['keyboard', 'touch'] as const) {
+    const context = await browser.newContext({
+      baseURL,
+      hasTouch: inputMode === 'touch',
+    });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
 
-    for (const fontSize of mobileDrawerFontSizes) {
-      await cdp.send('Page.setFontSizes', {
-        fontSizes: { standard: fontSize.standard, fixed: fontSize.fixed },
-      });
-      for (const viewport of [
-        { width: 320, height: 568 },
-        { width: 390, height: 844 },
-      ]) {
-        await page.setViewportSize(viewport);
-        for (const locale of site.locales) {
-          await assertMobileDrawerAtRoute(
-            page,
-            site,
-            `${harness.url}${site.pathFor(locale, 'home')}`,
-            locale,
-            `long-labels (${locale}) ${fontSize.label} ${viewport.width}x${viewport.height}`,
-            'keyboard',
-          );
+    try {
+      for (const variant of variants) {
+        const locale = site.locales[0];
+        const routePath = site.pathFor(locale, 'home');
+        const routeHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+          if (route.request().resourceType() !== 'document') return route.continue();
+          const response = await route.fetch();
+          const html = rewriteDrawerHtml(await response.text(), variant);
+          await route.fulfill({ response, body: html });
+        };
+
+        await page.route((url) => url.pathname === routePath, routeHandler);
+        try {
+          for (const fontSize of mobileDrawerFontSizes) {
+            await cdp.send('Page.setFontSizes', {
+              fontSizes: { standard: fontSize.standard, fixed: fontSize.fixed },
+            });
+            for (const viewport of [
+              { width: 320, height: 568 },
+              { width: 390, height: 844 },
+            ]) {
+              await page.setViewportSize(viewport);
+              const label = `${variant.name} (${locale}) ${fontSize.label} ${viewport.width}x${viewport.height} ${inputMode}`;
+              await assertMobileDrawerAtRoute(page, site, routePath, locale, label, inputMode);
+
+              // Confirm the document-route fixture actually applied to the rendered drawer.
+              const drawer = page.locator('dialog[data-mobile-drawer]');
+              await expect(drawer.locator('a.mobile-nav-item').first()).toHaveText(variant.nav);
+              await expect(drawer.locator('.mobile-cta .button')).toHaveText(variant.cta);
+              if (site.locales.length > 1) {
+                await expect(
+                  drawer.locator('.mobile-language > summary .mobile-language-label').first(),
+                ).toContainText(variant.language);
+              }
+            }
+          }
+        } finally {
+          await page.unroute((url) => url.pathname === routePath, routeHandler);
         }
       }
+    } finally {
+      await context.close();
     }
-  } finally {
-    if (harness) await harness.close();
-    rmSync(tempRoot, { recursive: true, force: true });
   }
 });
