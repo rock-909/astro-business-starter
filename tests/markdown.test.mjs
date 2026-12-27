@@ -12,8 +12,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createServer } from 'vite';
-import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
+import {
+  loadSite,
+  loadSsrModule,
+  testBuildEnv,
+  testBuildSpawnOptions,
+  testOfflineEnv,
+} from './site-config.mjs';
 
 const decodeHtml = (text) =>
   text
@@ -25,22 +30,10 @@ const decodeHtml = (text) =>
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-async function loadParser() {
-  const server = await createServer({
-    root: process.cwd(),
-    server: { middlewareMode: true },
-    appType: 'custom',
-    logLevel: 'silent',
-  });
-  try {
-    return await server.ssrLoadModule('/src/components/content/static-markdown-blocks.ts');
-  } finally {
-    await server.close();
-  }
-}
-
 test('parseStaticMarkdownBlocks preserves raw bold syntax for InlineMarkdown', async () => {
-  const { parseStaticMarkdownBlocks } = await loadParser();
+  const { parseStaticMarkdownBlocks } = await loadSsrModule(
+    '/src/components/content/static-markdown-blocks.ts',
+  );
   const blocks = parseStaticMarkdownBlocks(
     [
       '## Overview',

@@ -24,6 +24,34 @@ export const testBuildSpawnOptions = {
   maxBuffer: 8 * 1024 * 1024,
 };
 
+/**
+ * @param {string} root
+ * @param {import('vite').InlineConfig} [extra]
+ */
+function createModuleServer(root, extra) {
+  return createServer({
+    root: resolve(root),
+    configFile: false,
+    logLevel: 'silent',
+    server: { middlewareMode: true, hmr: false },
+    appType: 'custom',
+    ...extra,
+  });
+}
+
+/**
+ * @param {string} modulePath
+ * @param {string} [root]
+ */
+export async function loadSsrModule(modulePath, root = '.') {
+  const server = await createModuleServer(root);
+  try {
+    return await server.ssrLoadModule(modulePath);
+  } finally {
+    await server.close();
+  }
+}
+
 // Loads `src/site.ts` (pages, locales, identity and copy) the way `astro build` does, so
 // tests derive expected pages and wording from the checkout instead of pinning the
 // template's. Public values resolve like the build: its environment over
@@ -38,14 +66,9 @@ export async function loadSite(root = '.', env = { ...process.env, ...testBuildE
   Object.assign(process.env, env);
   let server;
   try {
-    server = await createServer({
-      root: resolve(root),
-      configFile: false,
+    server = await createModuleServer(root, {
       mode: 'production',
       envPrefix: 'PUBLIC_',
-      logLevel: 'silent',
-      server: { middlewareMode: true, hmr: false },
-      appType: 'custom',
     });
   } finally {
     for (const key of Object.keys(process.env)) delete process.env[key];

@@ -14,8 +14,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createServer } from 'vite';
-import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
+import {
+  loadSite,
+  loadSsrModule,
+  testBuildEnv,
+  testBuildSpawnOptions,
+  testOfflineEnv,
+} from './site-config.mjs';
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normalizeRoutePath = (pathname) =>
@@ -57,22 +62,8 @@ function pickUnusedDottedPath(dir, stem, ext, usedPaths, locales, localizedPath)
   return candidate;
 }
 
-async function loadInlineMarkdown() {
-  const server = await createServer({
-    root: process.cwd(),
-    server: { middlewareMode: true },
-    appType: 'custom',
-    logLevel: 'silent',
-  });
-  try {
-    return await server.ssrLoadModule('/src/components/content/inline-markdown.ts');
-  } finally {
-    await server.close();
-  }
-}
-
 test('resolveInlineLink distinguishes registered dotted routes from static files and supports #anchors', async () => {
-  const { resolveInlineLink } = await loadInlineMarkdown();
+  const { resolveInlineLink } = await loadSsrModule('/src/components/content/inline-markdown.ts');
   const { locales, defaultLocale, localizedPath } = await loadSite('.');
   const nonDefault = locales.find((locale) => locale !== defaultLocale);
   const registeredPages = [
