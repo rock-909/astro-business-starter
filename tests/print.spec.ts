@@ -1798,6 +1798,7 @@ test('isolated country-only and phone-only site configs render real contact prin
     'SYNTH_MESSAGE_BODY',
     'SYNTH_FIELD_ERR',
     'SYNTH_FORM_ERR',
+    'SYNTH_DRAFT_MARKER',
     'SYNTH_LEAK_QUERY',
     'SYNTH_LEAK_TOKEN',
     'SYNTH_LEAK_HASH',
@@ -1926,6 +1927,12 @@ test('isolated country-only and phone-only site configs render real contact prin
       await page.fill('#email', 'synth.buyer@example.invalid');
       await page.fill('#message', 'SYNTH_MESSAGE_BODY');
       await page.evaluate(() => {
+        const draftNotice = document.querySelector<HTMLElement>('[data-draft-notice]');
+        if (draftNotice) {
+          draftNotice.hidden = false;
+          const draftError = draftNotice.querySelector<HTMLElement>('[data-draft-error]');
+          if (draftError) draftError.textContent = 'SYNTH_DRAFT_MARKER';
+        }
         const fieldError = document.querySelector<HTMLElement>('#fullName-error');
         if (fieldError) {
           fieldError.textContent = 'SYNTH_FIELD_ERR';
