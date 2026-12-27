@@ -1,16 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { replaceExportedArrayInitializer } from './derived-site.mjs';
+import {
+  replaceExportedArrayInitializer,
+  stageFixtureSite,
+  writeOwnedFile,
+} from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
@@ -3592,14 +3588,11 @@ async function withBuiltLogoFixture(
   const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-fixture-'));
   let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
   try {
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
-    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
-    writeFileSync(join(fixture, 'public/brand/logo.svg'), options.svg);
+    stageFixtureSite(fixture);
+    writeOwnedFile(fixture, join(fixture, 'public/brand/logo.svg'), options.svg);
     const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
-    writeFileSync(
+    writeOwnedFile(
+      fixture,
       join(fixture, 'src/site-data.json'),
       JSON.stringify(
         {

@@ -28,9 +28,11 @@ import {
   clearTestBuildRoots,
   derivedRoot,
   minimalPng,
+  stageFixtureSite,
   templateRoot,
   testBuildDir,
   writeDerivedSite,
+  writeOwnedFile,
   writeTemplateSite,
 } from './derived-site.mjs';
 import { loadSite, testBuildEnv } from './site-config.mjs';
@@ -2794,17 +2796,18 @@ test('brandAssets.logo.invertInDark is optional boolean and controls header data
   // regardless of how the top-level checkout configures brandAssets.logo.
   const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-invert-'));
   try {
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
-    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
-    writeFileSync(
+    stageFixtureSite(fixture);
+    writeOwnedFile(
+      fixture,
       join(fixture, 'public/brand/logo.svg'),
       '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="80" height="40" fill="#e11d48"/><rect x="80" width="80" height="40" fill="#0284c7"/></svg>\n',
     );
     const buildFixture = (siteData) => {
-      writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(siteData, null, 2));
+      writeOwnedFile(
+        fixture,
+        join(fixture, 'src/site-data.json'),
+        JSON.stringify(siteData, null, 2),
+      );
       const build = spawnSync(
         process.execPath,
         [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
@@ -3456,6 +3459,63 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
     assert.ok(!existsSync(join(restaged, '.test-build')));
     assert.ok(!readdirSync(join(restaged, 'src')).includes('.env.local'));
     assert.equal(readFileSync(unrelatedTestBuildFile, 'utf8'), unrelatedTestBuildBytes);
+
+    // Local temp fixture staging (`stageFixtureSite` + `writeOwnedFile`) must never mutate an
+    // owner's in-public symlink alias target (`public/brand/logo.svg -> ./logo-v2.svg`) or
+    // read-only ordinary asset when overwriting the fixture's logo, even inside a 0555 folder.
+    const localLogoFixture = mkdtempSync(join(tmpdir(), 'astro-local-logo-stage-'));
+    const ownerBrandDir = join(repo, 'public/brand');
+    const ordinaryLogoFile = join(ownerBrandDir, 'ordinary-logo.svg');
+    const ordinaryLogoBytes =
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="12" height="12"/></svg>\n';
+    try {
+      writeFileSync(ordinaryLogoFile, ordinaryLogoBytes);
+      chmodSync(ordinaryLogoFile, 0o444);
+      chmodSync(join(ownerBrandDir, 'logo-v2.svg'), 0o444);
+      chmodSync(ownerBrandDir, 0o555);
+      stageFixtureSite(localLogoFixture, repo);
+      writeOwnedFile(
+        localLogoFixture,
+        join(localLogoFixture, 'public/brand/logo.svg'),
+        '<svg xmlns="http://www.w3.org/2000/svg"><title>fixture-logo</title></svg>\n',
+      );
+      writeOwnedFile(
+        localLogoFixture,
+        join(localLogoFixture, 'public/brand/ordinary-logo.svg'),
+        '<svg xmlns="http://www.w3.org/2000/svg"><title>fixture-ordinary</title></svg>\n',
+      );
+      assert.equal(
+        lstatSync(join(localLogoFixture, 'public/brand/logo.svg')).isSymbolicLink(),
+        false,
+      );
+      assert.equal(
+        readFileSync(join(ownerBrandDir, 'logo-v2.svg'), 'utf8'),
+        brandLogoV2Bytes,
+        'stageFixtureSite + writeOwnedFile must not mutate owner logo-v2.svg through alias',
+      );
+      assert.equal(
+        readFileSync(ordinaryLogoFile, 'utf8'),
+        ordinaryLogoBytes,
+        'stageFixtureSite + writeOwnedFile must not mutate owner ordinary-logo.svg',
+      );
+    } finally {
+      try {
+        chmodSync(ownerBrandDir, 0o755);
+      } catch {
+        // ignore
+      }
+      try {
+        chmodSync(join(ownerBrandDir, 'logo-v2.svg'), 0o644);
+      } catch {
+        // ignore
+      }
+      try {
+        chmodSync(ordinaryLogoFile, 0o644);
+      } catch {
+        // ignore
+      }
+      rmSync(localLogoFixture, { recursive: true, force: true });
+    }
 
     // Checkout dist/, .wrangler/deploy/config.json, and external sentinel remain byte-for-byte untouched.
     assert.equal(readFileSync(join(repo, 'dist/client/index.html'), 'utf8'), distSentinel);

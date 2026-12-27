@@ -6,6 +6,7 @@
 // template's, so neither the layouts only derived sites render nor template wording can
 // hide from CI. Sentinel domains only; nothing here is contacted.
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -61,7 +62,14 @@ const assertOwnedTestBuildDir = (repo) => {
     throw new Error(`Refusing to clean or stage inside non-directory ${testBuildDir}: ${buildDir}`);
 };
 
-const writeOwnedFile = (root, filePath, content) => {
+/**
+ * Writes a file strictly inside a staged root without traversing symlinked ancestors
+ * or following a symlink at `filePath`.
+ * @param {string} root
+ * @param {string} filePath
+ * @param {string | Buffer} content
+ */
+export function writeOwnedFile(root, filePath, content) {
   // Refuse to write through any symlinked or non-directory ancestor inside `root`
   // so fixture writes can never traverse or mutate an external tree.
   const relDir = relative(root, dirname(filePath));
@@ -82,12 +90,13 @@ const writeOwnedFile = (root, filePath, content) => {
         throw new Error(
           `Refusing to write through symlinked or non-directory parent directory: ${current}`,
         );
+      if ((stat.mode & 0o700) !== 0o700) chmodSync(current, stat.mode | 0o700);
     }
   }
   mkdirSync(dirname(filePath), { recursive: true });
   rmSync(filePath, { force: true });
   writeFileSync(filePath, content);
-};
+}
 
 // Clears only the two test output roots owned by `npm run build:test` without removing
 // unrelated files that may exist directly under `.test-build/`.
@@ -122,8 +131,8 @@ const resolveSafePublicFileSymlink = (source, repoPublic, realPublicRoot) => {
   }
 };
 
-function stageSite(repo, targetRoot, { filter } = {}) {
-  assertOwnedTestBuildDir(repo);
+function stageSite(repo, targetRoot, { filter, assertTestBuildDir = true } = {}) {
+  if (assertTestBuildDir) assertOwnedTestBuildDir(repo);
   const root = resolve(repo, targetRoot);
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
@@ -165,6 +174,17 @@ function stageSite(repo, targetRoot, { filter } = {}) {
 // touches `dist/` or `.wrangler/deploy/config.json` in the checkout.
 export function writeTemplateSite(repo = '.') {
   return stageSite(repo, templateRoot);
+}
+
+/**
+ * Stages an isolated writable copy of a repository into a temporary fixture root using the
+ * same allowlist and symlink-safe public staging rules as `writeTemplateSite`.
+ * @param {string} targetRoot
+ * @param {string} [repo='.']
+ * @returns {string}
+ */
+export function stageFixtureSite(targetRoot, repo = '.') {
+  return stageSite(repo, targetRoot, { assertTestBuildDir: false });
 }
 
 const createIdentity = (keptLocales) => ({
