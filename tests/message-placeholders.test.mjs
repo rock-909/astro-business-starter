@@ -1,25 +1,42 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { locales } from '../src/site-routes.ts';
 import { assertValidMessages } from '../src/site-schema.ts';
+import { loadSite } from './site-config.mjs';
 
 // Minimal runtime-consumed placeholder contract:
-// 1. accessibility.language -> {language} (SiteHeader.astro)
-// 2. inquiry.form.messageCounter -> {count}, {max} (InquiryForm.astro & inquiry-browser.ts)
-// 3. inquiry.form.privacyNotice -> {privacy}, {terms} (InquiryForm.astro)
-const REQUIRED_MESSAGE_PLACEHOLDERS = [
-  { path: ['accessibility', 'language'], tokens: ['{language}'] },
+// 1. inquiry.form.messageCounter -> {count}, {max} (always rendered by InquiryForm.astro & inquiry-browser.ts)
+// 2. accessibility.language -> {language} (rendered by SiteHeader.astro only when locales.length > 1)
+// inquiry.form.privacyNotice is intentionally not required to include {privacy} or {terms}:
+// InquiryForm.astro renders plain text when tokens are absent, src/site-schema.ts imposes no
+// token rule, and tests/ui.spec.ts explicitly supports 0, 1, or 2 legal link tokens.
+const ALWAYS_REQUIRED_PLACEHOLDERS = [
   { path: ['inquiry', 'form', 'messageCounter'], tokens: ['{count}', '{max}'] },
-  { path: ['inquiry', 'form', 'privacyNotice'], tokens: ['{privacy}', '{terms}'] },
+];
+const MULTILINGUAL_REQUIRED_PLACEHOLDERS = [
+  { path: ['accessibility', 'language'], tokens: ['{language}'] },
 ];
 
 const readPath = (obj, path) =>
   path.reduce((node, key) => (node && typeof node === 'object' ? node[key] : undefined), obj);
 
-function assertRequiredMessagePlaceholders(locale, messages) {
+function assertRequiredMessagePlaceholders(locale, messages, { multilingual = false } = {}) {
+  const rules = multilingual
+    ? [...ALWAYS_REQUIRED_PLACEHOLDERS, ...MULTILINGUAL_REQUIRED_PLACEHOLDERS]
+    : ALWAYS_REQUIRED_PLACEHOLDERS;
   const issues = [];
-  for (const { path, tokens } of REQUIRED_MESSAGE_PLACEHOLDERS) {
+  for (const { path, tokens } of rules) {
     const keyPath = path.join('.');
     const value = readPath(messages, path);
     if (typeof value !== 'string') {
@@ -40,74 +57,113 @@ function assertRequiredMessagePlaceholders(locale, messages) {
   }
 }
 
+function assertSiteMessagePlaceholders(siteLocales, getMessages) {
+  assert.ok(siteLocales.length > 0, 'site-routes.ts must configure at least one locale');
+  const multilingual = siteLocales.length > 1;
+  for (const locale of siteLocales) {
+    assertRequiredMessagePlaceholders(locale, getMessages(locale), { multilingual });
+  }
+}
+
 const loadLocaleMessages = (locale) =>
   JSON.parse(
     readFileSync(new URL(`../src/content/${locale}/messages.json`, import.meta.url), 'utf8'),
   );
 
 test('all configured locales in src/content preserve required runtime message placeholders', () => {
-  assert.ok(locales.length > 0, 'site-routes.ts must configure at least one locale');
-  for (const locale of locales) {
-    assertRequiredMessagePlaceholders(locale, loadLocaleMessages(locale));
+  assertSiteMessagePlaceholders(locales, loadLocaleMessages);
+});
+
+test('single non-English source without {language} or legal tokens passes real site loading, while dropped counter tokens fail', async () => {
+  const singleLocale = locales.find((locale) => locale !== 'en') ?? locales[0];
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-placeholders-'));
+  try {
+    cpSync(resolve('src'), join(fixture, 'src'), { recursive: true });
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    for (const locale of locales) {
+      if (locale !== singleLocale && existsSync(join(fixture, `src/content/${locale}`))) {
+        rmSync(join(fixture, `src/content/${locale}`), { recursive: true, force: true });
+      }
+    }
+    const routesFile = join(fixture, 'src/site-routes.ts');
+    const singleLocaleTable = JSON.stringify(
+      { [singleLocale]: { name: singleLocale, ogLocale: 'es_ES' } },
+      null,
+      2,
+    );
+    writeFileSync(
+      routesFile,
+      readFileSync(routesFile, 'utf8').replace(
+        /export const localeTable = \{[\s\S]*?\} as const/,
+        `export const localeTable = ${singleLocaleTable} as const`,
+      ),
+    );
+    const dataFile = join(fixture, 'src/site-data.json');
+    const siteData = JSON.parse(readFileSync(dataFile, 'utf8'));
+    if (siteData.readiness) {
+      siteData.readiness.legalReviewed = { [singleLocale]: false };
+      writeFileSync(dataFile, JSON.stringify(siteData));
+    }
+    const msgFile = join(fixture, `src/content/${singleLocale}/messages.json`);
+    const singleMessages = structuredClone(loadLocaleMessages(singleLocale));
+    singleMessages.accessibility.language = 'Idioma';
+    singleMessages.inquiry.form.messageCounter = '{count} de {max} caracteres';
+    singleMessages.inquiry.form.privacyNotice =
+      'Al enviar este formulario, aceptas nuestra política.';
+    writeFileSync(msgFile, JSON.stringify(singleMessages));
+
+    const singleSite = await loadSite(fixture);
+    assert.deepEqual(singleSite.locales, [singleLocale]);
+    assert.doesNotThrow(() =>
+      assertSiteMessagePlaceholders(singleSite.locales, (locale) => singleSite.messages(locale)),
+    );
+
+    // Reordered legal tokens in privacyNotice also pass without requiring a specific order.
+    singleMessages.inquiry.form.privacyNotice = 'Al enviar aceptas {terms} y {privacy}.';
+    writeFileSync(msgFile, JSON.stringify(singleMessages));
+    const reorderedSite = await loadSite(fixture);
+    assert.doesNotThrow(() =>
+      assertSiteMessagePlaceholders(reorderedSite.locales, (locale) =>
+        reorderedSite.messages(locale),
+      ),
+    );
+
+    // Dropping counter tokens in the real messages.json fails with locale, key path, and tokens.
+    singleMessages.inquiry.form.messageCounter = '0 / 0';
+    writeFileSync(msgFile, JSON.stringify(singleMessages));
+    const brokenSite = await loadSite(fixture);
+    assert.throws(
+      () =>
+        assertSiteMessagePlaceholders(brokenSite.locales, (locale) => brokenSite.messages(locale)),
+      new RegExp(
+        `${singleLocale}[\\s\\S]*inquiry\\.form\\.messageCounter[\\s\\S]*\\{count\\}[\\s\\S]*\\{max\\}`,
+      ),
+    );
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
   }
 });
 
-test('single non-English locale passes with valid localized copy containing required placeholders', () => {
-  const spanishOnly = {
-    accessibility: {
-      language: 'Idioma actual: {language}',
-    },
-    inquiry: {
-      form: {
-        messageCounter: '{count} de {max} caracteres',
-        privacyNotice: 'Al enviar aceptas la {privacy} y los {terms}.',
-      },
-    },
-  };
-  const japaneseOnly = {
-    accessibility: {
-      language: '言語切り替え: {language}',
-    },
-    inquiry: {
-      form: {
-        messageCounter: '入力文字数 {count} / 最大 {max}',
-        privacyNotice: '{privacy}および{terms}に同意の上送信してください。',
-      },
-    },
-  };
-
-  assert.doesNotThrow(() => assertRequiredMessagePlaceholders('es', spanishOnly));
-  assert.doesNotThrow(() => assertRequiredMessagePlaceholders('ja', japaneseOnly));
-});
-
-test('derived site messages omitting optional keys pass both schema and placeholder checks', () => {
+test('derived site messages omitting optional keys and using reordered or repeated tokens pass', () => {
   const locale = locales[0];
   const derived = structuredClone(loadLocaleMessages(locale));
   delete derived.navigation.siteDescription;
   delete derived.navigation.menus;
   delete derived.inquiry.form.draft;
+  derived.accessibility.language = '{language} ({language})';
+  derived.inquiry.form.messageCounter = '{max} max, {count} used ({count})';
+  derived.inquiry.form.privacyNotice = '{terms} & {privacy}';
 
   assert.doesNotThrow(() => assertValidMessages(locale, derived));
-  assert.doesNotThrow(() => assertRequiredMessagePlaceholders(locale, derived));
+  assert.doesNotThrow(() =>
+    assertRequiredMessagePlaceholders(locale, derived, { multilingual: true }),
+  );
+  assert.doesNotThrow(() =>
+    assertRequiredMessagePlaceholders(locale, derived, { multilingual: false }),
+  );
 });
 
-test('repeated or reordered valid placeholders pass the placeholder contract', () => {
-  const reorderedAndRepeated = {
-    accessibility: {
-      language: '{language} ({language})',
-    },
-    inquiry: {
-      form: {
-        messageCounter: '{max} max, {count} used ({count})',
-        privacyNotice: '{terms} & {privacy}',
-      },
-    },
-  };
-
-  assert.doesNotThrow(() => assertRequiredMessagePlaceholders('es', reorderedAndRepeated));
-});
-
-test('missing required placeholders fail with locale, key path, and missing token(s)', () => {
+test('multilingual sites enforce {language} and all sites enforce {count} and {max} with clear errors', () => {
   const base = {
     accessibility: {
       language: 'Idiomas: {language}',
@@ -115,15 +171,25 @@ test('missing required placeholders fail with locale, key path, and missing toke
     inquiry: {
       form: {
         messageCounter: '{count} / {max}',
-        privacyNotice: 'Al enviar este formulario, aceptas nuestra {privacy} y las {terms}.',
+        privacyNotice: 'Al enviar este formulario, aceptas nuestra política.',
       },
     },
   };
+
+  // Single-locale sites do not render a language switcher, so {language} is not required.
+  const singleLocaleWithoutLanguageToken = structuredClone(base);
+  singleLocaleWithoutLanguageToken.accessibility.language = 'Idioma';
+  assert.doesNotThrow(() =>
+    assertRequiredMessagePlaceholders('es', singleLocaleWithoutLanguageToken, {
+      multilingual: false,
+    }),
+  );
 
   const cases = [
     {
       name: 'missing both {count} and {max} ("0 / 0")',
       locale: 'es',
+      multilingual: false,
       mutate: (m) => {
         m.inquiry.form.messageCounter = '0 / 0';
       },
@@ -132,6 +198,7 @@ test('missing required placeholders fail with locale, key path, and missing toke
     {
       name: 'missing {count} only',
       locale: 'es',
+      multilingual: false,
       mutate: (m) => {
         m.inquiry.form.messageCounter = '0 / {max}';
       },
@@ -141,6 +208,7 @@ test('missing required placeholders fail with locale, key path, and missing toke
     {
       name: 'missing {max} only',
       locale: 'es',
+      multilingual: false,
       mutate: (m) => {
         m.inquiry.form.messageCounter = '{count} / 2000';
       },
@@ -148,38 +216,21 @@ test('missing required placeholders fail with locale, key path, and missing toke
       notExpected: [/\{count\}/],
     },
     {
-      name: 'missing {privacy}',
-      locale: 'en',
+      name: 'missing {language} on multilingual site',
+      locale: 'es',
+      multilingual: true,
       mutate: (m) => {
-        m.inquiry.form.privacyNotice = 'By submitting, you agree to our {terms}.';
+        m.accessibility.language = 'Idioma';
       },
-      expected: [/en/, /inquiry\.form\.privacyNotice/, /\{privacy\}/],
-      notExpected: [/\{terms\}/],
-    },
-    {
-      name: 'missing {terms}',
-      locale: 'en',
-      mutate: (m) => {
-        m.inquiry.form.privacyNotice = 'By submitting, you agree to our {privacy}.';
-      },
-      expected: [/en/, /inquiry\.form\.privacyNotice/, /\{terms\}/],
-      notExpected: [/\{privacy\}/],
-    },
-    {
-      name: 'missing {language}',
-      locale: 'fr',
-      mutate: (m) => {
-        m.accessibility.language = 'Langues';
-      },
-      expected: [/fr/, /accessibility\.language/, /\{language\}/],
+      expected: [/es/, /accessibility\.language/, /\{language\}/],
     },
   ];
 
-  for (const { name, locale, mutate, expected, notExpected = [] } of cases) {
+  for (const { name, locale, multilingual, mutate, expected, notExpected = [] } of cases) {
     const mutated = structuredClone(base);
     mutate(mutated);
     assert.throws(
-      () => assertRequiredMessagePlaceholders(locale, mutated),
+      () => assertRequiredMessagePlaceholders(locale, mutated, { multilingual }),
       (error) => {
         assert.ok(error instanceof Error, name);
         for (const pattern of expected) {
