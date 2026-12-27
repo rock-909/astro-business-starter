@@ -83,17 +83,17 @@ async function renderStaticContentProbe(
   return task;
 }
 
-const renderedIsolatedContactCache = new Map<string, Promise<string>>();
+const renderedIsolatedContactCache = new Map<string, Promise<Map<Locale, string>>>();
 
-async function renderIsolatedContactMain(
+async function renderIsolatedContactMains(
   siteRoot: string,
-  locale: Locale,
+  locales: readonly Locale[],
   contactPageKey: PageKey,
   mutateSiteData: (data: Record<string, unknown>) => void,
   cacheSuffix: string,
-): Promise<string> {
+): Promise<Map<Locale, string>> {
   const absoluteRoot = resolve(siteRoot);
-  const cacheKey = `${absoluteRoot}::${locale}::${contactPageKey}::${cacheSuffix}`;
+  const cacheKey = `${absoluteRoot}::${locales.join(',')}::${contactPageKey}::${cacheSuffix}`;
   const cached = renderedIsolatedContactCache.get(cacheKey);
   if (cached) return cached;
 
@@ -132,17 +132,23 @@ async function renderIsolatedContactMain(
         default: Parameters<Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']>[0];
       };
       const container = await AstroContainer.create();
-      const html = await container.renderToString(mod.default, {
-        props: {
-          locale,
-          page: contactPageKey,
-        },
-      });
-      const mainMatch = /<main\b[^>]*>[\s\S]*?<\/main>/.exec(html);
-      if (!mainMatch) {
-        throw new Error(`Isolated contact render did not produce <main> for ${cacheSuffix}`);
+      const renderedByLocale = new Map<Locale, string>();
+      for (const locale of locales) {
+        const html = await container.renderToString(mod.default, {
+          props: {
+            locale,
+            page: contactPageKey,
+          },
+        });
+        const mainMatch = /<main\b[^>]*>[\s\S]*?<\/main>/.exec(html);
+        if (!mainMatch) {
+          throw new Error(
+            `Isolated contact render did not produce <main> for ${cacheSuffix} (${locale})`,
+          );
+        }
+        renderedByLocale.set(locale, mainMatch[0]);
       }
-      return mainMatch[0];
+      return renderedByLocale;
     } finally {
       if (server) await server.close();
       rmSync(tempDir, { recursive: true, force: true });
@@ -1546,9 +1552,7 @@ test('isolated country-only and phone-only site configs render real contact prin
   test.skip(!contactPage, 'Site has no contact page');
   if (!contactPage) return;
 
-  const locale = site.locales[0] as Locale;
-  const contactPath = site.pathFor(locale, contactPage.key);
-  const canonicalContactUrl = site.canonical(locale, contactPage.key);
+  const locales = site.locales as Locale[];
 
   const syntheticLeakStrings = [
     'SYNTH_BUYER_NAME',
@@ -1564,7 +1568,6 @@ test('isolated country-only and phone-only site configs render real contact prin
   const scenarios = [
     {
       name: 'country-only',
-      probePath: '/__print-contact-country-only-real',
       expectPrintUrl: true,
       mutateSiteData: (data: Record<string, unknown>) => {
         data.contact = {};
@@ -1577,12 +1580,14 @@ test('isolated country-only and phone-only site configs render real contact prin
           location: { country: 'SynthCountryOnly' },
         };
       },
-      requiredPdfTokens: ['SynthCountryOnly', normalizePdfText(canonicalContactUrl)],
-      forbiddenExtraTokens: [] as string[],
+      requiredPdfTokens: (canonicalUrl: string) => [
+        'SynthCountryOnly',
+        normalizePdfText(canonicalUrl),
+      ],
+      forbiddenExtraTokens: () => [] as string[],
     },
     {
       name: 'phone-only',
-      probePath: '/__print-contact-phone-only-real',
       expectPrintUrl: false,
       mutateSiteData: (data: Record<string, unknown>) => {
         data.contact = { phone: '+1-555-0199' };
@@ -1592,115 +1597,122 @@ test('isolated country-only and phone-only site configs render real contact prin
           data.company = company;
         }
       },
-      requiredPdfTokens: ['+1-555-0199'],
-      forbiddenExtraTokens: [normalizePdfText(canonicalContactUrl)],
+      requiredPdfTokens: () => ['+1-555-0199'],
+      forbiddenExtraTokens: (canonicalUrl: string) => [normalizePdfText(canonicalUrl)],
     },
   ] as const;
 
   for (const scenario of scenarios) {
-    const renderedMain = await renderIsolatedContactMain(
+    const renderedMains = await renderIsolatedContactMains(
       siteRoot,
-      locale,
+      locales,
       contactPage.key,
       scenario.mutateSiteData,
       scenario.name,
     );
 
-    await page.route(`**${scenario.probePath}*`, async (route) => {
-      const baseResponse = await route.fetch({
-        url: new URL(contactPath, route.request().url()).href,
+    for (const locale of locales) {
+      const label = `${scenario.name} (${locale})`;
+      const contactPath = site.pathFor(locale, contactPage.key);
+      const canonicalContactUrl = site.canonical(locale, contactPage.key);
+      const probePath = `/__print-contact-${scenario.name}-${locale}-real`;
+      const renderedMain = renderedMains.get(locale)!;
+
+      await page.route(`**${probePath}*`, async (route) => {
+        const baseResponse = await route.fetch({
+          url: new URL(contactPath, route.request().url()).href,
+        });
+        const baseHtml = await baseResponse.text();
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: baseHtml.replace(/<main\b[^>]*>[\s\S]*?<\/main>/, renderedMain),
+        });
       });
-      const baseHtml = await baseResponse.text();
-      await route.fulfill({
-        status: 200,
-        contentType: 'text/html; charset=utf-8',
-        body: baseHtml.replace(/<main\b[^>]*>[\s\S]*?<\/main>/, renderedMain),
-      });
-    });
 
-    await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
-    const response = await page.goto(
-      `${scenario.probePath}?utm_source=SYNTH_LEAK_QUERY&token=SYNTH_LEAK_TOKEN#SYNTH_LEAK_HASH`,
-    );
-    expect(response?.status(), scenario.name).toBe(200);
-
-    const contactHeading = (await page.locator('main h1').textContent())?.trim() ?? '';
-    expect(contactHeading.length, `${scenario.name} non-empty heading`).toBeGreaterThan(0);
-    const privacyNoticeText = (await page.locator('.privacy-notice').textContent())?.trim() ?? '';
-    expect(privacyNoticeText.length, `${scenario.name} non-empty privacy notice`).toBeGreaterThan(
-      0,
-    );
-
-    // Screen preconditions: real rendered .contact-methods visible; .contact-print-url hidden on screen when rendered.
-    await expect(page.locator('.contact-methods')).toBeVisible();
-    if (scenario.expectPrintUrl) {
-      expect(
-        await page.locator('.contact-print-url').count(),
-        `${scenario.name} renders .contact-print-url`,
-      ).toBe(1);
-      const printUrlScreen = await page.locator('.contact-print-url').evaluate((el) => ({
-        display: getComputedStyle(el).display,
-        width: el.getBoundingClientRect().width,
-        height: el.getBoundingClientRect().height,
-      }));
-      expect(printUrlScreen.display, `${scenario.name} screen .contact-print-url`).toBe('none');
-      expect(printUrlScreen.width).toBe(0);
-      expect(printUrlScreen.height).toBe(0);
-    } else {
-      expect(
-        await page.locator('.contact-print-url').count(),
-        `${scenario.name} no .contact-print-url`,
-      ).toBe(0);
-    }
-
-    // Populate real rendered form controls with synthetic buyer values and error probes.
-    await page.fill('#fullName', 'SYNTH_BUYER_NAME');
-    await page.fill('#email', 'synth.buyer@example.invalid');
-    await page.fill('#message', 'SYNTH_MESSAGE_BODY');
-    await page.evaluate(() => {
-      const fieldError = document.querySelector<HTMLElement>('#fullName-error');
-      if (fieldError) {
-        fieldError.textContent = 'SYNTH_FIELD_ERR';
-        fieldError.hidden = false;
-      }
-      const status = document.querySelector<HTMLElement>('[data-form-status]');
-      if (status) {
-        status.dataset.state = 'error';
-        status.textContent = 'Error: SYNTH_FORM_ERR';
-      }
-    });
-
-    // Print media assertions against the real rendered [...path].astro output.
-    await page.emulateMedia({ media: 'print', colorScheme: 'light' });
-    await expect(page.locator('.contact-methods')).toBeVisible();
-    if (scenario.expectPrintUrl) {
-      await expect(page.locator('.contact-print-url')).toBeVisible();
-      await expect(page.locator('.contact-print-url a')).toHaveAttribute(
-        'href',
-        canonicalContactUrl,
+      await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
+      const response = await page.goto(
+        `${probePath}?utm_source=SYNTH_LEAK_QUERY&token=SYNTH_LEAK_TOKEN#SYNTH_LEAK_HASH`,
       );
-    } else {
-      expect(
-        await page.locator('.contact-print-url').count(),
-        `${scenario.name} print no .contact-print-url`,
-      ).toBe(0);
-    }
+      expect(response?.status(), label).toBe(200);
 
-    // Real A4 PDF: positive non-empty decoder & visible body assertions MUST run before privacy negatives.
-    const pdf = await page.pdf({ format: 'A4', printBackground: false });
-    const pdfText = normalizePdfText(extractPdfPagesText(pdf).join('\n'));
-    expect(pdfText.length, `${scenario.name} PDF decoded text non-empty`).toBeGreaterThan(0);
-    expect(pdfText, `${scenario.name} PDF preserves heading`).toContain(
-      normalizePdfText(contactHeading),
-    );
-    expect(pdfText, `${scenario.name} PDF preserves privacy notice`).toContain(
-      normalizePdfText(privacyNoticeText),
-    );
-    for (const required of scenario.requiredPdfTokens) {
-      expect(pdfText, `${scenario.name} PDF preserves ${required}`).toContain(required);
-    }
-    for (const forbidden of [...syntheticLeakStrings, ...scenario.forbiddenExtraTokens]) {
-      expect(pdfText, `${scenario.name} PDF must not leak ${forbidden}`).not.toContain(forbidden);
+      const contactHeading = (await page.locator('main h1').textContent())?.trim() ?? '';
+      expect(contactHeading.length, `${label} non-empty heading`).toBeGreaterThan(0);
+      const privacyNoticeText = (await page.locator('.privacy-notice').textContent())?.trim() ?? '';
+      expect(privacyNoticeText.length, `${label} non-empty privacy notice`).toBeGreaterThan(0);
+
+      // Screen preconditions: real rendered .contact-methods visible; .contact-print-url hidden on screen when rendered.
+      await expect(page.locator('.contact-methods')).toBeVisible();
+      if (scenario.expectPrintUrl) {
+        expect(
+          await page.locator('.contact-print-url').count(),
+          `${label} renders .contact-print-url`,
+        ).toBe(1);
+        const printUrlScreen = await page.locator('.contact-print-url').evaluate((el) => ({
+          display: getComputedStyle(el).display,
+          width: el.getBoundingClientRect().width,
+          height: el.getBoundingClientRect().height,
+        }));
+        expect(printUrlScreen.display, `${label} screen .contact-print-url`).toBe('none');
+        expect(printUrlScreen.width).toBe(0);
+        expect(printUrlScreen.height).toBe(0);
+      } else {
+        expect(
+          await page.locator('.contact-print-url').count(),
+          `${label} no .contact-print-url`,
+        ).toBe(0);
+      }
+
+      // Populate real rendered form controls with synthetic buyer values and error probes.
+      await page.fill('#fullName', 'SYNTH_BUYER_NAME');
+      await page.fill('#email', 'synth.buyer@example.invalid');
+      await page.fill('#message', 'SYNTH_MESSAGE_BODY');
+      await page.evaluate(() => {
+        const fieldError = document.querySelector<HTMLElement>('#fullName-error');
+        if (fieldError) {
+          fieldError.textContent = 'SYNTH_FIELD_ERR';
+          fieldError.hidden = false;
+        }
+        const status = document.querySelector<HTMLElement>('[data-form-status]');
+        if (status) {
+          status.dataset.state = 'error';
+          status.textContent = 'Error: SYNTH_FORM_ERR';
+        }
+      });
+
+      // Print media assertions against the real rendered [...path].astro output.
+      await page.emulateMedia({ media: 'print', colorScheme: 'light' });
+      await expect(page.locator('.contact-methods')).toBeVisible();
+      if (scenario.expectPrintUrl) {
+        await expect(page.locator('.contact-print-url')).toBeVisible();
+        await expect(page.locator('.contact-print-url a')).toHaveAttribute(
+          'href',
+          canonicalContactUrl,
+        );
+      } else {
+        expect(
+          await page.locator('.contact-print-url').count(),
+          `${label} print no .contact-print-url`,
+        ).toBe(0);
+      }
+
+      // Real A4 PDF: positive non-empty decoder & visible body assertions MUST run before privacy negatives.
+      const pdf = await page.pdf({ format: 'A4', printBackground: false });
+      const pdfText = normalizePdfText(extractPdfPagesText(pdf).join('\n'));
+      expect(pdfText.length, `${label} PDF decoded text non-empty`).toBeGreaterThan(0);
+      expect(pdfText, `${label} PDF preserves heading`).toContain(normalizePdfText(contactHeading));
+      expect(pdfText, `${label} PDF preserves privacy notice`).toContain(
+        normalizePdfText(privacyNoticeText),
+      );
+      for (const required of scenario.requiredPdfTokens(canonicalContactUrl)) {
+        expect(pdfText, `${label} PDF preserves ${required}`).toContain(required);
+      }
+      for (const forbidden of [
+        ...syntheticLeakStrings,
+        ...scenario.forbiddenExtraTokens(canonicalContactUrl),
+      ]) {
+        expect(pdfText, `${label} PDF must not leak ${forbidden}`).not.toContain(forbidden);
+      }
     }
   }
 });
