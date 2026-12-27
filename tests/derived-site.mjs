@@ -12,7 +12,9 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -96,16 +98,59 @@ export function clearTestBuildRoots(repo = '.') {
   rmSync(resolve(repo, derivedRoot), { recursive: true, force: true });
 }
 
+const isPathInside = (parentDir, candidatePath) => {
+  const rel = relative(parentDir, candidatePath);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+};
+
+const resolveSafePublicFileSymlink = (source, repoPublic, realPublicRoot) => {
+  if (!isPathInside(repoPublic, source)) return null;
+  let realTarget;
+  try {
+    realTarget = realpathSync(source);
+  } catch {
+    return null;
+  }
+  if (!isPathInside(realPublicRoot, realTarget)) return null;
+  const relTarget = relative(realPublicRoot, realTarget);
+  if (relTarget.split(sep).some((segment) => isPrivateEntry(segment))) return null;
+  try {
+    return statSync(realTarget).isFile() ? realTarget : null;
+  } catch {
+    return null;
+  }
+};
+
 function stageSite(repo, targetRoot, { filter } = {}) {
   assertOwnedTestBuildDir(repo);
   const root = resolve(repo, targetRoot);
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
-  for (const name of stagedEntries)
-    cpSync(resolve(repo, name), join(root, name), {
+  const materializedPublicFiles = [];
+  for (const name of stagedEntries) {
+    const sourceEntry = resolve(repo, name);
+    const entryStat = lstatSync(sourceEntry);
+    if (entryStat.isSymbolicLink())
+      throw new Error(`Refusing to stage symlinked entry "${name}": ${sourceEntry}`);
+    const realPublicRoot =
+      name === 'public' && entryStat.isDirectory() ? realpathSync(sourceEntry) : null;
+    cpSync(sourceEntry, join(root, name), {
       recursive: true,
-      filter: (source) => !isPrivateEntry(source) && (!filter || filter(name, source)),
+      filter: (source, destination) => {
+        if (isPrivateEntry(source) || (filter && !filter(name, source))) return false;
+        if (lstatSync(source).isSymbolicLink()) {
+          if (realPublicRoot) {
+            const realTarget = resolveSafePublicFileSymlink(source, sourceEntry, realPublicRoot);
+            if (realTarget) materializedPublicFiles.push({ destination, realTarget });
+          }
+          return false;
+        }
+        return true;
+      },
     });
+  }
+  for (const { destination, realTarget } of materializedPublicFiles)
+    writeOwnedFile(root, destination, readFileSync(realTarget));
   writeOwnedFile(
     root,
     join(root, 'package.json'),

@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { createServer } from 'vite';
@@ -3318,7 +3318,6 @@ test('custom footer navigation and support labels are preserved, fall back when 
   }
 });
 
-<<<<<<< HEAD
 test('writeTemplateSite isolates working-copy staging without touching dist, wrangler deploy config, or secrets', () => {
   const repo = mkdtempSync(join(tmpdir(), 'astro-template-stage-'));
   const externalDir = mkdtempSync(join(tmpdir(), 'astro-template-external-'));
@@ -3350,10 +3349,23 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
     writeFileSync(join(repo, '.dev.vars'), 'AIRTABLE_API_KEY=top-secret-dev-vars\n');
     writeFileSync(join(repo, '.git/HEAD'), 'ref: refs/heads/main\n');
     writeFileSync(join(repo, '.astro/types.d.ts'), '// synthetic\n');
-    // Symlink a nested private file to an external non-sensitive sentinel to verify
-    // staging excludes it without mutating or following through to the external target.
+    // Symlink a nested private file and non-public/external/escaping/dangling/directory symlinks
+    // to verify staging blocks them without mutating or following external targets, while safely
+    // materializing a legitimate in-public relative brand asset alias.
     writeFileSync(externalSentinel, externalSentinelBytes);
     symlinkSync(externalSentinel, join(repo, 'src/.env.local'), 'file');
+    symlinkSync(externalSentinel, join(repo, 'src/external-code.ts'), 'file');
+    mkdirSync(join(repo, 'public/brand'), { recursive: true });
+    const brandLogoV2Bytes =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><rect width="160" height="40"/></svg>\n';
+    writeFileSync(join(repo, 'public/brand/logo-v2.svg'), brandLogoV2Bytes);
+    writeFileSync(join(repo, 'public/.env'), 'PUBLIC_SECRET=never-stage\n');
+    symlinkSync('logo-v2.svg', join(repo, 'public/brand/logo.svg'), 'file');
+    symlinkSync(externalSentinel, join(repo, 'public/brand/external-logo.svg'), 'file');
+    symlinkSync('../../src/index.ts', join(repo, 'public/brand/escape.svg'), 'file');
+    symlinkSync('../.env', join(repo, 'public/brand/private.svg'), 'file');
+    symlinkSync('missing.svg', join(repo, 'public/brand/dangling.svg'), 'file');
+    symlinkSync('../brand', join(repo, 'public/brand/dir-alias'), 'dir');
 
     // Uncommitted new asset and modified content in the working copy.
     const uncommittedAsset = join(repo, 'public/uncommitted-check.txt');
@@ -3366,6 +3378,10 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
       readFileSync(join(staged, 'public/uncommitted-check.txt'), 'utf8'),
       'working-copy-v1\n',
     );
+    assert.equal(lstatSync(join(staged, 'public/brand/logo.svg')).isSymbolicLink(), false);
+    assert.equal(readFileSync(join(staged, 'public/brand/logo.svg'), 'utf8'), brandLogoV2Bytes);
+    assert.equal(readFileSync(join(staged, 'public/brand/logo-v2.svg'), 'utf8'), brandLogoV2Bytes);
+    assert.deepEqual(readdirSync(join(staged, 'public/brand')).sort(), ['logo-v2.svg', 'logo.svg']);
     assert.equal(readFileSync(join(staged, 'scripts/check.mjs'), 'utf8'), '// synthetic script\n');
     assert.equal(readFileSync(join(staged, 'astro.config.mjs'), 'utf8'), 'export default {};\n');
     assert.equal(
@@ -3383,6 +3399,13 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
       'dist',
       '.test-build',
       'src/.env.local',
+      'src/external-code.ts',
+      'public/.env',
+      'public/brand/external-logo.svg',
+      'public/brand/escape.svg',
+      'public/brand/private.svg',
+      'public/brand/dangling.svg',
+      'public/brand/dir-alias',
     ])
       assert.ok(
         !existsSync(join(staged, forbidden)),
@@ -3391,6 +3414,10 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
     assert.ok(
       !readdirSync(join(staged, 'src')).includes('.env.local'),
       'symlinked src/.env.local must not be staged',
+    );
+    assert.ok(
+      !readdirSync(join(staged, 'src')).includes('external-code.ts'),
+      'symlinked src/external-code.ts must not be staged',
     );
 
     // Pre-existing unrelated file inside .test-build/ outside templateRoot and derivedRoot.
@@ -3521,9 +3548,10 @@ test('test build helpers fail closed on symlinked/dangling/non-dir .test-build a
     assert.throws(() => writeDerivedSite(fileBuildRepo), /non-directory \.test-build/);
     assert.equal(readFileSync(join(fileBuildRepo, testBuildDir), 'utf8'), buildFileSentinel);
 
-    // 4. Unsupported linked parent directory in a write path (`public/brand` symlinked to a
-    // read-only external directory containing `logo.svg` sentinel): `writeDerivedSite` must
-    // refuse/throw clearly without removing or mutating the external sentinel.
+    // 4. Symlinked directory inside `public/` (`public/brand` symlinked to a read-only external
+    // directory containing `logo.svg` sentinel): `writeTemplateSite` must not follow or copy it,
+    // and `writeDerivedSite` must write into an isolated real directory inside `.test-build/derived-site`
+    // without removing or mutating the external sentinel.
     const extLogoFile = join(externalBrandDir, 'logo.svg');
     const extLogoBytes = '<svg>external-shared-brand-sentinel</svg>\n';
     writeFileSync(extLogoFile, extLogoBytes);
@@ -3546,10 +3574,14 @@ test('test build helpers fail closed on symlinked/dangling/non-dir .test-build a
     writeFileSync(join(brandRepo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
     symlinkSync(externalBrandDir, join(brandRepo, 'public/brand'), 'dir');
 
-    assert.throws(
-      () => writeDerivedSite(brandRepo),
-      /Refusing to write through symlinked or non-directory parent directory/,
+    const stagedBrandTemplate = writeTemplateSite(brandRepo);
+    assert.ok(
+      !existsSync(join(stagedBrandTemplate, 'public/brand')),
+      'external public/brand directory symlink must not be staged into templateRoot',
     );
+    const stagedBrandDerived = writeDerivedSite(brandRepo);
+    assert.equal(lstatSync(join(stagedBrandDerived, 'public/brand')).isSymbolicLink(), false);
+    assert.ok(existsSync(join(stagedBrandDerived, 'public/brand/logo.svg')));
     assert.deepEqual(readdirSync(externalBrandDir), ['logo.svg']);
     assert.equal(readFileSync(extLogoFile, 'utf8'), extLogoBytes);
 
@@ -3610,6 +3642,94 @@ test('test build helpers fail closed on symlinked/dangling/non-dir .test-build a
     rmSync(brandRepo, { recursive: true, force: true });
     rmSync(externalBrandDir, { recursive: true, force: true });
     rmSync(protectedRepo, { recursive: true, force: true });
+  }
+});
+
+test('writeTemplateSite serves in-public relative brand asset alias with HTTP 200 and matching bytes while blocking external symlinks in workerd', async () => {
+  const tempRepo = mkdtempSync(join(tmpdir(), 'astro-brand-alias-repo-'));
+  const externalDir = mkdtempSync(join(tmpdir(), 'astro-brand-alias-ext-'));
+  let harness;
+  try {
+    for (const entry of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ])
+      cpSync(resolve(entry), join(tempRepo, entry), {
+        recursive: true,
+        filter: (source) => {
+          const name = basename(source);
+          return (
+            name !== '.git' &&
+            name !== '.wrangler' &&
+            name !== '.astro' &&
+            name !== '.DS_Store' &&
+            !name.startsWith('.env') &&
+            !name.startsWith('.dev.vars') &&
+            !lstatSync(source).isSymbolicLink()
+          );
+        },
+      });
+    writeFileSync(
+      join(tempRepo, 'package.json'),
+      JSON.stringify({ type: 'module', private: true }),
+    );
+    symlinkSync(resolve('node_modules'), join(tempRepo, 'node_modules'), 'dir');
+
+    const logoV2Bytes =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" fill="#0f4c81"/><text x="14" y="25" fill="#fff">AliasV2</text></svg>\n';
+    mkdirSync(join(tempRepo, 'public/brand'), { recursive: true });
+    writeFileSync(join(tempRepo, 'public/brand/logo-v2.svg'), logoV2Bytes);
+    rmSync(join(tempRepo, 'public/brand/logo.svg'), { force: true });
+    symlinkSync('logo-v2.svg', join(tempRepo, 'public/brand/logo.svg'), 'file');
+
+    const externalSvg = join(externalDir, 'external-sentinel.svg');
+    const externalSvgBytes =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>\n';
+    writeFileSync(externalSvg, externalSvgBytes);
+    rmSync(join(tempRepo, 'public/brand/external-sentinel.svg'), { force: true });
+    symlinkSync(externalSvg, join(tempRepo, 'public/brand/external-sentinel.svg'), 'file');
+
+    const siteData = JSON.parse(readFileSync(join(tempRepo, 'src/site-data.json'), 'utf8'));
+    siteData.brandAssets.logo = {
+      status: 'ready',
+      horizontal: '/brand/logo.svg',
+      width: 160,
+      height: 40,
+    };
+    writeFileSync(join(tempRepo, 'src/site-data.json'), JSON.stringify(siteData, null, 2));
+
+    const staged = writeTemplateSite(tempRepo);
+    assert.equal(lstatSync(join(staged, 'public/brand/logo.svg')).isSymbolicLink(), false);
+    assert.equal(readFileSync(join(staged, 'public/brand/logo.svg'), 'utf8'), logoV2Bytes);
+    assert.ok(!existsSync(join(staged, 'public/brand/external-sentinel.svg')));
+
+    const astroBin = resolve('node_modules/astro/bin/astro.mjs');
+    const build = spawnSync(process.execPath, [astroBin, 'build'], {
+      cwd: staged,
+      encoding: 'utf8',
+      env: { ...process.env, ...testBuildEnv },
+    });
+    assert.equal(build.status, 0, `${build.stdout}\n${build.stderr}`);
+
+    harness = await startHarness({ root: staged });
+    const aliasResponse = await harness.mf.dispatchFetch('http://localhost/brand/logo.svg');
+    assert.equal(aliasResponse.status, 200);
+    assert.match(aliasResponse.headers.get('content-type') ?? '', /^image\/svg\+xml/);
+    assert.deepEqual(Buffer.from(await aliasResponse.arrayBuffer()), Buffer.from(logoV2Bytes));
+
+    const externalResponse = await harness.mf.dispatchFetch(
+      'http://localhost/brand/external-sentinel.svg',
+    );
+    assert.equal(externalResponse.status, 404);
+    assert.equal(readFileSync(externalSvg, 'utf8'), externalSvgBytes);
+  } finally {
+    if (harness) await harness.close();
+    rmSync(tempRepo, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
   }
 });
 
