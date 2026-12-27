@@ -9,6 +9,21 @@ export const testBuildEnv = {
   PUBLIC_TURNSTILE_SITE_KEY: 'fixture-public-key',
 };
 
+// Offline and telemetry flags shared by local test build subprocesses.
+export const testOfflineEnv = {
+  ASTRO_TELEMETRY_DISABLED: '1',
+  WRANGLER_SEND_METRICS: 'false',
+  WRANGLER_HIDE_BANNER: 'true',
+  npm_config_offline: 'true',
+  npm_config_update_notifier: 'false',
+};
+
+// Finite timeout and buffer limits shared by local test `spawnSync` builds.
+export const testBuildSpawnOptions = {
+  timeout: 120_000,
+  maxBuffer: 8 * 1024 * 1024,
+};
+
 /**
  * @param {string} root
  * @param {import('vite').InlineConfig} [extra]

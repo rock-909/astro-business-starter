@@ -7,7 +7,7 @@ import { test, expect, type Page, type Site } from './site-test';
 import { axeViolations, violatedRules } from './axe';
 import { installColorProbe, measureContrast } from './color-contrast';
 import { startHarness } from './harness.mjs';
-import { testBuildEnv } from './site-config.mjs';
+import { testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
 // Every page and every state a visitor meets passes axe's WCAG 2.2 A/AA rules, in both
 // themes, on a phone and on a desktop. The template and the derived-site fixture each run
@@ -995,11 +995,12 @@ async function withIsolatedCookieCopyBuild(
         env: {
           ...process.env,
           ...testBuildEnv,
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+          ...testOfflineEnv,
         },
+        ...testBuildSpawnOptions,
       },
     );
+    expect(build.error).toBeUndefined();
     expect(build.status, `isolated cookie copy build failed:\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ port: 0, root: tempRoot });
