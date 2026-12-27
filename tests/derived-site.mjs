@@ -5,6 +5,7 @@
 // and grouped navigation must build and pass. Tests run against its build as well as the
 // template's, so neither the layouts only derived sites render nor template wording can
 // hide from CI. Sentinel domains only; nothing here is contacted.
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   cpSync,
@@ -29,6 +30,7 @@ import {
   resolve,
   sep,
 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
 import ts from 'typescript';
 
@@ -36,14 +38,8 @@ export const testBuildDir = '.test-build';
 export const templateRoot = `${testBuildDir}/template`;
 export const derivedRoot = `${testBuildDir}/derived-site`;
 
-const stagedEntries = [
-  'src',
-  'public',
-  'scripts',
-  'astro.config.mjs',
-  'wrangler.jsonc',
-  'tsconfig.json',
-];
+const coreStagedEntries = ['src', 'scripts', 'astro.config.mjs', 'wrangler.jsonc', 'tsconfig.json'];
+const stagedEntries = [...coreStagedEntries, 'public'];
 
 const isPrivateEntry = (source) => {
   const name = basename(source);
@@ -459,7 +455,11 @@ const isPrivateSegment = (segment) =>
   segment === '.wrangler' ||
   segment === '.astro' ||
   segment === '.DS_Store' ||
+  segment === '.test-build' ||
   segment === 'node_modules' ||
+  segment === 'dist' ||
+  segment === 'test-results' ||
+  segment === 'playwright-report' ||
   segment.startsWith('.env') ||
   segment.startsWith('.dev.vars');
 
@@ -497,11 +497,21 @@ const assertConfinedInputDir = (label, rawValue) => {
     try {
       stat = lstatSync(current);
     } catch (error) {
-      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        throw new Error(
+          \`Refusing to build with missing \${label} inside staged test root: \${String(rawValue)}\`,
+          { cause: error },
+        );
+      }
       throw error;
     }
     if (stat.isSymbolicLink()) {
       throw new Error(\`Refusing to build with symlinked \${label} path: \${String(rawValue)}\`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(
+        \`Refusing to build with non-directory \${label} inside staged test root: \${String(rawValue)}\`,
+      );
     }
   }
   const realResolved = realpathSync(resolved);
@@ -561,39 +571,209 @@ export function astroBuildFlags(root) {
   return ['--config', testBuildConfigFile, '--outDir', resolve(root, 'dist')];
 }
 
-function stageSite(repo, targetRoot, { filter, assertTestBuildDir = true } = {}) {
+const publicDirProbeSentinel = '__ASTRO_PUBLIC_DIR_JSON__';
+const astroConfigPublicDirProbe = `import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+const normalize = (value) => {
+  if (value === undefined) return { set: false };
+  if (value === false) return { set: true, disabled: true };
+  if (value instanceof URL) return { set: true, value: fileURLToPath(value) };
+  if (typeof value === 'string') return { set: true, value };
+  return { set: true, invalid: true, raw: String(value) };
+};
+const mod = await import(pathToFileURL(resolve('astro.config.mjs')).href);
+const exported = mod.default;
+const raw =
+  typeof exported === 'function'
+    ? await exported({ command: 'build', mode: 'production' })
+    : (exported ?? {});
+const isPlainObject = raw && typeof raw === 'object' && !Array.isArray(raw);
+const vite = isPlainObject ? raw.vite : undefined;
+const vitePublic =
+  vite && typeof vite === 'object' && !Array.isArray(vite) && 'publicDir' in vite
+    ? vite.publicDir
+    : undefined;
+const payload = {
+  publicDir: isPlainObject ? normalize(raw.publicDir) : { set: false },
+  vitePublicDir: normalize(vitePublic),
+};
+process.stdout.write('\\n${publicDirProbeSentinel}' + JSON.stringify(payload) + '\\n');
+`;
+
+const isRestrictedInputDirSegment = (segment) =>
+  isPrivateEntry(segment) || excludedConfigImportRoots.has(segment);
+
+const readAstroConfigPublicDirs = (root) => {
+  const result = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', astroConfigPublicDirProbe],
+    {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ASTRO_TELEMETRY_DISABLED: '1',
+        WRANGLER_SEND_METRICS: 'false',
+      },
+    },
+  );
+  if (result.error || result.status !== 0) return null;
+  const markerIndex = result.stdout.lastIndexOf(publicDirProbeSentinel);
+  if (markerIndex === -1) return null;
+  const jsonText = result.stdout.slice(markerIndex + publicDirProbeSentinel.length).trim();
+  try {
+    return JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
+};
+
+const resolveConfinedPublicDir = (label, entry, root, repoRoot) => {
+  if (entry.invalid || entry.disabled || typeof entry.value !== 'string') {
+    throw new Error(
+      `Refusing to build with external ${label} outside staged test root: ${entry.raw ?? String(entry.value)}`,
+    );
+  }
+  let resolvedInRoot;
+  if (entry.value.startsWith('file://')) {
+    try {
+      resolvedInRoot = fileURLToPath(entry.value);
+    } catch {
+      resolvedInRoot = null;
+    }
+  } else {
+    resolvedInRoot = resolve(root, entry.value);
+  }
+  if (!resolvedInRoot || !isPathInside(root, resolvedInRoot)) {
+    throw new Error(
+      `Refusing to build with external ${label} outside staged test root: ${entry.value}`,
+    );
+  }
+  const relPath = relative(root, resolvedInRoot);
+  const segments = relPath.split(sep);
+  if (segments.some((segment) => isRestrictedInputDirSegment(segment))) {
+    throw new Error(
+      `Refusing to build with private ${label} inside staged test root: ${entry.value}`,
+    );
+  }
+  let current = repoRoot;
+  for (const segment of segments) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        throw new Error(`Refusing to build with missing ${label}: ${entry.value}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to build with symlinked ${label} path: ${entry.value}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`Refusing to build with non-directory ${label}: ${entry.value}`);
+    }
+  }
+  const sourceDir = join(repoRoot, relPath);
+  const realRepoRoot = realpathSync(repoRoot);
+  const realSourceDir = realpathSync(sourceDir);
+  if (!isPathInside(realRepoRoot, realSourceDir)) {
+    throw new Error(
+      `Refusing to build with ${label} resolving outside staged test root: ${entry.value}`,
+    );
+  }
+  return { relPath, sourceDir, realSourceDir };
+};
+
+const resolveConfiguredPublicDirs = (repo, root) => {
+  const repoRoot = resolve(repo);
+  const probe = readAstroConfigPublicDirs(root);
+  const configuredPublic = probe?.publicDir?.set
+    ? resolveConfinedPublicDir('publicDir', probe.publicDir, root, repoRoot)
+    : null;
+  const viteDisabled = Boolean(probe?.vitePublicDir?.set && probe.vitePublicDir.disabled);
+  const configuredVitePublic =
+    probe?.vitePublicDir?.set && !viteDisabled
+      ? resolveConfinedPublicDir('vite.publicDir', probe.vitePublicDir, root, repoRoot)
+      : null;
+
+  if (configuredPublic || configuredVitePublic) {
+    const byRel = new Map();
+    if (configuredPublic) byRel.set(configuredPublic.relPath, configuredPublic);
+    if (configuredVitePublic) byRel.set(configuredVitePublic.relPath, configuredVitePublic);
+    return {
+      effectivePublicDirRel: (configuredVitePublic ?? configuredPublic).relPath,
+      publicDirsToStage: [...byRel.values()],
+    };
+  }
+
+  const defaultSource = resolve(repoRoot, 'public');
+  const defaultStat = lstatSync(defaultSource);
+  if (defaultStat.isSymbolicLink()) {
+    throw new Error(`Refusing to stage symlinked entry "public": ${defaultSource}`);
+  }
+  if (!defaultStat.isDirectory()) {
+    throw new Error(`Refusing to build with non-directory publicDir: ${defaultSource}`);
+  }
+  return {
+    effectivePublicDirRel: 'public',
+    publicDirsToStage: [
+      {
+        relPath: 'public',
+        sourceDir: defaultSource,
+        realSourceDir: realpathSync(defaultSource),
+      },
+    ],
+  };
+};
+
+const stagePublicDirectory = (root, publicDirInfo, { filter } = {}) => {
+  const { relPath, sourceDir, realSourceDir } = publicDirInfo;
+  const stagedDir = join(root, relPath);
+  mkdirSync(dirname(stagedDir), { recursive: true });
+  const materializedPublicFiles = [];
+  cpSync(sourceDir, stagedDir, {
+    recursive: true,
+    filter: (source, destination) => {
+      if (isPrivateEntry(source) || (filter && !filter('public', source, sourceDir))) return false;
+      if (lstatSync(source).isSymbolicLink()) {
+        const realTarget = resolveSafePublicFileSymlink(source, sourceDir, realSourceDir);
+        if (realTarget) materializedPublicFiles.push({ destination, realTarget });
+        return false;
+      }
+      return true;
+    },
+  });
+  if (existsSync(stagedDir)) ensureWritableOwnedTree(stagedDir);
+  for (const { destination, realTarget } of materializedPublicFiles)
+    writeOwnedFile(root, destination, readFileSync(realTarget));
+};
+
+function stageSiteWithMeta(repo, targetRoot, { filter, assertTestBuildDir = true } = {}) {
   if (assertTestBuildDir) assertOwnedTestBuildDir(repo);
   const root = resolve(repo, targetRoot);
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
-  const materializedPublicFiles = [];
-  for (const name of stagedEntries) {
+  for (const name of coreStagedEntries) {
     const sourceEntry = resolve(repo, name);
     const entryStat = lstatSync(sourceEntry);
     if (entryStat.isSymbolicLink())
       throw new Error(`Refusing to stage symlinked entry "${name}": ${sourceEntry}`);
-    const realPublicRoot =
-      name === 'public' && entryStat.isDirectory() ? realpathSync(sourceEntry) : null;
     const stagedEntry = join(root, name);
     cpSync(sourceEntry, stagedEntry, {
       recursive: true,
-      filter: (source, destination) => {
-        if (isPrivateEntry(source) || (filter && !filter(name, source))) return false;
-        if (lstatSync(source).isSymbolicLink()) {
-          if (realPublicRoot) {
-            const realTarget = resolveSafePublicFileSymlink(source, sourceEntry, realPublicRoot);
-            if (realTarget) materializedPublicFiles.push({ destination, realTarget });
-          }
-          return false;
-        }
+      filter: (source) => {
+        if (isPrivateEntry(source) || (filter && !filter(name, source, sourceEntry))) return false;
+        if (lstatSync(source).isSymbolicLink()) return false;
         return true;
       },
     });
     if (existsSync(stagedEntry)) ensureWritableOwnedTree(stagedEntry);
   }
   stageAstroConfigImports(repo, root);
-  for (const { destination, realTarget } of materializedPublicFiles)
-    writeOwnedFile(root, destination, readFileSync(realTarget));
   const safePkg = readSafePackageMetadata(repo);
   writeOwnedFile(
     root,
@@ -608,7 +788,15 @@ function stageSite(repo, targetRoot, { filter, assertTestBuildDir = true } = {})
     }),
   );
   symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
-  return root;
+  const { effectivePublicDirRel, publicDirsToStage } = resolveConfiguredPublicDirs(repo, root);
+  for (const publicDirInfo of publicDirsToStage) {
+    stagePublicDirectory(root, publicDirInfo, { filter });
+  }
+  return { root, effectivePublicDirRel };
+}
+
+function stageSite(repo, targetRoot, options = {}) {
+  return stageSiteWithMeta(repo, targetRoot, options).root;
 }
 
 // Recreates an isolated copy of the current working copy so `npm run build:test` never
@@ -974,10 +1162,9 @@ const setPath = (object, path, value) => {
 // `${derivedRoot}/dist`.
 export function writeDerivedSite(repo = '.') {
   assertOwnedTestBuildDir(repo);
-  const root = stageSite(repo, derivedRoot, {
-    filter: (name, source) =>
-      name !== 'public' ||
-      !templateBrandFiles.some((file) => source === resolve(repo, 'public', file)),
+  const { root, effectivePublicDirRel } = stageSiteWithMeta(repo, derivedRoot, {
+    filter: (name, source, sourceRoot) =>
+      name !== 'public' || !templateBrandFiles.some((file) => source === resolve(sourceRoot, file)),
   });
   const stagedRoutes = join(root, 'src/site-routes.ts');
   const registry = readFileSync(stagedRoutes, 'utf8');
@@ -1071,7 +1258,7 @@ export function writeDerivedSite(repo = '.') {
     [identity.brandAssets.favicon, favicon],
     [identity.brandAssets.ogImage, minimalPng],
   ]) {
-    const file = join(root, 'public', path);
+    const file = join(root, effectivePublicDirRel, path);
     writeOwnedFile(root, file, bytes);
   }
   for (const locale of keptLocales) {

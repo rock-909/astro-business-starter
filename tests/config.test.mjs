@@ -4089,7 +4089,10 @@ test('scripts/build-test.mjs confines custom outDir, build.server, and build.cli
       });
 
     // 1. Success path: custom outDir, protected build.server, and protected build.client stay
-    // byte-for-byte untouched while real adapter outputs land inside `.test-build/*/dist`.
+    // byte-for-byte untouched while real adapter outputs and default `public/` assets land inside
+    // `.test-build/*/dist`.
+    const defaultProbeBytes = 'default-public-probe-bytes-v1\n';
+    writeFileSync(join(tempRepo, 'public/default-public-probe.txt'), defaultProbeBytes);
     const okRun = runBuildTest();
     assert.ifError(okRun.error);
     assert.equal(okRun.status, 0, `${okRun.stdout}\n${okRun.stderr}`);
@@ -4105,6 +4108,14 @@ test('scripts/build-test.mjs confines custom outDir, build.server, and build.cli
     assert.ok(existsSync(join(tempRepo, templateRoot, 'dist/server/entry.mjs')));
     assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/client/index.html')));
     assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/server/entry.mjs')));
+    assert.equal(
+      readFileSync(join(tempRepo, templateRoot, 'dist/client/default-public-probe.txt'), 'utf8'),
+      defaultProbeBytes,
+    );
+    assert.equal(
+      readFileSync(join(tempRepo, derivedRoot, 'dist/client/default-public-probe.txt'), 'utf8'),
+      defaultProbeBytes,
+    );
 
     // 2. Failure path: deliberate invalid page metadata fails the build while still keeping
     // custom outDir, build.server, and build.client untouched.
@@ -4159,6 +4170,218 @@ test('scripts/build-test.mjs confines custom outDir, build.server, and build.cli
     rmSync(protectedServerDir, { recursive: true, force: true });
     rmSync(protectedClientDir, { recursive: true, force: true });
     rmSync(externalPublicDir, { recursive: true, force: true });
+  }
+});
+
+test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDir while failing closed on unsafe inputs', () => {
+  const tempRepo = mkdtempSync(join(tmpdir(), 'astro-public-dir-repo-'));
+  const externalDir = mkdtempSync(join(tmpdir(), 'astro-public-dir-ext-'));
+  const buildTestScript = resolve('scripts/build-test.mjs');
+  const astroBin = resolve('node_modules/astro/bin/astro.mjs');
+  const runBuildTest = () =>
+    spawnSync(process.execPath, [buildTestScript], {
+      cwd: tempRepo,
+      encoding: 'utf8',
+      timeout: 180_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  const runAstroBuild = (cwd) =>
+    spawnSync(process.execPath, [astroBin, 'build', ...astroBuildFlags(cwd)], {
+      cwd,
+      encoding: 'utf8',
+      env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+      ...testBuildSpawnOptions,
+    });
+  try {
+    stageFixtureSite(tempRepo);
+    const baseConfigSource = readFileSync(join(tempRepo, 'astro.config.mjs'), 'utf8');
+
+    // Synthetic existing production outputs that must stay byte-for-byte untouched.
+    const distSentinelPath = join(tempRepo, 'dist/client/prod-sentinel.txt');
+    const distSentinelBytes = 'prod-dist-sentinel-unchanged\n';
+    const wranglerSentinelPath = join(tempRepo, '.wrangler/deploy/config.json');
+    const wranglerSentinelBytes = '{"configPath":"../../dist/server/wrangler.json"}\n';
+    mkdirSync(join(tempRepo, 'dist/client'), { recursive: true });
+    mkdirSync(join(tempRepo, '.wrangler/deploy'), { recursive: true });
+    writeFileSync(distSentinelPath, distSentinelBytes);
+    writeFileSync(wranglerSentinelPath, wranglerSentinelBytes);
+
+    // 1. Custom harmless in-root `publicDir: './owner-public'` (even when default `public/` is
+    // absent) is resolved, safely staged, and emitted into BOTH template and derived client
+    // outputs with matching bytes, without mutating source `./owner-public` or `dist/`.
+    rmSync(join(tempRepo, 'public'), { recursive: true, force: true });
+    const ownerPublicDir = join(tempRepo, 'owner-public');
+    const probeBytes = 'root-public-probe-exact-bytes-v1\n';
+    mkdirSync(ownerPublicDir, { recursive: true });
+    writeFileSync(join(ownerPublicDir, 'root-public-probe.txt'), probeBytes);
+    writeFileSync(join(ownerPublicDir, '.env'), 'PUBLIC_SECRET=never-emit\n');
+    symlinkSync('./root-public-probe.txt', join(ownerPublicDir, 'probe-alias.txt'), 'file');
+    writeFileSync(join(externalDir, 'leaked-sentinel.txt'), 'external-sentinel\n');
+    symlinkSync(
+      join(externalDir, 'leaked-sentinel.txt'),
+      join(ownerPublicDir, 'escape-probe.txt'),
+      'file',
+    );
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      baseConfigSource.replace(
+        'export default defineConfig({',
+        "export default defineConfig({\n  publicDir: './owner-public',",
+      ),
+    );
+    const customPublicRun = runBuildTest();
+    assert.ifError(customPublicRun.error);
+    assert.equal(customPublicRun.status, 0, `${customPublicRun.stdout}\n${customPublicRun.stderr}`);
+    for (const buildRoot of [templateRoot, derivedRoot]) {
+      assert.equal(
+        readFileSync(join(tempRepo, buildRoot, 'dist/client/root-public-probe.txt'), 'utf8'),
+        probeBytes,
+      );
+      assert.equal(
+        readFileSync(join(tempRepo, buildRoot, 'dist/client/probe-alias.txt'), 'utf8'),
+        probeBytes,
+      );
+      assert.ok(!existsSync(join(tempRepo, buildRoot, 'dist/client/.env')));
+      assert.ok(!existsSync(join(tempRepo, buildRoot, 'dist/client/escape-probe.txt')));
+    }
+    assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/client/brand/logo.svg')));
+    assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/client/brand/favicon.svg')));
+    assert.ok(existsSync(join(tempRepo, derivedRoot, 'dist/client/brand/share.png')));
+    assert.deepEqual(readdirSync(ownerPublicDir).sort(), [
+      '.env',
+      'escape-probe.txt',
+      'probe-alias.txt',
+      'root-public-probe.txt',
+    ]);
+    assert.equal(readFileSync(join(ownerPublicDir, 'root-public-probe.txt'), 'utf8'), probeBytes);
+    assert.equal(readFileSync(distSentinelPath, 'utf8'), distSentinelBytes);
+    assert.equal(readFileSync(wranglerSentinelPath, 'utf8'), wranglerSentinelBytes);
+
+    // 2. Custom harmless in-root `vite.publicDir: './owner-vite-public'` is resolved, safely
+    // staged, and emitted into BOTH template and derived client outputs with matching bytes.
+    const vitePublicDir = join(tempRepo, 'owner-vite-public');
+    const viteProbeBytes = 'vite-public-probe-exact-bytes-v1\n';
+    mkdirSync(vitePublicDir, { recursive: true });
+    writeFileSync(join(vitePublicDir, 'root-public-probe.txt'), viteProbeBytes);
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      baseConfigSource.replace('vite: {', "vite: {\n    publicDir: './owner-vite-public',"),
+    );
+    const viteTemplate = writeTemplateSite(tempRepo);
+    const viteDerived = writeDerivedSite(tempRepo);
+    for (const stagedRoot of [viteTemplate, viteDerived]) {
+      const buildRes = runAstroBuild(stagedRoot);
+      assert.ifError(buildRes.error);
+      assert.equal(buildRes.status, 0, `${buildRes.stdout}\n${buildRes.stderr}`);
+      assert.equal(
+        readFileSync(join(stagedRoot, 'dist/client/root-public-probe.txt'), 'utf8'),
+        viteProbeBytes,
+      );
+    }
+    assert.ok(existsSync(join(viteDerived, 'dist/client/brand/logo.svg')));
+    assert.deepEqual(readdirSync(vitePublicDir).sort(), ['root-public-probe.txt']);
+    assert.equal(readFileSync(distSentinelPath, 'utf8'), distSentinelBytes);
+    assert.equal(readFileSync(wranglerSentinelPath, 'utf8'), wranglerSentinelBytes);
+
+    // 4. Missing, private/sensitive, symlink-escaping, non-directory, and out-of-root `publicDir`
+    // and `vite.publicDir` inputs fail closed without silently succeeding or leaking files.
+    symlinkSync(externalDir, join(tempRepo, 'linked-public'), 'dir');
+    writeFileSync(join(tempRepo, 'not-a-dir-public'), 'plain-file\n');
+    mkdirSync(join(tempRepo, '.env-public'), { recursive: true });
+    writeFileSync(join(tempRepo, '.env-public/secret.txt'), 'private-secret\n');
+
+    const failClosedCases = [
+      {
+        label: 'missing publicDir',
+        patch: (src) =>
+          src.replace(
+            'export default defineConfig({',
+            "export default defineConfig({\n  publicDir: './missing-owner-public',",
+          ),
+        pattern: /Refusing to build with missing publicDir/,
+      },
+      {
+        label: 'missing vite.publicDir',
+        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: './missing-vite-public',"),
+        pattern: /Refusing to build with missing vite\.publicDir/,
+      },
+      {
+        label: 'private publicDir',
+        patch: (src) =>
+          src.replace(
+            'export default defineConfig({',
+            "export default defineConfig({\n  publicDir: './.env-public',",
+          ),
+        pattern: /Refusing to build with private publicDir/,
+      },
+      {
+        label: 'private vite.publicDir',
+        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: './.wrangler',"),
+        pattern: /Refusing to build with private vite\.publicDir/,
+      },
+      {
+        label: 'symlink-escaping publicDir',
+        patch: (src) =>
+          src.replace(
+            'export default defineConfig({',
+            "export default defineConfig({\n  publicDir: './linked-public',",
+          ),
+        pattern: /Refusing to build with symlinked publicDir path/,
+      },
+      {
+        label: 'symlink-escaping vite.publicDir',
+        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: './linked-public',"),
+        pattern: /Refusing to build with symlinked vite\.publicDir path/,
+      },
+      {
+        label: 'non-directory publicDir',
+        patch: (src) =>
+          src.replace(
+            'export default defineConfig({',
+            "export default defineConfig({\n  publicDir: './not-a-dir-public',",
+          ),
+        pattern: /Refusing to build with non-directory publicDir/,
+      },
+      {
+        label: 'out-of-root vite.publicDir',
+        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: '../outside-public',"),
+        pattern: /Refusing to build with external vite\.publicDir outside staged test root/,
+      },
+    ];
+
+    for (const { label, patch, pattern } of failClosedCases) {
+      writeOwnedFile(tempRepo, join(tempRepo, 'astro.config.mjs'), patch(baseConfigSource));
+      assert.throws(
+        () => writeTemplateSite(tempRepo),
+        pattern,
+        `${label} must fail template stage`,
+      );
+      assert.throws(() => writeDerivedSite(tempRepo), pattern, `${label} must fail derived stage`);
+    }
+
+    // End-to-end `scripts/build-test.mjs` fail-closed check on missing in-root publicDir.
+    writeOwnedFile(
+      tempRepo,
+      join(tempRepo, 'astro.config.mjs'),
+      baseConfigSource.replace(
+        'export default defineConfig({',
+        "export default defineConfig({\n  publicDir: './missing-owner-public',",
+      ),
+    );
+    const missingRun = runBuildTest();
+    assert.ifError(missingRun.error);
+    assert.notEqual(missingRun.status, 0, 'missing publicDir must fail scripts/build-test.mjs');
+    assert.match(
+      `${missingRun.stdout}\n${missingRun.stderr}`,
+      /Refusing to build with missing publicDir/,
+    );
+    assert.equal(readFileSync(distSentinelPath, 'utf8'), distSentinelBytes);
+    assert.equal(readFileSync(wranglerSentinelPath, 'utf8'), wranglerSentinelBytes);
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
   }
 });
 
