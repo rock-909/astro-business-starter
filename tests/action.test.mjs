@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parse } from 'devalue';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import {
   startHarness,
   action,
@@ -12,8 +13,13 @@ import {
   logsMatching,
   defaultState,
 } from './harness.mjs';
-import { derivedRoot, templateRoot } from './derived-site.mjs';
-import { loadSite } from './site-config.mjs';
+import { derivedRoot, minimalPng, templateRoot } from './derived-site.mjs';
+import { loadSite, testOfflineEnv } from './site-config.mjs';
+import {
+  buildSitemapFixture,
+  createFixtureCanonical,
+  createSitemapFixture,
+} from './sitemap-fixture.mjs';
 import { readinessIssues } from '../scripts/readiness.mjs';
 import { isTurnstileTestSecret } from '../src/lib/turnstile-keys.ts';
 import {
@@ -838,11 +844,38 @@ function assertBrandAssetResponse(path, contentType, bytes, baseUrl) {
   }
 }
 
+function assertSitemapEntryLastmod(entry, locale, key, pageContent) {
+  assert.ok(!entry.includes('<lastmod></lastmod>'), `${locale} ${key} no empty lastmod`);
+  if (key === 'home') {
+    assert.ok(!entry.includes('<lastmod>'), `${locale} home omits lastmod`);
+    return;
+  }
+  const rawUpdatedAt = pageContent(locale, key).metadata.updatedAt;
+  const updatedAt = typeof rawUpdatedAt === 'string' ? rawUpdatedAt.trim() : '';
+  const lastmodTagCount = (entry.match(/<lastmod>/g) || []).length;
+  assert.ok(lastmodTagCount <= 1, `${locale} ${key} has at most one lastmod`);
+  const lastmodMatch = entry.match(/<lastmod>([^<]*)<\/lastmod>/);
+  assert.equal(
+    Boolean(lastmodMatch),
+    lastmodTagCount === 1,
+    `${locale} ${key} lastmod tag is well-formed`,
+  );
+  if (lastmodMatch) {
+    assert.ok(lastmodMatch[1].length > 0, `${locale} ${key} lastmod is non-empty`);
+    assert.equal(
+      lastmodMatch[1],
+      xmlEscape(updatedAt),
+      `${locale} ${key} lastmod matches updatedAt`,
+    );
+  }
+}
+
 // The template and a derived site (contact methods, logo, social links, company, own
 // copy) run the same Worker paths; expectations come from each build's own site config.
 for (const root of [templateRoot, derivedRoot]) {
   test(`static assets, SEO endpoints, health, 404 and client secret boundary (${root})`, async () => {
-    const { site, locales, defaultLocale, pages, pathFor, canonical } = await loadSite(root);
+    const { site, locales, defaultLocale, pages, pathFor, canonical, pageContent } =
+      await loadSite(root);
     const h = await startHarness({ root });
     const get = (path, init) => h.mf.dispatchFetch(`http://localhost${path}`, init);
     try {
@@ -903,6 +936,7 @@ for (const root of [templateRoot, derivedRoot]) {
             continue;
           }
           assert.ok(entry, `${locale} ${key} is listed`);
+          assertSitemapEntryLastmod(entry, locale, key, pageContent);
           // Every listed URL names all of its language versions and x-default targets defaultLocale.
           for (const language of locales)
             assert.ok(
@@ -995,6 +1029,333 @@ for (const root of [templateRoot, derivedRoot]) {
     }
   });
 }
+
+test('workerd /sitemap.xml omits 2026-02-30 and retains 2024-02-29 on a derived site', async () => {
+  const siteUrl = fixtureEnv.PUBLIC_SITE_URL;
+  const { fixture, outDir } = createSitemapFixture({
+    prefix: 'astro-workerd-sitemap-lastmod-',
+    siteUrl,
+  });
+  let h;
+  try {
+    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+    writeFileSync(join(fixture, 'public/brand/share.png'), minimalPng);
+    writeFileSync(
+      join(fixture, 'public/brand/favicon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123"/></svg>\n',
+    );
+    writeFileSync(
+      join(fixture, 'public/brand/logo.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" fill="#123"/></svg>\n',
+    );
+
+    const invalidPageKey = 'lastmod-invalid';
+    const validPageKey = 'lastmod-valid';
+    writeFileSync(
+      join(fixture, 'src/site-routes.ts'),
+      `export const localeTable = {
+  en: { name: 'English', ogLocale: 'en_US' },
+} as const satisfies Record<string, { name: string; ogLocale: string }>;
+export type Locale = keyof typeof localeTable;
+export const locales = Object.keys(localeTable) as [Locale, ...Locale[]];
+export const defaultLocale = locales[0];
+export type PageKind = 'home' | 'contact' | 'legal' | 'content';
+export const pages = [
+  { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+  { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: false },
+  { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+  { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+  { key: '${invalidPageKey}', path: '/${invalidPageKey}', kind: 'content', nav: 'main', sitemap: true },
+  { key: '${validPageKey}', path: '/${validPageKey}', kind: 'content', nav: 'main', sitemap: true },
+] as const satisfies readonly {
+  key: string;
+  path: string;
+  kind: PageKind;
+  nav?: 'main' | 'support';
+  sitemap: boolean;
+}[];
+export type PageKey = (typeof pages)[number]['key'];
+export type NavMenuLink = { page: PageKey } | { key: string; href: string; external: true };
+export interface NavMenu {
+  key: string;
+  groups: readonly { key: string; links: readonly NavMenuLink[] }[];
+}
+export const navMenus: readonly NavMenu[] = [];
+export function navMenuIssues(): string[] {
+  return [];
+}
+export function localizedPath(locale: Locale, path: string): string {
+  return locale === defaultLocale ? path : \`/\${locale}\${path === '/' ? '' : path}\`;
+}
+export function localeOfPath(pathname: string): Locale {
+  return (
+    locales.find(
+      (locale) =>
+        locale !== defaultLocale &&
+        (pathname === \`/\${locale}\` || pathname.startsWith(\`/\${locale}/\`)),
+    ) ?? defaultLocale
+  );
+}
+export function unlocalizedPath(pathname: string): string {
+  const prefix = localizedPath(localeOfPath(pathname), '/');
+  return prefix === '/' ? pathname : pathname.slice(prefix.length) || '/';
+}
+`,
+    );
+
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify({
+        name: 'Sitemap Fixture Ltd',
+        description: 'Isolated fixture for workerd sitemap lastmod verification.',
+        contact: { email: 'contact@fixture.invalid' },
+        social: {},
+        company: {
+          name: 'Sitemap Fixture Ltd',
+          established: 2020,
+          location: { city: 'Leeds', country: 'GB' },
+        },
+        brandAssets: {
+          ogImage: '/brand/share.png',
+          favicon: '/brand/favicon.svg',
+          logo: { status: 'ready', horizontal: '/brand/logo.svg', width: 160, height: 40 },
+        },
+        readiness: {
+          ownerConfirmedIdentity: false,
+          legalReviewed: { en: false },
+        },
+        seo: {
+          titleTemplate: '%s | Sitemap Fixture Ltd',
+          defaultTitle: 'Sitemap Fixture Ltd',
+          defaultDescription: 'Isolated fixture for workerd sitemap lastmod verification.',
+        },
+      }),
+    );
+
+    mkdirSync(join(fixture, 'src/content/en'), { recursive: true });
+    writeFileSync(
+      join(fixture, 'src/content/en/messages.json'),
+      JSON.stringify({
+        theme: { system: 'System', light: 'Light', dark: 'Dark' },
+        accessibility: {
+          skipToContent: 'Skip to main content',
+          mainNavigation: 'Main navigation',
+          themeSelector: 'Theme selector',
+          opensInNewTab: 'opens in a new tab',
+          footerNavigation: 'Footer navigation',
+          openMenu: 'Open navigation menu',
+          closeMenu: 'Close navigation menu',
+          mobileNavigation: 'Mobile navigation menu',
+          language: 'Languages: {language}',
+        },
+        cookie: {
+          title: 'Cookie preferences',
+          description: 'Choose optional cookie preferences.',
+          analytics: 'Analytics',
+          advertising: 'Advertising',
+          learnMore: 'Privacy Policy',
+          acceptAll: 'Allow all',
+          saveChoices: 'Save choices',
+          customize: 'Customize',
+          rejectAll: 'Reject all',
+          settings: 'Cookie settings',
+        },
+        languageSuggestion: {
+          label: 'Language suggestion',
+          message: 'This page is available in another language.',
+          switchAction: 'Switch language',
+          dismiss: 'Close',
+        },
+        'structured-data': {
+          website: { description: 'Isolated fixture for workerd sitemap lastmod verification.' },
+        },
+        errors: {
+          notFound: {
+            title: 'Page not found',
+            description: 'The requested page could not be found.',
+            goHome: 'Back to homepage',
+          },
+        },
+        legal: { tableOfContents: 'Table of Contents', faq: 'Frequently asked questions' },
+        navigation: {
+          home: 'Home',
+          contactSales: 'Contact',
+          language: 'Languages',
+        },
+        footer: {
+          columns: { navigation: 'Site', support: 'Legal', social: 'Connect' },
+          sections: {
+            navigation: { home: 'Home', contact: 'Contact' },
+            support: { privacy: 'Privacy Policy', terms: 'Terms of Service' },
+          },
+        },
+        home: {
+          metadata: {
+            title: 'Sitemap Fixture Ltd',
+            description: 'Isolated fixture for workerd sitemap lastmod verification.',
+          },
+          title: 'Sitemap Fixture',
+          description: 'Isolated fixture for workerd sitemap lastmod verification.',
+          contactLink: 'Contact',
+        },
+        contact: { panel: { contactTitle: 'Contact' } },
+        inquiry: {
+          form: {
+            optional: 'optional',
+            fullName: 'Full name',
+            email: 'Email address',
+            message: 'Message',
+            messageHint: 'Share your project details.',
+            messageCounter: '{count} / {max}',
+            submit: 'Send inquiry',
+            submitting: 'Sending…',
+            submitHelper: {
+              verificationLoading: 'Waiting for verification.',
+              verificationRequired: 'Complete verification.',
+              verificationExpired: 'Complete verification again.',
+              verificationUnavailable: 'Verification unavailable.',
+              submitting: 'Sending inquiry…',
+              cooldown: 'Please wait before sending again.',
+            },
+            success: 'Inquiry received.',
+            referenceLabel: 'Reference',
+            statusPrefix: { success: 'Done:', warning: 'Notice:', error: 'Error:' },
+            privacyNotice: 'By submitting this form, you agree to our {privacy} and {terms}.',
+            noJsExplanation: 'JavaScript is required for verification.',
+            noJsEmailPrefix: 'Email us at',
+            contactAriaLabel: 'Contact',
+            turnstile: {
+              loading: 'Loading security check…',
+              unavailable: 'Security check unavailable.',
+              loadFailed: 'Security check failed to load.',
+              retry: 'Retry security check',
+              expired: 'Security check expired.',
+              rescueAfterEmail: 'Include your contact details.',
+            },
+            errors: {
+              fieldSummary: 'Review the highlighted fields.',
+              securitySummary: 'Security verification failed.',
+              fullName: {
+                required: 'Full name is required',
+                invalid: 'Invalid full name',
+                tooLong: 'Full name is too long',
+              },
+              email: {
+                required: 'Email address is required',
+                invalid: 'Invalid email address',
+                tooLong: 'Email address is too long',
+              },
+              message: {
+                invalid: 'Invalid message',
+                tooLong: 'Message is too long',
+              },
+              rateLimitSummary: 'Too many attempts.',
+              rateLimitReady: 'You can send your inquiry again now.',
+            },
+            website: 'Website',
+            unknown: 'We could not confirm the result.',
+            unknownNoEmail: 'We could not confirm the result.',
+            localePending: 'Wait for the inquiry result before switching language.',
+            localeStorageUnavailable: 'Draft storage unavailable.',
+          },
+        },
+        experiment: {
+          label: 'FIXTURE',
+          description: 'Isolated fixture build',
+        },
+      }),
+    );
+
+    const pageUpdatedAt = new Map();
+    const writeFixturePage = (key, updatedAt) => {
+      pageUpdatedAt.set(key, updatedAt);
+      writeFileSync(
+        join(fixture, `src/content/en/${key}.ts`),
+        `export default ${JSON.stringify(
+          {
+            metadata: {
+              title: `Page ${key}`,
+              updatedAt,
+              seo: { title: `Page ${key}`, description: `Description for ${key}.` },
+            },
+            content: `Content for ${key}.`,
+          },
+          null,
+          2,
+        )};\n`,
+      );
+    };
+    writeFixturePage('contact', '2026-10-25');
+    writeFixturePage('privacy', '2026-10-25');
+    writeFixturePage('terms', '2026-10-25');
+    writeFixturePage(invalidPageKey, '2026-02-30');
+    writeFixturePage(validPageKey, '2024-02-29');
+
+    const env = {
+      ...process.env,
+      PUBLIC_APP_ENV: 'experiment',
+      PUBLIC_SITE_URL: siteUrl,
+      ...testOfflineEnv,
+    };
+    buildSitemapFixture(fixture, { env, outDir });
+
+    const fixtureLocales = ['en'];
+    const fixturePages = [
+      { key: 'home', path: '/', sitemap: true },
+      { key: 'contact', path: '/contact', sitemap: false },
+      { key: 'privacy', path: '/privacy', sitemap: false },
+      { key: 'terms', path: '/terms', sitemap: false },
+      { key: invalidPageKey, path: `/${invalidPageKey}`, sitemap: true },
+      { key: validPageKey, path: `/${validPageKey}`, sitemap: true },
+    ];
+    const canonical = createFixtureCanonical({
+      baseUrl: siteUrl,
+      defaultLocale: fixtureLocales[0],
+      pages: fixturePages,
+    });
+    const fixturePageContent = (_locale, key) => ({
+      metadata: { updatedAt: pageUpdatedAt.get(key) },
+    });
+    h = await startHarness({ root: fixture, bindings: { PUBLIC_SITE_URL: siteUrl } });
+    const response = await h.mf.dispatchFetch('http://localhost/sitemap.xml');
+    assert.equal(response.status, 200);
+    const sitemap = await response.text();
+    const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
+    const listed = fixturePages.filter((page) => page.sitemap);
+    assert.equal(entries.length, fixtureLocales.length * listed.length);
+
+    for (const locale of fixtureLocales) {
+      for (const { key, sitemap: shown } of fixturePages) {
+        const entry = entries.find((url) =>
+          url.includes(`<loc>${xmlEscape(canonical(locale, key))}</loc>`),
+        );
+        if (!shown) {
+          assert.equal(entry, undefined, `${key} stays out of the sitemap`);
+          continue;
+        }
+        assert.ok(entry, `${locale} ${key} is listed`);
+        assertSitemapEntryLastmod(entry, locale, key, fixturePageContent);
+      }
+      const invalidEntry = entries.find((url) =>
+        url.includes(`<loc>${xmlEscape(canonical(locale, invalidPageKey))}</loc>`),
+      );
+      assert.ok(
+        invalidEntry && !invalidEntry.includes('<lastmod>'),
+        `${locale} ${invalidPageKey} with 2026-02-30 must omit <lastmod>: ${invalidEntry}`,
+      );
+      const validEntry = entries.find((url) =>
+        url.includes(`<loc>${xmlEscape(canonical(locale, validPageKey))}</loc>`),
+      );
+      assert.ok(
+        validEntry && validEntry.includes('<lastmod>2024-02-29</lastmod>'),
+        `${locale} ${validPageKey} with 2024-02-29 must retain <lastmod>: ${validEntry}`,
+      );
+    }
+  } finally {
+    if (h) await h.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
 
 test('unconfirmed identity, unreviewed legal copy and missing credentials fail readiness', () => {
   const identity = JSON.parse(readFileSync(new URL('../src/site-data.json', import.meta.url)));

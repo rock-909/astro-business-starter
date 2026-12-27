@@ -36,6 +36,11 @@ import {
   writeTemplateSite,
 } from './derived-site.mjs';
 import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
+import {
+  buildSitemapFixture,
+  createFixtureCanonical,
+  createSitemapFixture,
+} from './sitemap-fixture.mjs';
 
 const identity = JSON.parse(
   readFileSync(new URL('../src/site-data.json', import.meta.url), 'utf8'),
@@ -4475,6 +4480,174 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
     );
   } finally {
     rmSync(singleFixture, { recursive: true, force: true });
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test('sitemap.xml omits empty or invalid lastmod values and preserves valid W3C Datetime formats', async () => {
+  const invalidCases = [
+    { key: 'lastmod-blank', updatedAt: '   ' },
+    { key: 'lastmod-absent', updatedAt: undefined },
+    { key: 'lastmod-feb30', updatedAt: '2026-02-30' },
+    { key: 'lastmod-feb29-nonleap', updatedAt: '2026-02-29' },
+    { key: 'lastmod-feb29-century', updatedAt: '1900-02-29' },
+    { key: 'lastmod-unsafe', updatedAt: 'not-a-date<&>' },
+    { key: 'lastmod-no-tz', updatedAt: '2026-08-06T12:30:45' },
+    { key: 'lastmod-bad-hour', updatedAt: '2026-08-06T24:00:00Z' },
+    { key: 'lastmod-bad-offset', updatedAt: '2026-08-06T12:30:45+24:00' },
+  ];
+  const validCases = [
+    { key: 'lastmod-year', updatedAt: '2026', expected: '2026' },
+    { key: 'lastmod-month', updatedAt: '2026-08', expected: '2026-08' },
+    { key: 'lastmod-leap', updatedAt: '2024-02-29', expected: '2024-02-29' },
+    { key: 'lastmod-trimmed', updatedAt: '  2026-08-06  ', expected: '2026-08-06' },
+    { key: 'lastmod-hm-z', updatedAt: '2026-08-06T12:30Z', expected: '2026-08-06T12:30Z' },
+    { key: 'lastmod-hms-z', updatedAt: '2026-08-06T12:30:45Z', expected: '2026-08-06T12:30:45Z' },
+    {
+      key: 'lastmod-frac-offset',
+      updatedAt: '2026-08-06T12:30:45.123+02:00',
+      expected: '2026-08-06T12:30:45.123+02:00',
+    },
+  ];
+  const extraCases = [...invalidCases, ...validCases];
+  const siteUrl = 'https://supplier.co.uk';
+  const { fixture, outDir } = createSitemapFixture({
+    prefix: 'astro-sitemap-lastmod-',
+    siteUrl,
+  });
+  try {
+    writeFileSync(
+      join(fixture, 'src/site-routes.ts'),
+      frozenSiteRoutes({
+        localeTableCode: `{
+  en: { name: 'English', ogLocale: 'en_US' },
+  es: { name: 'Español', ogLocale: 'es_ES' },
+}`,
+        extraPagesCode: extraCases
+          .map(
+            ({ key }) =>
+              `{ key: '${key}', path: '/${key}', kind: 'content', nav: 'main', sitemap: true },`,
+          )
+          .join('\n  '),
+      }),
+    );
+    writeFileSync(
+      join(fixture, 'src/site-data.json'),
+      JSON.stringify({
+        ...launchIdentity,
+        readiness: {
+          ownerConfirmedIdentity: false,
+          legalReviewed: { en: false, es: false },
+        },
+      }),
+    );
+    writeLaunchCopy(fixture);
+
+    // Exact B42 reproduction: empty updatedAt on es/contact while en/contact stays valid.
+    const writePageWithLastmod = (locale, key, updatedAt) => {
+      const metadata = {
+        title: `Page ${key}`,
+        seo: { title: `Page ${key}`, description: `Description for ${key}` },
+      };
+      if (updatedAt !== undefined) metadata.updatedAt = updatedAt;
+      writeFileSync(
+        join(fixture, `src/content/${locale}/${key}.ts`),
+        `export default ${JSON.stringify({ metadata, content: `Content for ${key}.` })};\n`,
+      );
+    };
+    writePageWithLastmod('es', 'contact', '');
+    for (const { key, updatedAt } of extraCases) {
+      for (const locale of ['en', 'es']) {
+        writePageWithLastmod(locale, key, updatedAt);
+      }
+    }
+
+    const env = {
+      ...process.env,
+      PUBLIC_APP_ENV: 'experiment',
+      PUBLIC_SITE_URL: siteUrl,
+      ...testOfflineEnv,
+    };
+    buildSitemapFixture(fixture, { env, outDir });
+
+    const sitemap = readFileSync(join(fixture, 'dist/client/sitemap.xml'), 'utf8');
+    assert.ok(!sitemap.includes('<lastmod></lastmod>'), sitemap);
+    assert.ok(!sitemap.includes('not-a-date'), sitemap);
+    assert.ok(!sitemap.includes('<&>'), sitemap);
+
+    const fixtureLocales = ['en', 'es'];
+    const defaultLocale = fixtureLocales[0];
+    const fixturePages = [
+      { key: 'home', path: '/', sitemap: true },
+      { key: 'contact', path: '/contact', sitemap: true },
+      { key: 'privacy', path: '/privacy', sitemap: false },
+      { key: 'terms', path: '/terms', sitemap: false },
+      ...extraCases.map(({ key }) => ({ key, path: `/${key}`, sitemap: true })),
+    ];
+    const canonical = createFixtureCanonical({
+      baseUrl: siteUrl,
+      defaultLocale,
+      pages: fixturePages,
+    });
+    const listed = fixturePages.filter((page) => page.sitemap);
+    const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
+    assert.equal(entries.length, fixtureLocales.length * listed.length);
+
+    const entryFor = (locale, key) => {
+      const loc = `<loc>${canonical(locale, key)}</loc>`;
+      const entry = entries.find((item) => item.includes(loc));
+      assert.ok(entry, `missing sitemap entry for ${locale}/${key}`);
+      for (const language of fixtureLocales) {
+        assert.ok(
+          entry.includes(`hreflang="${language}" href="${canonical(language, key)}"`),
+          `${locale}/${key} alternate ${language}`,
+        );
+      }
+      assert.ok(
+        entry.includes(`hreflang="x-default" href="${canonical(defaultLocale, key)}"`),
+        `${locale}/${key} alternate x-default`,
+      );
+      return entry;
+    };
+
+    // Home has no lastmod; en/contact keeps its valid lastmod; es/contact omits empty lastmod.
+    for (const locale of fixtureLocales) {
+      assert.ok(!entryFor(locale, 'home').includes('<lastmod>'), `${locale}/home omits lastmod`);
+    }
+    assert.ok(
+      entryFor('en', 'contact').includes('<lastmod>2026-10-25</lastmod>'),
+      'en/contact preserves valid lastmod',
+    );
+    assert.ok(
+      !entryFor('es', 'contact').includes('<lastmod>'),
+      `es/contact with empty updatedAt must omit <lastmod>: ${entryFor('es', 'contact')}`,
+    );
+
+    // Invalid updatedAt values omit <lastmod> completely across all locales.
+    for (const { key } of invalidCases) {
+      for (const locale of fixtureLocales) {
+        const entry = entryFor(locale, key);
+        assert.ok(!entry.includes('<lastmod>'), `${locale}/${key} must omit <lastmod>: ${entry}`);
+      }
+    }
+
+    // Valid W3C Datetime formats are preserved (trimmed).
+    for (const { key, expected } of validCases) {
+      for (const locale of fixtureLocales) {
+        const entry = entryFor(locale, key);
+        assert.ok(
+          entry.includes(`<lastmod>${expected}</lastmod>`),
+          `${locale}/${key} must emit <lastmod>${expected}</lastmod>: ${entry}`,
+        );
+      }
+    }
+
+    // Verify strict XML structure of every <url> entry (no stray raw characters or malformed tags).
+    assert.match(
+      sitemap,
+      /^<\?xml version="1\.0" encoding="UTF-8"\?><urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9" xmlns:xhtml="http:\/\/www\.w3\.org\/1999\/xhtml">(?:<url><loc>[^<&>]+<\/loc>(?:<lastmod>[^<&>]+<\/lastmod>)?(?:<xhtml:link rel="alternate" hreflang="[^<&>"]+" href="[^<&>"]+"\/>)+<\/url>)+<\/urlset>$/,
+    );
+  } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
 });

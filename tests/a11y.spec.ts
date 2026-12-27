@@ -1348,3 +1348,389 @@ test('cookie banner keeps short fixture single-row on desktop and wraps longer t
     );
   }
 });
+
+test('footer columns and cookie settings control stay within visualViewport across 200% text scaling, viewports, and long localized copy', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  test.setTimeout(90_000);
+  const context = await browser.newContext({
+    baseURL,
+    hasTouch: true,
+    viewport: { width: 320, height: 568 },
+  });
+  try {
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+
+    const setRootFontPx = async (px: number) => {
+      await cdp.send('Page.setFontSizes', {
+        fontSizes: { standard: px, fixed: Math.round(px * 0.8125) },
+      });
+    };
+
+    const readFooterMetrics = async () =>
+      page.evaluate(() => {
+        const vv = window.visualViewport!;
+        const footer = document.querySelector<HTMLElement>('.site-footer')!;
+        const footerTop = footer.querySelector<HTMLElement>('.footer-top')!;
+        const footerColumns = footer.querySelector<HTMLElement>('.footer-columns')!;
+        const columns = [...footerColumns.querySelectorAll<HTMLElement>(':scope > div')].map(
+          (col) => {
+            const r = col.getBoundingClientRect();
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width };
+          },
+        );
+        const controls = [...footer.querySelectorAll<HTMLElement>('.footer-link, .footer-title')]
+          .filter((el) => getComputedStyle(el).display !== 'none')
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            const col = el.closest<HTMLElement>('.footer-columns > div');
+            const colRect = col?.getBoundingClientRect() ?? null;
+            return {
+              text: el.textContent?.trim() ?? '',
+              isConsentTrigger: el.hasAttribute('data-open-consent'),
+              left: r.left,
+              right: r.right,
+              width: r.width,
+              height: r.height,
+              columnRight: colRect ? colRect.right : null,
+            };
+          });
+        return {
+          rootFontSize: getComputedStyle(document.documentElement).fontSize,
+          scrollWidth: document.documentElement.scrollWidth,
+          visualViewportWidth: vv.width,
+          visualViewportScale: vv.scale,
+          footerScrollWidth: footer.scrollWidth,
+          footerTopDirection: getComputedStyle(footerTop).flexDirection,
+          gridTrackCount: getComputedStyle(footerColumns).gridTemplateColumns.split(' ').length,
+          columns,
+          controls,
+        };
+      });
+
+    const assertNoFooterOverflow = async (
+      viewport: { width: number; height: number },
+      rootPx: number,
+      label: string,
+      expectedConsentLabel?: string,
+    ) => {
+      const m = await readFooterMetrics();
+      expect(m.rootFontSize, `${label} root font size`).toBe(`${rootPx}px`);
+      expect(m.visualViewportWidth, `${label} visualViewport.width`).toBe(viewport.width);
+      expect(m.visualViewportScale, `${label} visualViewport.scale`).toBe(1);
+      expect(
+        m.scrollWidth,
+        `${label} documentElement.scrollWidth <= visualViewport.width`,
+      ).toBeLessThanOrEqual(m.visualViewportWidth);
+      expect(
+        m.footerScrollWidth,
+        `${label} .site-footer scrollWidth <= visualViewport.width`,
+      ).toBeLessThanOrEqual(m.visualViewportWidth);
+
+      const consentControl = m.controls.find((c) => c.isConsentTrigger);
+      expect(consentControl, `${label} [data-open-consent] rendered`).toBeDefined();
+      if (expectedConsentLabel) {
+        expect(consentControl!.text, `${label} [data-open-consent] label`).toBe(
+          expectedConsentLabel,
+        );
+      }
+
+      for (const control of m.controls) {
+        expect(control.width, `${label} "${control.text}" width > 0`).toBeGreaterThan(0);
+        expect(control.height, `${label} "${control.text}" height > 0`).toBeGreaterThan(0);
+        expect(control.left, `${label} "${control.text}" left >= 0`).toBeGreaterThanOrEqual(-0.5);
+        expect(
+          control.right,
+          `${label} "${control.text}" right <= visualViewport.width`,
+        ).toBeLessThanOrEqual(m.visualViewportWidth + 0.5);
+        if (control.columnRight !== null) {
+          expect(
+            control.right,
+            `${label} "${control.text}" stays inside its column track`,
+          ).toBeLessThanOrEqual(control.columnRight + 0.5);
+        }
+      }
+      return m;
+    };
+
+    const assertBothBannerStates = async (
+      locale: Site['locales'][number],
+      viewport: { width: number; height: number },
+      rootPx: number,
+      label: string,
+      expectedConsentLabel?: string,
+    ) => {
+      const { cookie } = site.messages(locale);
+      const banner = page.getByRole('region', { name: cookie.title });
+      await expect(banner, `${label} cookie banner visible`).toBeVisible();
+      const collapsed = await assertNoFooterOverflow(
+        viewport,
+        rootPx,
+        `${label} (collapsed banner)`,
+        expectedConsentLabel,
+      );
+
+      const customize = banner.locator('[data-consent-customize]');
+      await customize.click();
+      await expect(customize).toHaveAttribute('aria-expanded', 'true');
+      await assertNoFooterOverflow(
+        viewport,
+        rootPx,
+        `${label} (expanded banner)`,
+        expectedConsentLabel,
+      );
+      return collapsed;
+    };
+
+    const tabToFooterConsentTrigger = async (label: string) => {
+      const firstFooterLink = page.locator('.footer-columns .footer-link').first();
+      await firstFooterLink.focus();
+
+      const maxTabs = await page.evaluate(() => {
+        const footerColumns = document.querySelector('.footer-columns');
+        if (!footerColumns) return 0;
+        const focusables = footerColumns.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        return focusables.length + 1;
+      });
+
+      const readFocusState = async () =>
+        page.evaluate(() => {
+          const footerColumns = document.querySelector('.footer-columns');
+          const active = document.activeElement;
+          const isConsent =
+            active instanceof HTMLElement &&
+            active.hasAttribute('data-open-consent') &&
+            active.tabIndex >= 0;
+          const inFooterColumns = Boolean(
+            footerColumns && active && footerColumns.contains(active),
+          );
+          const isFirstFooterLink = active === footerColumns?.querySelector('.footer-link');
+          return { isConsent, inFooterColumns, isFirstFooterLink };
+        });
+
+      const initial = await readFocusState();
+      let reachedConsent = initial.isConsent;
+
+      if (!reachedConsent) {
+        for (let step = 0; step < maxTabs; step += 1) {
+          await page.keyboard.press('Tab');
+          const state = await readFocusState();
+          if (state.isConsent) {
+            reachedConsent = true;
+            break;
+          }
+          if (!state.inFooterColumns || state.isFirstFooterLink) {
+            break;
+          }
+        }
+      }
+
+      expect(reachedConsent, `${label} Tab reaches [data-open-consent]`).toBe(true);
+    };
+
+    for (const locale of site.locales) {
+      const { cookie } = site.messages(locale);
+      const homeUrl = site.pathFor(locale, 'home');
+
+      // 320x568 at 200% text (32px root): stacks cleanly to 1 column, zero overflow.
+      await setRootFontPx(32);
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.goto(homeUrl);
+      const narrow200 = await assertBothBannerStates(
+        locale,
+        { width: 320, height: 568 },
+        32,
+        `${locale} 320x568 @200%`,
+        cookie.settings,
+      );
+      if (narrow200.columns.length >= 2) {
+        expect(
+          narrow200.columns[1].top,
+          `${locale} 320x568 @200% footer columns stack vertically`,
+        ).toBeGreaterThanOrEqual(narrow200.columns[0].bottom - 0.5);
+      }
+
+      // Real Tab/Enter keyboard focus on footer cookie settings control at 320x568 @200%.
+      await page.getByRole('button', { name: cookie.rejectAll, exact: true }).click();
+      const banner = page.getByRole('region', { name: cookie.title });
+      await expect(banner).toBeHidden();
+      await tabToFooterConsentTrigger(`${locale} 320x568 @200%`);
+      await assertNoFooterOverflow(
+        { width: 320, height: 568 },
+        32,
+        `${locale} 320x568 @200% focused [data-open-consent]`,
+        cookie.settings,
+      );
+      await page.keyboard.press('Enter');
+      await expect(banner, `${locale} Enter on [data-open-consent] opens banner`).toBeVisible();
+      await expect(banner.locator('[data-consent-customize]')).toBeFocused();
+      await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+
+      // 320x568 at 100% text (16px root): preserves 2-column mobile footer alignment.
+      await setRootFontPx(16);
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.goto(homeUrl);
+      const narrow100 = await assertBothBannerStates(
+        locale,
+        { width: 320, height: 568 },
+        16,
+        `${locale} 320x568 @100%`,
+        cookie.settings,
+      );
+      if (narrow100.columns.length >= 2) {
+        expect(
+          Math.abs(narrow100.columns[0].top - narrow100.columns[1].top),
+          `${locale} 320x568 @100% keeps 2 columns side-by-side`,
+        ).toBeLessThan(2);
+        expect(narrow100.columns[1].left).toBeGreaterThanOrEqual(narrow100.columns[0].right - 0.5);
+      }
+
+      // 390x844 at 100% (2 columns) and 200% (stacked, zero overflow).
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(homeUrl);
+      const phone100 = await assertNoFooterOverflow(
+        { width: 390, height: 844 },
+        16,
+        `${locale} 390x844 @100%`,
+        cookie.settings,
+      );
+      if (phone100.columns.length >= 2) {
+        expect(
+          Math.abs(phone100.columns[0].top - phone100.columns[1].top),
+          `${locale} 390x844 @100% keeps 2 columns side-by-side`,
+        ).toBeLessThan(2);
+      }
+      await setRootFontPx(32);
+      await page.goto(homeUrl);
+      await assertNoFooterOverflow(
+        { width: 390, height: 844 },
+        32,
+        `${locale} 390x844 @200%`,
+        cookie.settings,
+      );
+
+      // 1280x800 desktop at 100% (3-column grid, row footer-top) and 200% (zero overflow).
+      await setRootFontPx(16);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(homeUrl);
+      const desktop100 = await assertNoFooterOverflow(
+        { width: 1280, height: 800 },
+        16,
+        `${locale} 1280x800 @100%`,
+        cookie.settings,
+      );
+      expect(desktop100.footerTopDirection, `${locale} desktop footer-top row`).toBe('row');
+      expect(desktop100.gridTrackCount, `${locale} desktop 3-column footer`).toBe(3);
+
+      await setRootFontPx(32);
+      await page.goto(homeUrl);
+      await assertNoFooterOverflow(
+        { width: 1280, height: 800 },
+        32,
+        `${locale} 1280x800 @200%`,
+        cookie.settings,
+      );
+    }
+
+    // Long localized wording + analytics vs no-analytics configuration check (derived-site safe).
+    const primaryLocale = site.locales[0];
+    const primaryHome = site.pathFor(primaryLocale, 'home');
+    await setRootFontPx(32);
+    await page.setViewportSize({ width: 320, height: 568 });
+
+    for (const variant of [
+      {
+        name: 'long-spanish-copy no-analytics',
+        label: 'Configuración de cookies',
+        gaId: '',
+      },
+      {
+        name: 'long-unbroken-copy with-analytics',
+        label: 'DatenschutzeinstellungenFürCookies',
+        gaId: 'G-TEST123456',
+      },
+    ]) {
+      const routeHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+        if (route.request().resourceType() !== 'document') return route.continue();
+        const response = await route.fetch();
+        let html = await response.text();
+        html = html.replace(/data-ga-id(?:="[^"]*")?/, `data-ga-id="${variant.gaId}"`);
+        html = html.replace(
+          /(<button[^>]*data-open-consent[^>]*>)[\s\S]*?(<\/button>)/,
+          `$1${variant.label}$2`,
+        );
+        await route.fulfill({ response, body: html });
+      };
+      await page.route((url) => url.pathname === primaryHome, routeHandler);
+      try {
+        await page.goto(primaryHome);
+        await expect(page.locator('body')).toHaveAttribute('data-ga-id', variant.gaId);
+        await assertBothBannerStates(
+          primaryLocale,
+          { width: 320, height: 568 },
+          32,
+          `${primaryLocale} ${variant.name} 320x568 @200%`,
+          variant.label,
+        );
+      } finally {
+        await page.unroute((url) => url.pathname === primaryHome, routeHandler);
+      }
+    }
+
+    // Derived sites may add arbitrary footer links (>20) before [data-open-consent].
+    const primaryCookie = site.messages(primaryLocale).cookie;
+    const manyLinksRouteHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const response = await route.fetch();
+      const extraSupportLinks = Array.from(
+        { length: 20 },
+        (_, i) =>
+          `<li><a class="footer-link" href="#support-doc-${i + 1}">Support Guide ${i + 1}</a></li>`,
+      ).join('');
+      const html = (await response.text()).replace(
+        '<li data-open-consent-item>',
+        `${extraSupportLinks}<li data-open-consent-item>`,
+      );
+      await route.fulfill({ response, body: html });
+    };
+    await page.route((url) => url.pathname === primaryHome, manyLinksRouteHandler);
+    try {
+      await page.goto(primaryHome);
+      const precedingLinksCount = await page.evaluate(() => {
+        const links = [...document.querySelectorAll('.footer-columns .footer-link')];
+        return links.findIndex((el) => el.hasAttribute('data-open-consent'));
+      });
+      expect(
+        precedingLinksCount,
+        `${primaryLocale} has >=20 preceding footer links before [data-open-consent]`,
+      ).toBeGreaterThanOrEqual(20);
+
+      await page.getByRole('button', { name: primaryCookie.rejectAll, exact: true }).click();
+      const banner = page.getByRole('region', { name: primaryCookie.title });
+      await expect(banner).toBeHidden();
+      await tabToFooterConsentTrigger(`${primaryLocale} 20+ preceding links 320x568 @200%`);
+      await assertNoFooterOverflow(
+        { width: 320, height: 568 },
+        32,
+        `${primaryLocale} 20+ preceding links 320x568 @200% focused [data-open-consent]`,
+        primaryCookie.settings,
+      );
+      await page.keyboard.press('Enter');
+      await expect(
+        banner,
+        `${primaryLocale} 20+ preceding links Enter on [data-open-consent] opens banner`,
+      ).toBeVisible();
+      await expect(banner.locator('[data-consent-customize]')).toBeFocused();
+      await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    } finally {
+      await page.unroute((url) => url.pathname === primaryHome, manyLinksRouteHandler);
+    }
+  } finally {
+    await context.close();
+  }
+});
