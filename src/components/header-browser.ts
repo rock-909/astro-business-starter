@@ -18,12 +18,21 @@ if (list) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const clearTimer = () => clearTimeout(timer);
   const focusInPanel = () => Boolean(document.activeElement?.closest('[data-nav-panel]'));
+  const syncPanelOffset = () => {
+    if (openKey === null) {
+      header.style.removeProperty('--nav-panel-offset');
+      return;
+    }
+    const top = Math.max(0, Math.ceil(panel(openKey).getBoundingClientRect().top));
+    header.style.setProperty('--nav-panel-offset', `${top}px`);
+  };
   const render = () => {
     for (const trigger of triggers) {
       const open = trigger.dataset.navTrigger === openKey;
       trigger.setAttribute('aria-expanded', String(open));
       panel(trigger.dataset.navTrigger!).hidden = !open;
     }
+    syncPanelOffset();
   };
   const open = (key: string, byPointer: boolean) => {
     openKey = key;
@@ -146,6 +155,8 @@ if (list) {
     if (openKey !== null && !list.contains(event.target as Node)) close();
   });
   desktop.addEventListener('change', close);
+  addEventListener('resize', syncPanelOffset, { passive: true });
+  addEventListener('scroll', syncPanelOffset, { passive: true });
 }
 
 /* Language menu: a <details> that also opens on hover and closes on Escape or outside. */
