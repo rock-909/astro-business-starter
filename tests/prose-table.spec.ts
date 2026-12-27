@@ -44,8 +44,7 @@ const ALTERNATE_MARKDOWN = [
   '| Dry | 20 C |',
 ].join('\n');
 
-const PRINT_LONG_TOKEN =
-  'SPEC-UNBROKEN-IDENTIFIER-2026-VALVE-ASSEMBLY-99887766554433221100AABBCCDDEEFF';
+const PRINT_LONG_TOKEN = `TRACE2026VALVE${'0123456789ABCDEF'.repeat(15)}Z9`;
 
 const PRINT_MULTI_ROW_MARKDOWN = [
   '## Compliance Matrix',
@@ -446,27 +445,100 @@ test('A4 print output preserves print media rules for wide, long multi-row, and 
   const printMetrics = await page.evaluate((longToken) => {
     const wrapper = document.querySelector<HTMLElement>('.static-content.has-toc');
     const toc = document.querySelector<HTMLElement>('.content-toc');
+    const prose = document.querySelector<HTMLElement>('.prose');
     const tableWrapper = document.querySelector<HTMLElement>('.content-table');
-    const rows = document.querySelectorAll('.content-table tbody tr');
-    const tokenCell = [...document.querySelectorAll<HTMLElement>('.content-table td')].find((td) =>
-      td.textContent?.includes(longToken),
+    const table = tableWrapper?.querySelector<HTMLTableElement>('table');
+    const headers = [...(table?.querySelectorAll<HTMLElement>('thead th') ?? [])];
+    const rows = [...(table?.querySelectorAll<HTMLTableRowElement>('tbody tr') ?? [])];
+    const tokenRow = rows.find((row) => row.textContent?.includes(longToken)) ?? null;
+    const tokenCell =
+      tokenRow &&
+      [...tokenRow.querySelectorAll<HTMLElement>('td')].find((td) =>
+        td.textContent?.includes(longToken),
+      );
+    const lastHeader = headers.at(-1) ?? null;
+    const lastCell = tokenRow?.querySelectorAll<HTMLElement>('td').item(headers.length - 1) ?? null;
+
+    let tokenFragmentCount = 0;
+    let tokenMaxRight = 0;
+    if (tokenCell) {
+      const walker = document.createTreeWalker(tokenCell, NodeFilter.SHOW_TEXT);
+      const rects: DOMRect[] = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.textContent?.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.width > 0 && rect.height > 0) rects.push(rect);
+        }
+      }
+      tokenFragmentCount = rects.length;
+      tokenMaxRight = rects.reduce((max, rect) => Math.max(max, rect.right), 0);
+    }
+
+    const printableRight = Math.min(
+      window.innerWidth,
+      prose ? prose.getBoundingClientRect().right : window.innerWidth,
     );
+
     return {
       wrapperDisplay: wrapper ? getComputedStyle(wrapper).display : null,
       tocDisplay: toc ? getComputedStyle(toc).display : null,
       tableOverflowX: tableWrapper ? getComputedStyle(tableWrapper).overflowX : null,
-      tableOverflowWrap: tableWrapper ? getComputedStyle(tableWrapper).overflowWrap : null,
+      docScrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      printableRight,
+      tableRight: table ? table.getBoundingClientRect().right : null,
+      tokenLength: longToken.length,
+      tokenFragmentCount,
+      tokenMaxRight,
+      tokenCellRight: tokenCell ? tokenCell.getBoundingClientRect().right : null,
+      lastHeaderText: lastHeader?.textContent?.trim() ?? null,
+      lastHeaderWidth: lastHeader ? lastHeader.getBoundingClientRect().width : 0,
+      lastHeaderRight: lastHeader ? lastHeader.getBoundingClientRect().right : null,
+      lastCellText: lastCell?.textContent?.trim() ?? null,
+      lastCellWidth: lastCell ? lastCell.getBoundingClientRect().width : 0,
+      lastCellRight: lastCell ? lastCell.getBoundingClientRect().right : null,
       rowCount: rows.length,
-      hasLongTokenCell: !!tokenCell,
     };
   }, PRINT_LONG_TOKEN);
 
   expect(printMetrics.wrapperDisplay, 'print .static-content.has-toc display').toBe('block');
   expect(printMetrics.tocDisplay, 'print .content-toc display').toBe('none');
   expect(printMetrics.tableOverflowX, 'print .content-table overflow-x').toBe('visible');
-  expect(printMetrics.tableOverflowWrap, 'print .content-table overflow-wrap').toBe('break-word');
   expect(printMetrics.rowCount, 'multi-row table rendered all rows').toBe(19);
-  expect(printMetrics.hasLongTokenCell, 'long unbroken token cell rendered').toBe(true);
+  expect(printMetrics.tokenLength, 'continuous 256-char traceability token').toBe(256);
+  expect(
+    printMetrics.docScrollWidth,
+    'print page does not overflow A4 width horizontally',
+  ).toBeLessThanOrEqual(printMetrics.innerWidth);
+  expect(printMetrics.tableRight, 'print table stays within A4 usable width').toBeLessThanOrEqual(
+    printMetrics.printableRight + 1,
+  );
+  expect(
+    printMetrics.tokenFragmentCount,
+    '256-char unbroken token wraps across multiple lines in print',
+  ).toBeGreaterThan(1);
+  expect(
+    printMetrics.tokenMaxRight,
+    'wrapped 256-char token fragments stay within A4 usable width',
+  ).toBeLessThanOrEqual(printMetrics.printableRight + 1);
+  expect(
+    printMetrics.tokenCellRight,
+    '256-char token cell stays within A4 usable width',
+  ).toBeLessThanOrEqual(printMetrics.printableRight + 1);
+  expect(printMetrics.lastHeaderText, 'last column header present').toBe('Lead Time');
+  expect(printMetrics.lastHeaderWidth, 'last column header has positive width').toBeGreaterThan(0);
+  expect(
+    printMetrics.lastHeaderRight,
+    'last column header stays within A4 usable width',
+  ).toBeLessThanOrEqual(printMetrics.printableRight + 1);
+  expect(printMetrics.lastCellText, 'last column cell present').toBe('14 days');
+  expect(printMetrics.lastCellWidth, 'last column cell has positive width').toBeGreaterThan(0);
+  expect(
+    printMetrics.lastCellRight,
+    'last column cell stays within A4 usable width',
+  ).toBeLessThanOrEqual(printMetrics.printableRight + 1);
 
   const pdfBuffer = await page.pdf({ format: 'A4', printBackground: true });
   expect(pdfBuffer.byteLength, 'A4 PDF generated').toBeGreaterThan(1000);

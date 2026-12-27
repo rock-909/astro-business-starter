@@ -1451,8 +1451,12 @@ input[type='checkbox'] {
 }
 .content-table {
   overflow-x: auto;
-  overflow-wrap: break-word;
   margin-top: 16px;
+}
+@media screen {
+  .content-table {
+    overflow-wrap: break-word;
+  }
 }
 .content-table table {
   border-collapse: collapse;
