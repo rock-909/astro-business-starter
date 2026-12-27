@@ -890,6 +890,36 @@ for (const root of ['.', derivedRoot]) {
         const response = await get(path, { redirect: 'manual' });
         assert.equal(response.status, 200, `${path} is linked from a built page`);
       }
+      const isValidW3cLastmod = (value) => {
+        const match =
+          /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):(\d{2})))?)?)?$/.exec(
+            value,
+          );
+        if (!match) return false;
+        const [, yearText, monthText, dayText, hourText, minuteText, secondText, , tzH, tzM] =
+          match;
+        const year = Number(yearText);
+        if (monthText !== undefined) {
+          const month = Number(monthText);
+          if (month < 1 || month > 12) return false;
+          if (dayText !== undefined) {
+            const day = Number(dayText);
+            const date = new Date(0);
+            date.setUTCFullYear(year, month - 1, day);
+            if (
+              date.getUTCFullYear() !== year ||
+              date.getUTCMonth() !== month - 1 ||
+              date.getUTCDate() !== day
+            )
+              return false;
+          }
+        }
+        if (hourText !== undefined && (Number(hourText) > 23 || Number(minuteText) > 59))
+          return false;
+        if (secondText !== undefined && Number(secondText) > 59) return false;
+        if (tzH !== undefined && (Number(tzH) > 23 || Number(tzM) > 59)) return false;
+        return true;
+      };
       const listed = pages.filter((page) => page.sitemap);
       const sitemap = await (await get('/sitemap.xml')).text();
       const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
@@ -908,12 +938,15 @@ for (const root of ['.', derivedRoot]) {
           if (key === 'home') {
             assert.ok(!entry.includes('<lastmod>'), `${locale} home omits lastmod`);
           } else {
-            const updatedAt = pageContent(locale, key).metadata.updatedAt?.trim() ?? '';
-            if (/^\d{4}(?:-\d{2}(?:-\d{2})?)?$/.test(updatedAt)) {
+            const rawUpdatedAt = pageContent(locale, key).metadata.updatedAt;
+            const updatedAt = typeof rawUpdatedAt === 'string' ? rawUpdatedAt.trim() : '';
+            if (isValidW3cLastmod(updatedAt)) {
               assert.ok(
                 entry.includes(`<lastmod>${xmlEscape(updatedAt)}</lastmod>`),
                 `${locale} ${key} preserves valid lastmod ${updatedAt}`,
               );
+            } else {
+              assert.ok(!entry.includes('<lastmod>'), `${locale} ${key} omits invalid lastmod`);
             }
           }
           // Every listed URL names all of its language versions and x-default targets defaultLocale.
