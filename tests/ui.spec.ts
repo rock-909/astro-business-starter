@@ -4397,6 +4397,112 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
   await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Old Locale Buyer');
 });
 
+test('429 cooldown uses authoritative timer immune to backward/forward wall-clock skew and preserves token/widget controls', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const submit = page.getByRole('button', { name: f.submit, exact: true });
+  const submitHelper = page.locator('[data-submit-helper]');
+  const status = page.locator('[data-form-status]');
+  const retryButton = page.locator('[data-turnstile-retry]');
+
+  await page.clock.install();
+
+  // 1. Backward wall-clock jump (-30s): timer callback still unlocks at 60s without getting stuck at +150s.
+  await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Skew Back Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('skew-back@example.test');
+  await submit.click();
+  await expect(status).toHaveAttribute('data-state', 'error');
+  await expect(status).toContainText(f.errors.rateLimitSummary);
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
+
+  const t0 = await page.evaluate(() => Date.now());
+  await page.clock.setSystemTime(t0 - 30_000);
+  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
+
+  await page.clock.fastForward(60_000);
+  await expect(status).toHaveAttribute('data-state', 'info');
+  await expect(status).toHaveText(f.errors.rateLimitReady);
+  await expect(submit).toBeEnabled();
+  await expect(submitHelper).toBeHidden();
+  expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+  await request.post(controlURL, { data: { rateCount: 1 } });
+  await submit.click();
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status).toContainText('INQ-');
+  const deliveredAfterBackSkew = (await (await request.get(controlURL)).json()).calls.filter(
+    (call: { url: string }) => /api\.(resend|airtable)\.com/.test(call.url),
+  );
+  expect(deliveredAfterBackSkew).toHaveLength(2);
+
+  // 2. Forward wall-clock jump (+120s), 1ms-short deadline skew, no-token & widget-error controls.
+  await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
+  await page.goto(contactPath(site, locale));
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Skew Forward Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('skew-forward@example.test');
+  await submit.click();
+  await expect(status).toHaveAttribute('data-state', 'error');
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
+
+  const t1 = await page.evaluate(() => Date.now());
+  await page.clock.setSystemTime(t1 + 120_000);
+  await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
+  await page.locator('[data-inquiry-form]').dispatchEvent('submit');
+  expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+  // Widget failure during cooldown keeps submit disabled after cooldown expires (no-token + widget-error control).
+  await page.evaluate(() =>
+    (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+      'error-callback'
+    ]!(),
+  );
+  await expect(retryButton).toBeVisible();
+  await page.clock.fastForward(30_000);
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
+
+  await page.clock.setSystemTime(t1 + 29_999);
+  await page.clock.fastForward(30_000);
+  await expect(status).toHaveAttribute('data-state', 'info');
+  await expect(status).toHaveText(f.errors.rateLimitReady);
+  await expect(submit).toBeDisabled();
+  await expect(submitHelper).toHaveText(f.submitHelper.verificationUnavailable);
+  await expect(retryButton).toBeVisible();
+  expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+  await page.evaluate(() =>
+    (
+      window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
+    ).__turnstileOptions.callback('fresh-after-error'),
+  );
+  await expect(submit).toBeEnabled();
+  expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+
+  await request.post(controlURL, { data: { rateCount: 1 } });
+  await submit.click();
+  await expect(status).toHaveAttribute('data-state', 'success');
+  await expect(status).toContainText('INQ-');
+  const deliveredAfterForwardSkew = (await (await request.get(controlURL)).json()).calls.filter(
+    (call: { url: string }) => /api\.(resend|airtable)\.com/.test(call.url),
+  );
+  expect(deliveredAfterForwardSkew).toHaveLength(2);
+});
+
 test('losing the real Action response after provider acceptance retains data and does not retry', async ({
   page,
   request,

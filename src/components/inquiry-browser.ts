@@ -22,6 +22,7 @@ const TURNSTILE_SCRIPT_SRC =
   'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 const TURNSTILE_LOAD_TIMEOUT_MS = 10_000;
 const TURNSTILE_READY_TIMEOUT_MS = 10_000;
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const globals = window as unknown as { turnstile?: Turnstile };
 const form = document.querySelector<HTMLFormElement>('[data-inquiry-form]')!;
 const copy: Copy = JSON.parse(form.dataset.copy!);
@@ -50,7 +51,8 @@ let loadTimer: ReturnType<typeof setTimeout> | undefined;
 let readyTimer: ReturnType<typeof setTimeout> | undefined;
 let activeScript: HTMLScriptElement | undefined;
 let pending = false;
-let cooldownUntil = 0;
+let cooldownActive = false;
+let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
 let showingFieldSummary = false;
 let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
 const rejectedValues: Partial<Record<FieldName, string>> = {};
@@ -66,7 +68,7 @@ function fieldControl(name: FieldName): HTMLInputElement | HTMLTextAreaElement {
 }
 function disabledReason(): string {
   if (pending) return '';
-  if (Date.now() < cooldownUntil) return copy.submitHelper.cooldown;
+  if (cooldownActive) return copy.submitHelper.cooldown;
   if (!token) {
     if (verificationState === 'loading') return copy.submitHelper.verificationLoading;
     if (verificationState === 'unavailable') return copy.submitHelper.verificationUnavailable;
@@ -102,7 +104,7 @@ function retireDraftNotice() {
   setDraftNoticeVisible(false);
 }
 function syncButton() {
-  submit.disabled = pending || !token || Date.now() < cooldownUntil;
+  submit.disabled = pending || !token || cooldownActive;
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
   const helper = submit.disabled ? disabledReason() : '';
   submitHelper.textContent = helper;
@@ -619,9 +621,21 @@ if (!siteKey) {
   verificationNote(copy.turnstile.unavailable, 'error');
   setRecoveryVisible(false, true);
 } else startVerificationAttempt();
+function startCooldown() {
+  if (cooldownTimer !== undefined) clearTimeout(cooldownTimer);
+  cooldownActive = true;
+  cooldownTimer = setTimeout(() => {
+    cooldownTimer = undefined;
+    cooldownActive = false;
+    if (!pending) {
+      inform(copy.errors.rateLimitReady);
+      syncButton();
+    }
+  }, RATE_LIMIT_COOLDOWN_MS);
+}
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (pending || Date.now() < cooldownUntil) return;
+  if (pending || cooldownActive) return;
   clearErrors();
   const data = new FormData(form);
   const fullName = String(data.get('fullName') || '').trim();
@@ -698,14 +712,8 @@ form.addEventListener('submit', async (event) => {
         }
         if (!recognized) report(copy.unknown, 'warning');
       } else if (result.error.message === 'RATE_LIMIT_EXCEEDED') {
-        cooldownUntil = Date.now() + 60_000;
+        startCooldown();
         report(copy.errors.rateLimitSummary, 'error');
-        setTimeout(() => {
-          if (!pending && Date.now() >= cooldownUntil) {
-            inform(copy.errors.rateLimitReady);
-            syncButton();
-          }
-        }, 60_000);
       } else if (result.error.message === 'TURNSTILE_UNAVAILABLE')
         report(
           copy.errors.verificationUnavailable ?? copy.submitHelper.verificationUnavailable,
