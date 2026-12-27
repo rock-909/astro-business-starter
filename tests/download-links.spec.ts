@@ -93,7 +93,7 @@ async function collectBrokenLocalDownloads(
   doFetch: ProbeFetch = fetch,
 ): Promise<string[]> {
   const originUrl = new URL(origin);
-  const registered = new Set(site.pages.map((p) => normPath(p.path)));
+  const registered = new Set(site.pages.map((p) => normPath(new URL(p.path, originUrl).pathname)));
   const issues: string[] = [];
   for (const locale of site.locales) {
     for (const { key } of site.pages) {
@@ -166,10 +166,12 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
   const homePath = site.pathFor(site.locales[0], 'home');
   const contactPath = site.pathFor(site.locales[0], 'contact');
   const otherLocale = site.locales.find((l) => l !== site.locales[0]);
-  const guidesPath = otherLocale ? `/${otherLocale}/downloads/guides` : '/downloads/guides';
+  const guidesRawPath = '/downloads/guías';
+  const guidesPath = otherLocale ? `/${otherLocale}${guidesRawPath}` : guidesRawPath;
+  const guidesEncoded = new URL(guidesPath, origin).pathname;
   const baseSite: SiteLike = {
     locales: [site.locales[0]],
-    pages: [homePage, { key: 'contact', path: '/downloads/guides' }],
+    pages: [homePage, { key: 'contact', path: guidesRawPath }],
     pathFor: (l, k) => (k === 'contact' ? guidesPath : site.pathFor(l, k)),
     unlocalizedPath: site.unlocalizedPath,
   };
@@ -182,7 +184,8 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
     '/downloads/a%20%E6%89%8B%E5%86%8C.pdf': r(200, { 'content-type': 'application/pdf' }),
     '/downloads/moved.pdf': r(308, { location: '/downloads/a.bin' }),
     '/downloads/a.bin': r(200, { 'content-type': 'application/octet-stream' }),
-    [guidesPath]: html200,
+    [new URL(guidesRawPath, origin).pathname]: html200,
+    [guidesEncoded]: html200,
     '/downloads/guide.html': html200,
     [contactPath]: html200,
     [`${contactPath}/`]: r(301, { location: contactPath }),
@@ -215,11 +218,12 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
   const err = (p: string, href: string, why: string) =>
     `${p}: broken local download link "${href}" (${why})`;
 
+  const rawGuideLink = otherLocale ? `<a href="${guidesRawPath}">RU</a>` : '';
   pages = {
     [normPath(homePath)]: main(
-      `<a href="/downloads/a%20手册.pdf?v=1#p=2">U</a><a href="/downloads/moved.pdf">308</a><a href="${guidesPath}">R</a><a href="${guidesPath}" download>RD</a><a href="/downloads/guide.html">H</a><a href="${contactPath}/" download>DL</a><a href="/downloads/ext.pdf">E302</a><a href="/downloads/hd.zip">405</a><a href="/docs/v2.0">Dot</a><a href="${contactPath}">O</a><a href="#s">H</a><a href="https://example.invalid/a.pdf">E</a><a href="//cdn.example.invalid/a.pdf">P</a><a href="mailto:a@example.invalid">M</a><a href="tel:+1234">T</a>`,
+      `<a href="/downloads/a%20手册.pdf?v=1#p=2">U</a><a href="/downloads/moved.pdf">308</a>${rawGuideLink}<a href="${guidesPath}">R</a><a href="${guidesPath}" download>RD</a><a href="/downloads/guide.html">H</a><a href="${contactPath}/" download>DL</a><a href="/downloads/ext.pdf">E302</a><a href="/downloads/hd.zip">405</a><a href="/docs/v2.0">Dot</a><a href="${contactPath}">O</a><a href="#s">H</a><a href="https://example.invalid/a.pdf">E</a><a href="//cdn.example.invalid/a.pdf">P</a><a href="mailto:a@example.invalid">M</a><a href="tel:+1234">T</a>`,
     ),
-    [normPath(guidesPath)]: main('<p>Zero downloads</p>'),
+    [normPath(guidesEncoded)]: main('<p>Zero downloads</p>'),
   };
   expect(await collectBrokenLocalDownloads(page, baseSite, origin, stubFetch)).toEqual([]);
   expect(rangeCanceled).toBe(true);
@@ -227,7 +231,7 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
     'HEAD:/downloads/a%20%E6%89%8B%E5%86%8C.pdf:',
     'HEAD:/downloads/moved.pdf:',
     'HEAD:/downloads/a.bin:',
-    `HEAD:${guidesPath}:`,
+    `HEAD:${guidesEncoded}:`,
     'HEAD:/downloads/guide.html:',
     `HEAD:${contactPath}/:`,
     `HEAD:${contactPath}:`,
