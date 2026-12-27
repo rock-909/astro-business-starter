@@ -10,9 +10,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { replaceExportedArrayInitializer } from './derived-site.mjs';
+import {
+  replaceExportedArrayInitializer,
+  replaceExportedObjectInitializer,
+  rewriteRemovedLocaleImports,
+} from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
-import { loadSite } from './site-config.mjs';
+import { loadSite, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 import { test, expect, type Page, type Site } from './site-test';
 
 type Locale = Site['locales'][number];
@@ -74,7 +78,7 @@ const form = (site: Site, locale: Locale) => site.messages(locale).inquiry.form;
 const messageLabel = (site: Site, locale: Locale) =>
   `${form(site, locale).message} (${form(site, locale).optional})`;
 // Each language is offered under its own name, in the header menu on wide screens and in
-// the phone drawer below 840px.
+// the phone drawer below 52.5em (840px at 16px).
 const languageLink = (page: Page, site: Site, locale: Locale) =>
   page.getByRole('link', { name: site.localeTable[locale].name, exact: true });
 const languageTrigger = (page: Page, site: Site, locale: Locale) =>
@@ -3629,11 +3633,12 @@ async function withBuiltLogoFixture(
           ...process.env,
           PUBLIC_APP_ENV: 'experiment',
           PUBLIC_SITE_URL: 'https://example.invalid',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+          ...testOfflineEnv,
         },
+        ...testBuildSpawnOptions,
       },
     );
+    expect(build.error).toBeUndefined();
     expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ root: fixture });
@@ -6096,6 +6101,1358 @@ test('typography scales with browser default font size without overflow or overl
       expect(contactLayout.overlaps, `${viewport.name} ${defaultPx}px form overlaps`).toBe(0);
     }
   }
+
+  // At 200% browser default font size (32px), 52.5em equals 1680px so 840px-1280px viewports
+  // keep the mobile drawer active with zero overflow, overlap, or logo clipping (WCAG 1.4.4).
+  await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+  for (const width of [840, 900, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(site.pathFor(locale, 'home'));
+    await dismissConsent(page, site);
+
+    const metrics = await page.evaluate(() => {
+      const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+      const left = header.querySelector<HTMLElement>('.header-left')!;
+      const brand = header.querySelector<HTMLElement>('.brand');
+      const img = header.querySelector<HTMLImageElement>('.brand img');
+      const controls = [
+        ...header.querySelectorAll<HTMLElement>(
+          '.brand, .header-nav-item, .header-cta, [data-mobile-open]',
+        ),
+      ].filter((el) => el.checkVisibility());
+      const rects = controls.map((el) => el.getBoundingClientRect());
+      let overlaps = 0;
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i];
+          const b = rects[j];
+          if (
+            a.left < b.right - 1 &&
+            a.right > b.left + 1 &&
+            a.top < b.bottom - 1 &&
+            a.bottom > b.top + 1
+          )
+            overlaps++;
+        }
+      }
+      const leftRect = left.getBoundingClientRect();
+      const imgRect = img?.getBoundingClientRect();
+      return {
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+        overlaps,
+        leftClipped: left.scrollWidth > left.clientWidth + 1,
+        hasLogo: Boolean(brand && img),
+        imgInsideLeft:
+          !imgRect || (imgRect.left >= leftRect.left - 1 && imgRect.right <= leftRect.right + 1),
+      };
+    });
+
+    expect(metrics.overflowX, `${width}x800 @32px horizontal overflow`).toBe(false);
+    expect(metrics.overlaps, `${width}x800 @32px header overlaps`).toBe(0);
+    expect(metrics.leftClipped, `${width}x800 @32px header-left clipped`).toBe(false);
+    expect(metrics.imgInsideLeft, `${width}x800 @32px logo inside header-left`).toBe(true);
+
+    await expect(page.locator('.header-nav')).toBeHidden();
+    const opener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+    await expect(opener).toBeVisible();
+    await opener.click();
+    const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+    await expect(drawer).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+    await expect(opener).toBeFocused();
+  }
+});
+
+test('header reflows at 320x256 with unclipped logo, >= 24x24px targets, and zero overlap', async ({
+  page,
+  site,
+}) => {
+  await mockWidget(page);
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
+  await page.setViewportSize({ width: 320, height: 256 });
+  await page.goto(site.pathFor(locale, 'home'));
+  await dismissConsent(page, site);
+
+  const metrics = await page.evaluate(() => {
+    const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+    const left = header.querySelector<HTMLElement>('.header-left')!;
+    const brand = header.querySelector<HTMLElement>('.brand');
+    const img = header.querySelector<HTMLImageElement>('.brand img');
+    const cta = header.querySelector<HTMLElement>('.header-cta')!;
+    const opener = header.querySelector<HTMLElement>('[data-mobile-open]')!;
+    const controls = [brand, cta, opener].filter(
+      (el): el is HTMLElement => el !== null && el.checkVisibility(),
+    );
+    const rects = controls.map((el) => el.getBoundingClientRect());
+    let overlaps = 0;
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        if (
+          a.left < b.right - 1 &&
+          a.right > b.left + 1 &&
+          a.top < b.bottom - 1 &&
+          a.bottom > b.top + 1
+        )
+          overlaps++;
+      }
+    }
+    const leftRect = left.getBoundingClientRect();
+    const imgRect = img?.getBoundingClientRect();
+    const naturalRatio =
+      img && img.naturalWidth > 0 && img.naturalHeight > 0
+        ? img.naturalWidth / img.naturalHeight
+        : null;
+    const renderedRatio =
+      imgRect && imgRect.width > 0 && imgRect.height > 0 ? imgRect.width / imgRect.height : null;
+    return {
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      overlaps,
+      leftClipped: left.scrollWidth > left.clientWidth + 1,
+      hasBrand: Boolean(brand),
+      brandBox: brand?.getBoundingClientRect() ?? null,
+      imgInsideLeft:
+        !imgRect || (imgRect.left >= leftRect.left - 1 && imgRect.right <= leftRect.right + 1),
+      ratioDiff:
+        naturalRatio !== null && renderedRatio !== null
+          ? Math.abs(naturalRatio - renderedRatio)
+          : 0,
+      ctaBox: cta.getBoundingClientRect(),
+      openerBox: opener.getBoundingClientRect(),
+    };
+  });
+
+  expect(metrics.overflowX, '320x256 horizontal overflow').toBe(false);
+  expect(metrics.overlaps, '320x256 header control overlaps').toBe(0);
+  expect(metrics.leftClipped, '320x256 header-left clipped').toBe(false);
+  expect(metrics.imgInsideLeft, '320x256 logo inside header-left').toBe(true);
+  expect(metrics.ratioDiff, '320x256 logo aspect ratio preserved').toBeLessThan(0.15);
+  expect(metrics.ctaBox.width, '320x256 CTA width >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.ctaBox.height, '320x256 CTA height >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.openerBox.width, '320x256 menu opener width >= 24px').toBeGreaterThanOrEqual(24);
+  expect(metrics.openerBox.height, '320x256 menu opener height >= 24px').toBeGreaterThanOrEqual(24);
+  if (site.site.brandAssets.logo?.status === 'ready') {
+    expect(metrics.hasBrand, '320x256 configured logo renders .brand').toBe(true);
+    expect(metrics.brandBox!.width, '320x256 .brand width >= 24px').toBeGreaterThanOrEqual(24);
+    expect(metrics.brandBox!.height, '320x256 .brand height >= 24px').toBeGreaterThanOrEqual(24);
+  } else {
+    expect(metrics.hasBrand, '320x256 no-logo omits .brand').toBe(false);
+  }
+
+  const opener = page.getByRole('button', { name: t.accessibility.openMenu, exact: true });
+  await opener.click();
+  const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+type BuiltHeaderFixtureOptions = {
+  prefix: string;
+  siteName?: string;
+  singleLocale?: boolean;
+  logo?: {
+    filename: string;
+    svg: string;
+    width: number;
+    height: number;
+  };
+  pages?: Array<Record<string, unknown>>;
+  menus: Array<Record<string, unknown>>;
+  extraContentPages?: ReadonlyArray<readonly [key: string, title: string]>;
+  mutateMessages: (messages: { navigation: Record<string, unknown> }, locale: string) => void;
+};
+
+async function withBuiltHeaderFixture(
+  options: BuiltHeaderFixtureOptions,
+  run: (ctx: {
+    fixtureSite: Awaited<ReturnType<typeof loadSite>>;
+    homeUrl: string;
+    locale: ReturnType<typeof homeLocale>;
+  }) => Promise<void>,
+) {
+  const fixture = mkdtempSync(join(tmpdir(), `${options.prefix}-`));
+  let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
+  try {
+    const baseSite = await loadSite(resolve('.'));
+    const keptLocale = baseSite.defaultLocale;
+    const keptLocaleMeta = baseSite.localeTable[keptLocale];
+    const droppedLocales = options.singleLocale
+      ? baseSite.locales.filter((locale) => locale !== keptLocale)
+      : [];
+    const droppedContentDirs = new Set(
+      droppedLocales.map((locale) => resolve('src/content', locale)),
+    );
+    for (const name of [
+      'src',
+      'public',
+      'scripts',
+      'astro.config.mjs',
+      'wrangler.jsonc',
+      'tsconfig.json',
+    ]) {
+      cpSync(resolve(name), join(fixture, name), {
+        recursive: true,
+        filter: (source) => !droppedContentDirs.has(source),
+      });
+    }
+    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    const nextIdentity: Record<string, unknown> = {
+      ...identity,
+      ...(options.siteName ? { name: options.siteName } : {}),
+    };
+    if (options.singleLocale) {
+      nextIdentity.readiness = {
+        ...identity.readiness,
+        legalReviewed: { [keptLocale]: false },
+      };
+    }
+    if (options.logo) {
+      mkdirSync(join(fixture, 'public/brand'), { recursive: true });
+      writeFileSync(join(fixture, 'public/brand', options.logo.filename), options.logo.svg);
+      nextIdentity.brandAssets = {
+        ...identity.brandAssets,
+        logo: {
+          status: 'ready',
+          horizontal: `/brand/${options.logo.filename}`,
+          width: options.logo.width,
+          height: options.logo.height,
+        },
+      };
+    }
+    if (options.siteName || options.singleLocale || options.logo) {
+      writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(nextIdentity, null, 2));
+    }
+
+    const routesPath = join(fixture, 'src/site-routes.ts');
+    let routesSource = readFileSync(routesPath, 'utf8');
+    if (options.singleLocale) {
+      routesSource = replaceExportedObjectInitializer(
+        routesPath,
+        routesSource,
+        'localeTable',
+        JSON.stringify({ [keptLocale]: keptLocaleMeta }, null, 2),
+      );
+    }
+    if (options.pages) {
+      routesSource = replaceExportedArrayInitializer(
+        routesPath,
+        routesSource,
+        'pages',
+        JSON.stringify(options.pages, null, 2),
+      );
+    }
+    routesSource = replaceExportedArrayInitializer(
+      routesPath,
+      routesSource,
+      'navMenus',
+      JSON.stringify(options.menus, null, 2),
+    );
+    writeFileSync(routesPath, routesSource);
+    for (const droppedLocale of droppedLocales) {
+      rewriteRemovedLocaleImports(join(fixture, 'src/site.ts'), droppedLocale, keptLocale);
+    }
+
+    const retainedLocales = options.singleLocale ? [keptLocale] : baseSite.locales;
+    if (options.extraContentPages) {
+      for (const locale of retainedLocales) {
+        const pagesDir = join(fixture, `src/content/pages/${locale}`);
+        mkdirSync(pagesDir, { recursive: true });
+        for (const [key, title] of options.extraContentPages) {
+          const description = `${title} synthetic fixture page.`;
+          writeFileSync(
+            join(pagesDir, `${key}.md`),
+            [
+              '---',
+              `title: ${JSON.stringify(title)}`,
+              `description: ${JSON.stringify(description)}`,
+              "updatedAt: '2026-10-01'",
+              'seo:',
+              `  title: ${JSON.stringify(title)}`,
+              `  description: ${JSON.stringify(description)}`,
+              '---',
+              '',
+              `## ${title}`,
+              '',
+              'Synthetic test page content.',
+              '',
+            ].join('\n'),
+          );
+        }
+      }
+    }
+
+    for (const locale of retainedLocales) {
+      const msgPath = join(fixture, `src/content/${locale}/messages.json`);
+      const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
+      options.mutateMessages(messages, locale);
+      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+    }
+
+    const build = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PUBLIC_APP_ENV: 'experiment',
+          PUBLIC_SITE_URL: 'https://example.invalid',
+          ASTRO_TELEMETRY_DISABLED: '1',
+          WRANGLER_SEND_METRICS: 'false',
+        },
+      },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+
+    harness = await startHarness({ root: fixture });
+    const fixtureSite = await loadSite(fixture);
+    const locale = homeLocale(fixtureSite);
+    const homeUrl = new URL(fixtureSite.pathFor(locale, 'home'), harness.url).toString();
+    await run({ fixtureSite, homeUrl, locale });
+  } finally {
+    if (harness) await harness.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+function inspectBuiltHeader(targetPage: Page) {
+  return targetPage.evaluate(() => {
+    window.scrollTo(0, 0);
+    const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+    const main = document.querySelector<HTMLElement>('main')!;
+    const left = header.querySelector<HTMLElement>('.header-left')!;
+    const brand = header.querySelector<HTMLAnchorElement>('.brand')!;
+    const img = header.querySelector<HTMLImageElement>('.brand img')!;
+    const controls = [
+      ...header.querySelectorAll<HTMLElement>(
+        '.brand, .header-nav-item, .header-cta, [data-mobile-open], [data-mobile-fallback] > summary',
+      ),
+    ].filter((el) => el.checkVisibility());
+    const rects = controls.map((el) => el.getBoundingClientRect());
+    let overlaps = 0;
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        if (
+          a.left < b.right - 1 &&
+          a.right > b.left + 1 &&
+          a.top < b.bottom - 1 &&
+          a.bottom > b.top + 1
+        )
+          overlaps++;
+      }
+    }
+    const headerRect = header.getBoundingClientRect();
+    const mainRect = main.getBoundingClientRect();
+    const leftRect = left.getBoundingClientRect();
+    const brandRect = brand.getBoundingClientRect();
+    const imgRect = img.getBoundingClientRect();
+    const naturalRatio = img.naturalWidth / img.naturalHeight;
+    const renderedRatio = imgRect.width / imgRect.height;
+    const minTarget = Math.min(...rects.map((r) => Math.min(r.width, r.height)));
+    const inset = 2;
+    const controlHitChecks = controls.map((el) => {
+      const r = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const name = el.classList.contains('brand')
+        ? 'brand'
+        : el.textContent?.trim() || el.tagName.toLowerCase();
+      const points = [
+        { pt: 'center', x: r.left + r.width / 2, y: r.top + r.height / 2 },
+        { pt: 'left', x: r.left + inset, y: r.top + r.height / 2 },
+        { pt: 'right', x: r.right - inset, y: r.top + r.height / 2 },
+        { pt: 'top', x: r.left + r.width / 2, y: r.top + inset },
+        { pt: 'bottom', x: r.left + r.width / 2, y: r.bottom - inset },
+      ].map(({ pt, x, y }) => {
+        const topEl = document.elementFromPoint(x, y);
+        const stack = document.elementsFromPoint(x, y);
+        return {
+          pt,
+          topHitsSelf: Boolean(topEl && el.contains(topEl)),
+          stackHitsSelfFirst: Boolean(stack[0] && el.contains(stack[0])),
+          topTag: topEl
+            ? `${topEl.tagName.toLowerCase()}:${topEl.textContent?.trim() ?? ''}`
+            : 'none',
+        };
+      });
+      return {
+        name,
+        width: r.width,
+        height: r.height,
+        truncated:
+          style.textOverflow === 'ellipsis' ||
+          style.overflowX === 'hidden' ||
+          el.scrollWidth > el.clientWidth + 1,
+        inViewport: r.left >= -1 && r.right <= window.innerWidth + 1,
+        points,
+      };
+    });
+    const mobileVisible =
+      header.querySelector<HTMLElement>('[data-mobile-open]')?.checkVisibility() ||
+      header.querySelector<HTMLElement>('[data-mobile-fallback] > summary')?.checkVisibility() ||
+      false;
+    return {
+      rootFontSize: getComputedStyle(document.documentElement).fontSize,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      overlaps,
+      leftClipped: left.scrollWidth > left.clientWidth,
+      brandWidth: brandRect.width,
+      brandHeight: brandRect.height,
+      brandInsideLeft:
+        brandRect.left >= leftRect.left - 1 &&
+        brandRect.right <= leftRect.right + 1 &&
+        brandRect.width >= 24 &&
+        brandRect.height >= 24,
+      imgInsideLeft:
+        imgRect.left >= leftRect.left - 1 &&
+        imgRect.right <= leftRect.right + 1 &&
+        imgRect.width > 0 &&
+        imgRect.height > 0,
+      ratioDiff: Math.abs(naturalRatio - renderedRatio),
+      minTarget,
+      visibleNavCount: [...header.querySelectorAll<HTMLElement>('.header-nav-item')].filter((el) =>
+        el.checkVisibility(),
+      ).length,
+      mainBelowHeader: mainRect.top >= headerRect.bottom - 1,
+      headerHeight: headerRect.height,
+      scrollPaddingTop: parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop),
+      controlHitChecks,
+      desktopMatches: matchMedia('(min-width: 52.5em)').matches,
+      navVisible: header.querySelector<HTMLElement>('.header-nav')!.checkVisibility(),
+      mobileVisible,
+    };
+  });
+}
+
+function assertBuiltHeaderMetrics(
+  label: string,
+  m: Awaited<ReturnType<typeof inspectBuiltHeader>>,
+  opts: {
+    fontSize: number;
+    expectDesktop: boolean;
+    checkMatchMedia?: boolean;
+    checkAllControls?: boolean;
+    checkTruncation?: boolean;
+    checkMainBelowHeader?: boolean;
+    checkScrollPadding?: boolean;
+    expectedDesktopNavCount?: number;
+  },
+) {
+  expect(m.rootFontSize, `${label} computed root fontSize`).toBe(`${opts.fontSize}px`);
+  expect(m.overflowX, `${label} horizontal overflow`).toBe(false);
+  expect(m.overlaps, `${label} header overlaps`).toBe(0);
+  expect(m.leftClipped, `${label} header-left clipped`).toBe(false);
+  expect(m.brandInsideLeft, `${label} .brand >= 24x24 inside header-left`).toBe(true);
+  expect(m.imgInsideLeft, `${label} logo inside header-left`).toBe(true);
+  expect(m.ratioDiff, `${label} logo aspect ratio`).toBeLessThan(0.2);
+  expect(m.minTarget, `${label} visible targets >= 24px`).toBeGreaterThanOrEqual(24);
+  if (opts.checkMatchMedia !== false) {
+    expect(m.desktopMatches, `${label} matchMedia parity`).toBe(opts.expectDesktop);
+  }
+  expect(m.navVisible, `${label} desktop nav visibility`).toBe(opts.expectDesktop);
+  expect(m.mobileVisible, `${label} mobile opener visibility`).toBe(!opts.expectDesktop);
+  if (opts.checkMainBelowHeader) {
+    expect(m.mainBelowHeader, `${label} main content below header`).toBe(true);
+  }
+  if (opts.checkScrollPadding) {
+    expect(m.scrollPaddingTop, `${label} scroll-padding-top clears header`).toBeGreaterThanOrEqual(
+      m.headerHeight,
+    );
+  }
+  if (opts.expectDesktop && opts.expectedDesktopNavCount !== undefined) {
+    expect(m.visibleNavCount, `${label} desktop nav count`).toBe(opts.expectedDesktopNavCount);
+  }
+  const controlsToCheck = opts.checkAllControls
+    ? m.controlHitChecks
+    : m.controlHitChecks.filter((ctrl) => ctrl.name === 'brand');
+  for (const ctrl of controlsToCheck) {
+    expect(ctrl.inViewport, `${label} ${ctrl.name} within viewport`).toBe(true);
+    if (opts.checkTruncation) {
+      expect(ctrl.truncated, `${label} ${ctrl.name} text not truncated`).toBe(false);
+    }
+    for (const pt of ctrl.points) {
+      expect(
+        pt.topHitsSelf,
+        `${label} ${ctrl.name} elementFromPoint(${pt.pt}) hit ${pt.topTag}`,
+      ).toBe(true);
+      expect(
+        pt.stackHitsSelfFirst,
+        `${label} ${ctrl.name} elementsFromPoint(${pt.pt}) hit ${pt.topTag}`,
+      ).toBe(true);
+    }
+  }
+}
+
+test('wide logo and long translated labels scale cleanly across 16px/24px/32px breakpoints with JS on and off', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated wide-logo header fixture runs once');
+  test.setTimeout(120_000);
+
+  const cdp = await context.newCDPSession(page);
+  const menuKey = 'fixture-solutions';
+  const externalLinks = Array.from({ length: 12 }, (_, index) => ({
+    key: `doc-${index + 1}`,
+    href: `https://docs.valveworks.example.invalid/spec-${index + 1}`,
+    external: true as const,
+  }));
+  const linkLabels = Object.fromEntries(
+    externalLinks.map((link, index) => [link.key, `Ficha Técnica ${index + 1}`]),
+  );
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-header-resize-fixture',
+      siteName: 'Continental Valve Works',
+      logo: {
+        filename: 'wide-logo.svg',
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="32" viewBox="0 0 240 32"><rect width="240" height="32" rx="4" fill="#123"/><text x="12" y="21" fill="#fff" font-family="sans-serif" font-size="14">Continental Valve Works</text></svg>\n',
+        width: 240,
+        height: 32,
+      },
+      menus: [
+        {
+          key: menuKey,
+          groups: [
+            {
+              key: 'overview',
+              links: [...externalLinks, { page: 'privacy' }, { page: 'terms' }],
+            },
+          ],
+        },
+      ],
+      mutateMessages(messages) {
+        messages.navigation.contactSales = 'Solicitar una cotización técnica';
+        const existingMenus =
+          messages.navigation.menus && typeof messages.navigation.menus === 'object'
+            ? messages.navigation.menus
+            : {};
+        messages.navigation.menus = {
+          ...existingMenus,
+          [menuKey]: {
+            label: 'Soluciones Industriales',
+            groups: { overview: 'Documentación Técnica' },
+            links: linkLabels,
+          },
+        };
+      },
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const t = fixtureSite.messages(locale);
+      const menu = fixtureSite.navMenus.find((m) => m.key === menuKey)!;
+      const menuLabel = fixtureSite.menuLabels(locale, menu).label;
+
+      const breakpointScenarios = [
+        { fontSize: 16, width: 320, height: 256, expectDesktop: false },
+        { fontSize: 16, width: 839, height: 800, expectDesktop: false },
+        { fontSize: 16, width: 840, height: 800, expectDesktop: true },
+        { fontSize: 16, width: 841, height: 800, expectDesktop: true },
+        { fontSize: 16, width: 1280, height: 800, expectDesktop: true },
+        { fontSize: 24, width: 1259, height: 800, expectDesktop: false },
+        { fontSize: 24, width: 1260, height: 800, expectDesktop: true },
+        { fontSize: 24, width: 1261, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1280, height: 800, expectDesktop: false },
+        { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
+        { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1681, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1920, height: 800, expectDesktop: true },
+      ];
+
+      for (const scenario of breakpointScenarios) {
+        const label = `JS-on ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+        await page.setViewportSize({ width: scenario.width, height: scenario.height });
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const m = await inspectBuiltHeader(page);
+        assertBuiltHeaderMetrics(label, m, {
+          fontSize: scenario.fontSize,
+          expectDesktop: scenario.expectDesktop,
+        });
+
+        // Real physical click on .brand without force: true (must not be intercepted by adjacent links).
+        await page.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(homeUrl);
+      }
+
+      // Verify the same breakpoint boundaries with JavaScript disabled.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        for (const scenario of breakpointScenarios.filter(
+          (s) =>
+            !(
+              s.width === 320 ||
+              (s.fontSize === 16 && s.width === 1280) ||
+              (s.fontSize === 32 && s.width === 1280)
+            ),
+        )) {
+          const label = `JS-off ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+          await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const m = await inspectBuiltHeader(noJsPage);
+          assertBuiltHeaderMetrics(label, m, {
+            fontSize: scenario.fontSize,
+            expectDesktop: scenario.expectDesktop,
+            checkMatchMedia: false,
+          });
+
+          await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(homeUrl);
+        }
+      } finally {
+        await noJsContext.close();
+      }
+
+      // Breakpoint transition parity: open desktop submenu -> resize below 52.5em -> closes and moves focus to mobile opener.
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+
+      const nav = page.getByRole('navigation', { name: t.accessibility.mainNavigation });
+      const submenuTrigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+      await expect(nav.getByRole('button', { name: menuLabel, exact: true })).toBeVisible();
+      const submenuPanel = page.locator(`#${await submenuTrigger.getAttribute('aria-controls')}`);
+      const mobileOpener = page.getByRole('button', {
+        name: t.accessibility.openMenu,
+        exact: true,
+      });
+
+      await submenuTrigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'true');
+
+      await page.setViewportSize({ width: 800, height: 800 });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // Resizing back to desktop keeps the submenu closed.
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+
+      // Font-size increase to 200% (32px) at 1280x800 crosses 52.5em and closes an open desktop submenu.
+      await submenuTrigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // At 32px desktop (1680x800), keyboard submenu open/Escape and 1680 -> 1679 transition work cleanly.
+      await page.setViewportSize({ width: 1680, height: 800 });
+      await expect(submenuTrigger).toBeVisible();
+      await submenuTrigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toBeFocused();
+      await page.keyboard.press('ArrowDown');
+      await expect(submenuPanel).toBeVisible();
+      await page.setViewportSize({ width: 1679, height: 800 });
+      await expect(submenuPanel).toBeHidden();
+      await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // Restore 16px for language menu & mobile drawer transitions.
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+      await page.setViewportSize({ width: 1280, height: 800 });
+
+      if (fixtureSite.locales.length > 1) {
+        const langMenu = page.locator('[data-language-menu]');
+        const langSummary = langMenu.locator('summary');
+        await langSummary.focus();
+        await page.keyboard.press('ArrowDown');
+        await expect(langMenu).toHaveAttribute('open', '');
+
+        await page.setViewportSize({ width: 800, height: 800 });
+        await expect(langMenu).not.toHaveAttribute('open', '');
+        await expect(mobileOpener).toBeVisible();
+        await expect(mobileOpener).toBeFocused();
+
+        // Resizing back to desktop keeps the language menu closed.
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await expect(langMenu).not.toHaveAttribute('open', '');
+      }
+
+      // Open mobile drawer -> resize above 52.5em -> closes drawer and returns focus to desktop header.
+      await page.setViewportSize({ width: 800, height: 800 });
+      await mobileOpener.focus();
+      await page.keyboard.press('Enter');
+      const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
+      await expect(drawer).toBeVisible();
+      await expect(mobileOpener).toHaveAttribute('aria-expanded', 'true');
+
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect(drawer).toBeHidden();
+      await expect(page.locator('[data-mobile-open]')).toHaveAttribute('aria-expanded', 'false');
+      const focusedInDesktopHeader = await page.evaluate(() => {
+        const active = document.activeElement as HTMLElement | null;
+        return Boolean(active && active.closest('[data-site-header]') && active.checkVisibility());
+      });
+      expect(focusedInDesktopHeader, 'focus returns to visible desktop header control').toBe(true);
+    },
+  );
+});
+
+test('short 48x32 logo with long translated menu and CTA fits cleanly at 839/840/1280 @ 16px with JS on and off', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'derived',
+    'isolated short-logo long-menu header fixture runs once',
+  );
+  test.setTimeout(120_000);
+
+  const cdp = await context.newCDPSession(page);
+  const menuKey = 'fixture-industrial-systems';
+  const externalLinks = Array.from({ length: 12 }, (_, index) => ({
+    key: `spec-${index + 1}`,
+    href: `https://docs.valveworks.example.invalid/system-${index + 1}`,
+    external: true as const,
+  }));
+  const linkLabels = Object.fromEntries(
+    externalLinks.map((link, index) => [link.key, `Especificación Técnica ${index + 1}`]),
+  );
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-short-logo-long-menu-fixture',
+      siteName: 'Continental Valve Works',
+      logo: {
+        filename: 'short-logo.svg',
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32" viewBox="0 0 48 32"><rect width="48" height="32" rx="4" fill="#123"/><text x="8" y="21" fill="#fff" font-family="sans-serif" font-size="14">CVW</text></svg>\n',
+        width: 48,
+        height: 32,
+      },
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
+      menus: [
+        {
+          key: menuKey,
+          groups: [
+            {
+              key: 'overview',
+              links: [...externalLinks, { page: 'privacy' }, { page: 'terms' }],
+            },
+          ],
+        },
+      ],
+      mutateMessages(messages) {
+        messages.navigation.home = 'Inicio';
+        messages.navigation.contactSales = 'Solicitar una cotización técnica';
+        const existingMenus =
+          messages.navigation.menus && typeof messages.navigation.menus === 'object'
+            ? messages.navigation.menus
+            : {};
+        messages.navigation.menus = {
+          ...existingMenus,
+          [menuKey]: {
+            label: 'Equipos y sistemas para instalaciones industriales',
+            groups: { overview: 'Documentación Técnica' },
+            links: linkLabels,
+          },
+        };
+      },
+    },
+    async ({ fixtureSite, homeUrl }) => {
+      const inspectOpenPanel = (targetPage: Page) =>
+        targetPage.evaluate((key) => {
+          const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const firstLink = panel.querySelector<HTMLAnchorElement>('a')!;
+          const headerRect = header.getBoundingClientRect();
+          const panelRect = panel.getBoundingClientRect();
+          const linkRect = firstLink.getBoundingClientRect();
+          const topEl = document.elementFromPoint(
+            linkRect.left + linkRect.width / 2,
+            linkRect.top + linkRect.height / 2,
+          );
+          return {
+            visible: panel.checkVisibility(),
+            panelBelowHeader: panelRect.top >= headerRect.bottom - 1,
+            panelInViewport: panelRect.bottom <= window.innerHeight + 1,
+            firstLinkHit: Boolean(topEl && firstLink.contains(topEl)),
+          };
+        }, menuKey);
+
+      const scenarios = [
+        { width: 839, height: 800, expectDesktop: false, expectSingleRow: true },
+        { width: 840, height: 800, expectDesktop: true, expectSingleRow: false },
+        { width: 1280, height: 800, expectDesktop: true, expectSingleRow: true },
+      ];
+      const homeUrlPattern = new RegExp(`^${homeUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?$`);
+
+      for (const scenario of scenarios) {
+        const label = `JS-on short-logo ${scenario.width}x${scenario.height} @16px`;
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+        await page.setViewportSize({ width: scenario.width, height: scenario.height });
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const m = await inspectBuiltHeader(page);
+        assertBuiltHeaderMetrics(label, m, {
+          fontSize: 16,
+          expectDesktop: scenario.expectDesktop,
+          checkAllControls: true,
+          checkTruncation: true,
+          checkMainBelowHeader: true,
+          checkScrollPadding: true,
+        });
+        if (scenario.expectSingleRow) {
+          expect(m.headerHeight, `${label} preserves single-row 4rem header`).toBeLessThanOrEqual(
+            66,
+          );
+        }
+
+        // Real click on .brand without force: true.
+        await page.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(homeUrlPattern);
+
+        if (scenario.expectDesktop) {
+          // Real click on long submenu trigger -> panel opens cleanly below header without obscuring it.
+          const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+          await trigger.click({ timeout: 5_000 });
+          await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+          const panelMetrics = await inspectOpenPanel(page);
+          expect(panelMetrics.visible, `${label} submenu panel visible`).toBe(true);
+          expect(panelMetrics.panelBelowHeader, `${label} submenu panel below header`).toBe(true);
+          expect(panelMetrics.panelInViewport, `${label} submenu panel fits viewport`).toBe(true);
+          expect(panelMetrics.firstLinkHit, `${label} submenu first link not obscured`).toBe(true);
+          await page.keyboard.press('Escape');
+          await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+        }
+      }
+
+      // JS-off verification at 839/840/1280 @ 16px, including no-JS focus-within submenu panel.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        for (const scenario of scenarios) {
+          const label = `JS-off short-logo ${scenario.width}x${scenario.height} @16px`;
+          await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const m = await inspectBuiltHeader(noJsPage);
+          assertBuiltHeaderMetrics(label, m, {
+            fontSize: 16,
+            expectDesktop: scenario.expectDesktop,
+            checkAllControls: true,
+            checkTruncation: true,
+            checkMainBelowHeader: true,
+          });
+          if (scenario.expectSingleRow) {
+            expect(m.headerHeight, `${label} preserves single-row 4rem header`).toBeLessThanOrEqual(
+              66,
+            );
+          }
+
+          await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(homeUrlPattern);
+
+          if (scenario.expectDesktop) {
+            // Focus the trigger to open the CSS :focus-within no-JS submenu panel.
+            const trigger = noJsPage.locator(`[data-nav-trigger="${menuKey}"]`);
+            await trigger.focus();
+            const panelMetrics = await inspectOpenPanel(noJsPage);
+            expect(panelMetrics.visible, `${label} no-JS submenu panel visible`).toBe(true);
+            expect(panelMetrics.panelBelowHeader, `${label} no-JS submenu panel below header`).toBe(
+              true,
+            );
+            expect(
+              panelMetrics.firstLinkHit,
+              `${label} no-JS submenu first link not obscured`,
+            ).toBe(true);
+          }
+        }
+      } finally {
+        await noJsContext.close();
+      }
+    },
+  );
+});
+
+test('single-locale 4 long nav items, CTA, and logo fit cleanly at 1680/1920 @ 32px and 840/1280 @ 16px with JS on and off', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'derived', 'isolated long-nav header fixture runs once');
+  test.setTimeout(120_000);
+
+  const cdp = await context.newCDPSession(page);
+  const solutionsKey = 'fixture-solutions';
+  const casesKey = 'fixture-cases';
+  const menuKey = 'fixture-specs';
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-long-nav-header-fixture',
+      siteName: 'Apex Fenestration',
+      singleLocale: true,
+      logo: {
+        filename: 'long-nav-logo.svg',
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" rx="6" fill="#123"/><text x="12" y="26" fill="#fff" font-family="sans-serif" font-size="16">Apex Fenestration</text></svg>\n',
+        width: 160,
+        height: 40,
+      },
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        {
+          key: solutionsKey,
+          path: `/${solutionsKey}`,
+          kind: 'content',
+          nav: 'main',
+          sitemap: true,
+        },
+        {
+          key: casesKey,
+          path: `/${casesKey}`,
+          kind: 'content',
+          nav: 'main',
+          sitemap: true,
+        },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
+      menus: [
+        {
+          key: menuKey,
+          groups: [
+            {
+              key: 'specs',
+              links: [
+                { page: 'privacy' },
+                { page: 'terms' },
+                {
+                  key: 'spec-sheet',
+                  href: 'https://docs.apex-fenestration.example.invalid/specs',
+                  external: true as const,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      extraContentPages: [
+        [solutionsKey, '工程门窗解决方案'],
+        [casesKey, '全球工程案例展示'],
+      ],
+      mutateMessages(messages) {
+        messages.navigation.home = '首页';
+        messages.navigation.contactSales = '获取定制工程报价';
+        messages.navigation.menus = {
+          [menuKey]: {
+            label: '产品规格技术资料',
+            groups: { specs: '技术文档' },
+            links: { 'spec-sheet': '产品技术手册' },
+          },
+        };
+      },
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const t = fixtureSite.messages(locale);
+      const scenarios = [
+        { fontSize: 16, width: 840, height: 800, expectDesktop: true },
+        { fontSize: 16, width: 1280, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1679, height: 800, expectDesktop: false },
+        { fontSize: 32, width: 1680, height: 800, expectDesktop: true },
+        { fontSize: 32, width: 1920, height: 800, expectDesktop: true },
+      ];
+      const contactUrl = new URL(fixtureSite.pathFor(locale, 'contact'), homeUrl).toString();
+
+      for (const scenario of scenarios) {
+        const label = `JS-on ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+        await cdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+        await page.setViewportSize({ width: scenario.width, height: scenario.height });
+        await page.goto(homeUrl);
+        await dismissConsent(page, fixtureSite);
+
+        const m = await inspectBuiltHeader(page);
+        assertBuiltHeaderMetrics(label, m, {
+          fontSize: scenario.fontSize,
+          expectDesktop: scenario.expectDesktop,
+          checkAllControls: true,
+          expectedDesktopNavCount: 4,
+        });
+
+        // Real Playwright clicks without force: true on brand, submenu trigger, and CTA.
+        await page.locator('.site-header .brand').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(homeUrl);
+        if (scenario.expectDesktop) {
+          const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+          const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+          await trigger.click({ timeout: 5_000 });
+          await expect(panel).toBeVisible();
+          await page.keyboard.press('Escape');
+          await expect(panel).toBeHidden();
+          await expect(trigger).toBeFocused();
+        }
+        await page.locator('.site-header .header-cta').click({ timeout: 5_000 });
+        await expect(page).toHaveURL(contactUrl);
+      }
+
+      // Keyboard reachability across header controls & 1680 -> 1679 @ 32px transition parity.
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 32 } });
+      await page.setViewportSize({ width: 1680, height: 800 });
+      await page.goto(homeUrl);
+      await dismissConsent(page, fixtureSite);
+      await page.locator('.site-header .brand').focus();
+      const tabbedLabels: string[] = [];
+      for (let step = 0; step < 5; step++) {
+        await page.keyboard.press('Tab');
+        tabbedLabels.push(
+          await page.evaluate(() => document.activeElement?.textContent?.trim() ?? ''),
+        );
+      }
+      expect(
+        tabbedLabels,
+        'keyboard Tab reaches all 4 nav items and CTA at 1680x800 @ 32px',
+      ).toEqual([
+        '首页',
+        '工程门窗解决方案',
+        '全球工程案例展示',
+        '产品规格技术资料',
+        '获取定制工程报价',
+      ]);
+      const trigger = page.locator(`[data-nav-trigger="${menuKey}"]`);
+      const panel = page.locator(`#${await trigger.getAttribute('aria-controls')}`);
+      const mobileOpener = page.getByRole('button', {
+        name: t.accessibility.openMenu,
+        exact: true,
+      });
+      await trigger.focus();
+      await page.keyboard.press('ArrowDown');
+      await expect(panel).toBeVisible();
+      await page.setViewportSize({ width: 1679, height: 800 });
+      await expect(panel).toBeHidden();
+      await expect(mobileOpener).toBeVisible();
+      await expect(mobileOpener).toBeFocused();
+
+      // Verify JS-off parity and real hit targets across 16px & 32px desktop re-entry.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        for (const scenario of scenarios) {
+          const label = `JS-off ${scenario.width}x${scenario.height} @${scenario.fontSize}px`;
+          await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: scenario.fontSize } });
+          await noJsPage.setViewportSize({ width: scenario.width, height: scenario.height });
+          await noJsPage.goto(homeUrl);
+
+          const m = await inspectBuiltHeader(noJsPage);
+          assertBuiltHeaderMetrics(label, m, {
+            fontSize: scenario.fontSize,
+            expectDesktop: scenario.expectDesktop,
+            checkAllControls: true,
+            expectedDesktopNavCount: 4,
+          });
+
+          await noJsPage.locator('.site-header .brand').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(homeUrl);
+          await noJsPage.locator('.site-header .header-cta').click({ timeout: 5_000 });
+          await expect(noJsPage).toHaveURL(contactUrl);
+        }
+      } finally {
+        await noJsContext.close();
+      }
+    },
+  );
+});
+
+test('multiline wrapped header long submenu stays scrollable and clickable to its last item at 840x530 with JS off and JS on', async ({
+  page,
+  context,
+  browser,
+}, testInfo) => {
+  test.skip(
+    testInfo.project.name !== 'derived',
+    'isolated multiline wrapped header long-submenu fixture runs once',
+  );
+  test.setTimeout(120_000);
+
+  const longMenuKey = 'fixture-product-catalog';
+  const externalLinks = Array.from({ length: 15 }, (_, index) => ({
+    key: `series-${index + 1}`,
+    href: `https://catalog.example.invalid/series-${index + 1}`,
+    external: true as const,
+  }));
+  const siblingCategories = [
+    { key: 'fixture-cat-2', label: 'Industrial Control Valve Systems' },
+    { key: 'fixture-cat-3', label: 'Process Flow Metering Equipment' },
+    { key: 'fixture-cat-4', label: 'High-Pressure Regulator Units' },
+    { key: 'fixture-cat-5', label: 'Thermal Sensor Array Modules' },
+    { key: 'fixture-cat-6', label: 'Plant Safety Relief Assemblies' },
+    { key: 'fixture-cat-7', label: 'Electric Actuator Drive Series' },
+    { key: 'fixture-cat-8', label: 'Global Field Service Programs' },
+  ];
+  const linkLabels = Object.fromEntries(
+    externalLinks.map((link, index) => [link.key, `Product Line ${index + 1}`]),
+  );
+
+  await withBuiltHeaderFixture(
+    {
+      prefix: 'astro-multiline-long-submenu-fixture',
+      pages: [
+        { key: 'home', path: '/', kind: 'home', nav: 'main', sitemap: true },
+        { key: 'contact', path: '/contact', kind: 'contact', nav: 'main', sitemap: true },
+        { key: 'privacy', path: '/privacy', kind: 'legal', nav: 'support', sitemap: false },
+        { key: 'terms', path: '/terms', kind: 'legal', nav: 'support', sitemap: false },
+      ],
+      menus: [
+        {
+          key: longMenuKey,
+          groups: [
+            {
+              key: 'catalog',
+              links: [...externalLinks, { page: 'terms' }],
+            },
+          ],
+        },
+        ...siblingCategories.map((cat) => ({
+          key: cat.key,
+          groups: [{ key: 'overview', links: [{ page: 'privacy' }] }],
+        })),
+      ],
+      mutateMessages(messages) {
+        messages.navigation.home = 'Home';
+        const existingMenus =
+          messages.navigation.menus && typeof messages.navigation.menus === 'object'
+            ? messages.navigation.menus
+            : {};
+        const addedMenus: Record<string, unknown> = {
+          [longMenuKey]: {
+            label: 'Industrial Product Systems',
+            groups: { catalog: 'System Catalog' },
+            links: linkLabels,
+          },
+        };
+        for (const cat of siblingCategories) {
+          addedMenus[cat.key] = {
+            label: cat.label,
+            groups: { overview: cat.label },
+          };
+        }
+        messages.navigation.menus = { ...existingMenus, ...addedMenus };
+      },
+    },
+    async ({ fixtureSite, homeUrl, locale }) => {
+      const termsUrl = new URL(fixtureSite.pathFor(locale, 'terms'), homeUrl).toString();
+      const termsUrlPattern = new RegExp(`^${termsUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?$`);
+      const checkLastLinkHit = (targetPage: Page) =>
+        targetPage.evaluate((key) => {
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const links = [...panel.querySelectorAll<HTMLAnchorElement>('.nav-sub-link')];
+          const last = links.at(-1)!;
+          const rect = last.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const inViewport =
+            rect.width > 0 &&
+            rect.height > 0 &&
+            rect.top >= 0 &&
+            rect.bottom <= window.innerHeight &&
+            rect.left >= 0 &&
+            rect.right <= window.innerWidth;
+          const topEl = inViewport ? document.elementFromPoint(cx, cy) : null;
+          const stackFirst = inViewport ? document.elementsFromPoint(cx, cy)[0] : null;
+          return {
+            inViewport,
+            top: Math.round(rect.top),
+            bottom: Math.round(rect.bottom),
+            viewportHeight: window.innerHeight,
+            topHitsSelf: Boolean(topEl && (topEl === last || last.contains(topEl))),
+            stackHitsSelfFirst: Boolean(
+              stackFirst && (stackFirst === last || last.contains(stackFirst)),
+            ),
+          };
+        }, longMenuKey);
+
+      // 1. JS-off at 840x530 @ 16px: wrapped multi-row header + 16-item dropdown must reach and click last link.
+      const noJsContext = await browser.newContext({ javaScriptEnabled: false });
+      try {
+        const noJsPage = await noJsContext.newPage();
+        const noJsCdp = await noJsContext.newCDPSession(noJsPage);
+        await noJsCdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+        await noJsPage.setViewportSize({ width: 840, height: 530 });
+        await noJsPage.goto(homeUrl);
+
+        const trigger = noJsPage.locator(`[data-nav-trigger="${longMenuKey}"]`);
+        await trigger.focus();
+
+        const headerAndPanel = await noJsPage.evaluate((key) => {
+          const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const hRect = header.getBoundingClientRect();
+          const pRect = panel.getBoundingClientRect();
+          return {
+            headerHeight: Math.round(hRect.height),
+            panelVisible: panel.checkVisibility(),
+            panelBelowHeader: pRect.top >= hRect.bottom - 1,
+          };
+        }, longMenuKey);
+        expect(
+          headerAndPanel.headerHeight,
+          'JS-off 840x530 header wraps to multiple rows (>= 130px)',
+        ).toBeGreaterThanOrEqual(130);
+        expect(headerAndPanel.panelVisible, 'JS-off submenu panel visible on focus-within').toBe(
+          true,
+        );
+        expect(headerAndPanel.panelBelowHeader, 'JS-off submenu panel starts below header').toBe(
+          true,
+        );
+
+        // Tab sequentially from the trigger to the 16th (last) submenu link without manual scroll helpers.
+        for (let step = 0; step < 16; step += 1) {
+          await noJsPage.keyboard.press('Tab');
+        }
+        const noJsLastLink = noJsPage
+          .locator(`#header-nav-panel-${longMenuKey} .nav-sub-link`)
+          .last();
+        await expect(
+          noJsLastLink,
+          'JS-off Tab navigation reaches the last submenu link',
+        ).toBeFocused();
+
+        const noJsTabHit = await checkLastLinkHit(noJsPage);
+        expect(
+          noJsTabHit.inViewport,
+          `JS-off Tab-focused last link in viewport (top=${noJsTabHit.top}, bottom=${noJsTabHit.bottom}, vh=${noJsTabHit.viewportHeight})`,
+        ).toBe(true);
+        expect(
+          noJsTabHit.topHitsSelf,
+          'JS-off Tab-focused last link elementFromPoint hits link',
+        ).toBe(true);
+        expect(
+          noJsTabHit.stackHitsSelfFirst,
+          'JS-off Tab-focused last link elementsFromPoint hits link first',
+        ).toBe(true);
+
+        // Also verify scrolling from the top down to the end of the submenu keeps the last link hit-testable and clickable.
+        await noJsPage.evaluate(() => window.scrollTo(0, 0));
+        await trigger.focus();
+        await noJsPage.evaluate((key) => {
+          const panel = document.getElementById(`header-nav-panel-${key}`)!;
+          const inner = panel.querySelector<HTMLElement>('.nav-panel-inner')!;
+          inner.scrollTop = inner.scrollHeight;
+          const panelBottomDoc = panel.getBoundingClientRect().bottom + window.scrollY;
+          window.scrollTo(0, Math.max(0, panelBottomDoc - window.innerHeight + 16));
+        }, longMenuKey);
+        const noJsScrollHit = await checkLastLinkHit(noJsPage);
+        expect(
+          noJsScrollHit.inViewport,
+          `JS-off scrolled last link in viewport (top=${noJsScrollHit.top}, bottom=${noJsScrollHit.bottom}, vh=${noJsScrollHit.viewportHeight})`,
+        ).toBe(true);
+        expect(
+          noJsScrollHit.topHitsSelf,
+          'JS-off scrolled last link elementFromPoint hits link',
+        ).toBe(true);
+        expect(
+          noJsScrollHit.stackHitsSelfFirst,
+          'JS-off scrolled last link elementsFromPoint hits link first',
+        ).toBe(true);
+
+        await noJsLastLink.click({ timeout: 5_000 });
+        await expect(noJsPage).toHaveURL(termsUrlPattern);
+      } finally {
+        await noJsContext.close();
+      }
+
+      // 2. JS-on at 840x530 @ 16px: sticky header + dynamic --header-offset keeps panel scrollable within viewport.
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
+      await page.setViewportSize({ width: 840, height: 530 });
+      await page.goto(homeUrl);
+
+      const jsTrigger = page.locator(`[data-nav-trigger="${longMenuKey}"]`);
+      await jsTrigger.click();
+
+      const jsMetrics = await page.evaluate((key) => {
+        const header = document.querySelector<HTMLElement>('[data-site-header]')!;
+        const panel = document.getElementById(`header-nav-panel-${key}`)!;
+        const inner = panel.querySelector<HTMLElement>('.nav-panel-inner')!;
+        const hRect = header.getBoundingClientRect();
+        const pRect = panel.getBoundingClientRect();
+        return {
+          headerPosition: getComputedStyle(header).position,
+          headerHeight: Math.round(hRect.height),
+          headerOffset: parseFloat(
+            getComputedStyle(document.documentElement).getPropertyValue('--header-offset'),
+          ),
+          panelBottom: Math.round(pRect.bottom),
+          scrollHeight: inner.scrollHeight,
+          clientHeight: inner.clientHeight,
+        };
+      }, longMenuKey);
+      expect(jsMetrics.headerPosition, 'JS-on header remains sticky').toBe('sticky');
+      expect(
+        jsMetrics.headerHeight,
+        'JS-on 840x530 header wraps to multiple rows',
+      ).toBeGreaterThanOrEqual(130);
+      expect(
+        jsMetrics.headerOffset,
+        'JS-on --header-offset tracks wrapped header height',
+      ).toBeGreaterThanOrEqual(jsMetrics.headerHeight - 1);
+      expect(
+        jsMetrics.panelBottom,
+        'JS-on panel bottom fits within 530px viewport',
+      ).toBeLessThanOrEqual(531);
+      expect(jsMetrics.scrollHeight, 'JS-on panel scrolls internally').toBeGreaterThan(
+        jsMetrics.clientHeight,
+      );
+
+      await page.evaluate((key) => {
+        const inner = document.querySelector<HTMLElement>(
+          `#header-nav-panel-${key} .nav-panel-inner`,
+        )!;
+        inner.scrollTop = inner.scrollHeight;
+      }, longMenuKey);
+      const jsHit = await checkLastLinkHit(page);
+      expect(jsHit.inViewport, 'JS-on last link in viewport after scroll').toBe(true);
+      expect(jsHit.topHitsSelf, 'JS-on last link elementFromPoint hits link').toBe(true);
+      expect(jsHit.stackHitsSelfFirst, 'JS-on last link elementsFromPoint hits link first').toBe(
+        true,
+      );
+
+      await page.locator(`#header-nav-panel-${longMenuKey} .nav-sub-link`).last().click({
+        timeout: 5_000,
+      });
+      await expect(page).toHaveURL(termsUrlPattern);
+    },
+  );
 });
 
 test('in-form direct-email fallback renders only when needed across desktop, mobile, Turnstile failure, and no-JS', async ({
@@ -7267,11 +8624,12 @@ async function withBuiltLongSubmenuFixture(
           ...process.env,
           PUBLIC_APP_ENV: 'experiment',
           PUBLIC_SITE_URL: 'https://example.invalid',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+          ...testOfflineEnv,
         },
+        ...testBuildSpawnOptions,
       },
     );
+    expect(build.error).toBeUndefined();
     expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ root: fixture });

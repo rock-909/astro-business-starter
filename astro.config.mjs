@@ -12,6 +12,10 @@ const publicShellEnv = Object.fromEntries(
 );
 
 export default defineConfig({
+  // Keep Astro's content data store inside each workspace's `.astro/` directory
+  // instead of `node_modules/.astro` so concurrent test fixtures sharing a
+  // symlinked `node_modules` never clobber each other's `data-store.json`.
+  cacheDir: './.astro/cache',
   // src/site.ts owns the public origin. Wait for Vite's actual mode and env
   // precedence instead of checking shell values before dotenv has been loaded.
   vite: {

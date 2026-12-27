@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { stringify as stringifyYaml } from 'yaml';
-import { loadSite, testBuildEnv } from './site-config.mjs';
+import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
 const decodeHtml = (text) =>
   text
@@ -108,15 +108,10 @@ test('rendered Content Collections markdown handles multi-bold paragraphs, thema
         env: {
           ...process.env,
           ...testBuildEnv,
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
-          WRANGLER_HIDE_BANNER: 'true',
-          npm_config_offline: 'true',
-          npm_config_update_notifier: 'false',
+          ...testOfflineEnv,
         },
         encoding: 'utf8',
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
+        ...testBuildSpawnOptions,
       },
     );
     assert.ifError(result.error);
