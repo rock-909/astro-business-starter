@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -3436,22 +3437,51 @@ test('writeTemplateSite isolates working-copy staging without touching dist, wra
   }
 });
 
-test('test build helpers reject symlinked .test-build parent and detach symlinked public/brand during derived staging', () => {
+test('test build helpers fail closed on symlinked/non-dir .test-build and top-level entries, skip nested symlinks, and preserve write-protected siblings', () => {
   const linkedRepo = mkdtempSync(join(tmpdir(), 'astro-linked-build-repo-'));
   const externalBuildDir = mkdtempSync(join(tmpdir(), 'astro-external-build-dir-'));
+  const fileBuildRepo = mkdtempSync(join(tmpdir(), 'astro-file-build-repo-'));
+  const topLevelLinkRepo = mkdtempSync(join(tmpdir(), 'astro-top-link-repo-'));
+  const externalTopDir = mkdtempSync(join(tmpdir(), 'astro-external-top-dir-'));
   const brandRepo = mkdtempSync(join(tmpdir(), 'astro-linked-brand-repo-'));
   const externalBrandDir = mkdtempSync(join(tmpdir(), 'astro-external-brand-dir-'));
+  const protectedRepo = mkdtempSync(join(tmpdir(), 'astro-protected-sibling-repo-'));
+  const restoreWritable = (dirPath, filePaths = []) => {
+    try {
+      chmodSync(dirPath, 0o755);
+    } catch {
+      // Ignore if not created yet.
+    }
+    for (const filePath of filePaths) {
+      try {
+        chmodSync(filePath, 0o644);
+      } catch {
+        // Ignore if not created yet.
+      }
+    }
+  };
   try {
-    // 1. Symlinked `.test-build` parent pointing outside the workspace must fail early
-    // without removing or modifying anything in the external target directory.
-    mkdirSync(join(externalBuildDir, 'template'), { recursive: true });
-    mkdirSync(join(externalBuildDir, 'derived-site'), { recursive: true });
+    // 1. Symlinked `.test-build` parent pointing to an external read-only sentinel directory
+    // must fail closed without removing or modifying anything in the external target.
+    const extTemplateDir = join(externalBuildDir, 'template');
+    const extDerivedDir = join(externalBuildDir, 'derived-site');
+    const extTemplateFile = join(extTemplateDir, 'keep.txt');
+    const extDerivedFile = join(extDerivedDir, 'keep.txt');
+    const extSiblingFile = join(externalBuildDir, 'sibling.txt');
+    mkdirSync(extTemplateDir, { recursive: true });
+    mkdirSync(extDerivedDir, { recursive: true });
     const extTemplateBytes = 'external-template-sentinel\n';
     const extDerivedBytes = 'external-derived-sentinel\n';
     const extSiblingBytes = 'external-sibling-sentinel\n';
-    writeFileSync(join(externalBuildDir, 'template/keep.txt'), extTemplateBytes);
-    writeFileSync(join(externalBuildDir, 'derived-site/keep.txt'), extDerivedBytes);
-    writeFileSync(join(externalBuildDir, 'sibling.txt'), extSiblingBytes);
+    writeFileSync(extTemplateFile, extTemplateBytes);
+    writeFileSync(extDerivedFile, extDerivedBytes);
+    writeFileSync(extSiblingFile, extSiblingBytes);
+    chmodSync(extTemplateFile, 0o444);
+    chmodSync(extDerivedFile, 0o444);
+    chmodSync(extSiblingFile, 0o444);
+    chmodSync(extTemplateDir, 0o555);
+    chmodSync(extDerivedDir, 0o555);
+    chmodSync(externalBuildDir, 0o555);
     symlinkSync(externalBuildDir, join(linkedRepo, testBuildDir), 'dir');
 
     assert.throws(() => clearTestBuildRoots(linkedRepo), /symlinked \.test-build/);
@@ -3464,22 +3494,48 @@ test('test build helpers reject symlinked .test-build parent and detach symlinke
       'sibling.txt',
       'template',
     ]);
-    assert.deepEqual(readdirSync(join(externalBuildDir, 'template')), ['keep.txt']);
-    assert.deepEqual(readdirSync(join(externalBuildDir, 'derived-site')), ['keep.txt']);
-    assert.equal(
-      readFileSync(join(externalBuildDir, 'template/keep.txt'), 'utf8'),
-      extTemplateBytes,
-    );
-    assert.equal(
-      readFileSync(join(externalBuildDir, 'derived-site/keep.txt'), 'utf8'),
-      extDerivedBytes,
-    );
-    assert.equal(readFileSync(join(externalBuildDir, 'sibling.txt'), 'utf8'), extSiblingBytes);
+    assert.deepEqual(readdirSync(extTemplateDir), ['keep.txt']);
+    assert.deepEqual(readdirSync(extDerivedDir), ['keep.txt']);
+    assert.equal(readFileSync(extTemplateFile, 'utf8'), extTemplateBytes);
+    assert.equal(readFileSync(extDerivedFile, 'utf8'), extDerivedBytes);
+    assert.equal(readFileSync(extSiblingFile, 'utf8'), extSiblingBytes);
 
-    // 2. Symlinked `public/brand` parent directory in a synthetic checkout must be detached
-    // before derived brand fixtures are written so external shared assets remain untouched.
+    // 2. Non-directory `.test-build` must also fail closed.
+    const buildFileSentinel = 'not-a-directory\n';
+    writeFileSync(join(fileBuildRepo, testBuildDir), buildFileSentinel);
+    assert.throws(() => clearTestBuildRoots(fileBuildRepo), /non-directory \.test-build/);
+    assert.throws(() => writeTemplateSite(fileBuildRepo), /non-directory \.test-build/);
+    assert.equal(readFileSync(join(fileBuildRepo, testBuildDir), 'utf8'), buildFileSentinel);
+
+    // 3. Symlinked required top-level entry in `stagedEntries` must fail closed without
+    // dereferencing external content.
+    const extPublicSentinel = join(externalTopDir, 'shared.txt');
+    const extPublicBytes = 'external-top-level-sentinel\n';
+    writeFileSync(extPublicSentinel, extPublicBytes);
+    chmodSync(extPublicSentinel, 0o444);
+    chmodSync(externalTopDir, 0o555);
+    mkdirSync(join(topLevelLinkRepo, 'src'), { recursive: true });
+    mkdirSync(join(topLevelLinkRepo, 'scripts'), { recursive: true });
+    mkdirSync(join(topLevelLinkRepo, 'node_modules'), { recursive: true });
+    symlinkSync(externalTopDir, join(topLevelLinkRepo, 'public'), 'dir');
+    writeFileSync(join(topLevelLinkRepo, 'astro.config.mjs'), 'export default {};\n');
+    writeFileSync(join(topLevelLinkRepo, 'wrangler.jsonc'), '{"name":"synthetic-site"}\n');
+    writeFileSync(join(topLevelLinkRepo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
+
+    assert.throws(
+      () => writeTemplateSite(topLevelLinkRepo),
+      /Refusing to stage symlinked entry "public"/,
+    );
+    assert.equal(readFileSync(extPublicSentinel, 'utf8'), extPublicBytes);
+
+    // 4. Symlinked `public/brand` directory pointing to a read-only external sentinel must be
+    // skipped during staging (never copied as a symlink or dereferenced), while `writeDerivedSite`
+    // creates its own real `public/brand/` directory inside `.test-build/derived-site/`.
+    const extLogoFile = join(externalBrandDir, 'logo.svg');
     const extLogoBytes = '<svg>external-shared-brand-sentinel</svg>\n';
-    writeFileSync(join(externalBrandDir, 'logo.svg'), extLogoBytes);
+    writeFileSync(extLogoFile, extLogoBytes);
+    chmodSync(extLogoFile, 0o444);
+    chmodSync(externalBrandDir, 0o555);
     mkdirSync(join(brandRepo, 'src/content/fr'), { recursive: true });
     mkdirSync(join(brandRepo, 'public'), { recursive: true });
     mkdirSync(join(brandRepo, 'scripts'), { recursive: true });
@@ -3497,19 +3553,81 @@ test('test build helpers reject symlinked .test-build parent and detach symlinke
     writeFileSync(join(brandRepo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
     symlinkSync(externalBrandDir, join(brandRepo, 'public/brand'), 'dir');
 
+    const stagedTemplate = writeTemplateSite(brandRepo);
+    assert.ok(!existsSync(join(stagedTemplate, 'public/brand')));
+    assert.ok(!readdirSync(join(stagedTemplate, 'public')).includes('brand'));
+    assert.deepEqual(readdirSync(externalBrandDir), ['logo.svg']);
+    assert.equal(readFileSync(extLogoFile, 'utf8'), extLogoBytes);
+
     const stagedDerived = writeDerivedSite(brandRepo);
     assert.equal(lstatSync(join(stagedDerived, 'public/brand')).isSymbolicLink(), false);
+    assert.equal(lstatSync(join(stagedDerived, 'public/brand')).isDirectory(), true);
     assert.ok(
       readFileSync(join(stagedDerived, 'public/brand/logo.svg'), 'utf8').includes('Northwind'),
     );
     assert.ok(existsSync(join(stagedDerived, 'public/brand/favicon.svg')));
     assert.ok(existsSync(join(stagedDerived, 'public/brand/share.png')));
     assert.deepEqual(readdirSync(externalBrandDir), ['logo.svg']);
-    assert.equal(readFileSync(join(externalBrandDir, 'logo.svg'), 'utf8'), extLogoBytes);
+    assert.equal(readFileSync(extLogoFile, 'utf8'), extLogoBytes);
+
+    // 5. Write-protected unrelated sibling `.test-build/owner-notes/keep.txt` + invalid Astro
+    // config: `scripts/build-test.mjs` clears both stale test roots, preserves the write-protected
+    // sibling, and reaches Astro's config error instead of failing during cleanup.
+    const ownerNotesDir = join(protectedRepo, testBuildDir, 'owner-notes');
+    const ownerNotesFile = join(ownerNotesDir, 'keep.txt');
+    const ownerNotesBytes = 'write-protected-owner-sibling\n';
+    mkdirSync(join(protectedRepo, 'src'), { recursive: true });
+    mkdirSync(join(protectedRepo, 'public'), { recursive: true });
+    mkdirSync(join(protectedRepo, 'scripts'), { recursive: true });
+    symlinkSync(resolve('node_modules'), join(protectedRepo, 'node_modules'), 'dir');
+    writeFileSync(
+      join(protectedRepo, 'astro.config.mjs'),
+      "throw new Error('SYNTHETIC_INVALID_ASTRO_CONFIG');\n",
+    );
+    writeFileSync(join(protectedRepo, 'wrangler.jsonc'), '{"name":"synthetic-protected"}\n');
+    writeFileSync(join(protectedRepo, 'tsconfig.json'), '{"compilerOptions":{}}\n');
+    mkdirSync(join(protectedRepo, templateRoot, 'dist'), { recursive: true });
+    mkdirSync(join(protectedRepo, derivedRoot, 'dist'), { recursive: true });
+    writeFileSync(join(protectedRepo, templateRoot, 'dist/stale-template.txt'), 'stale\n');
+    writeFileSync(join(protectedRepo, derivedRoot, 'dist/stale-derived.txt'), 'stale\n');
+    mkdirSync(ownerNotesDir, { recursive: true });
+    writeFileSync(ownerNotesFile, ownerNotesBytes);
+    chmodSync(ownerNotesFile, 0o444);
+    chmodSync(ownerNotesDir, 0o555);
+
+    const buildRun = spawnSync(process.execPath, [resolve('scripts/build-test.mjs')], {
+      cwd: protectedRepo,
+      encoding: 'utf8',
+    });
+    assert.notEqual(buildRun.status, 0);
+    assert.match(
+      `${buildRun.stdout}\n${buildRun.stderr}`,
+      /SYNTHETIC_INVALID_ASTRO_CONFIG/,
+      'build-test should clear owned roots and reach Astro config evaluation',
+    );
+    assert.ok(!existsSync(join(protectedRepo, templateRoot, 'dist/stale-template.txt')));
+    assert.ok(!existsSync(join(protectedRepo, derivedRoot, 'dist/stale-derived.txt')));
+    assert.equal(readFileSync(ownerNotesFile, 'utf8'), ownerNotesBytes);
   } finally {
+    restoreWritable(externalBuildDir, [join(externalBuildDir, 'sibling.txt')]);
+    restoreWritable(join(externalBuildDir, 'template'), [
+      join(externalBuildDir, 'template/keep.txt'),
+    ]);
+    restoreWritable(join(externalBuildDir, 'derived-site'), [
+      join(externalBuildDir, 'derived-site/keep.txt'),
+    ]);
+    restoreWritable(externalTopDir, [join(externalTopDir, 'shared.txt')]);
+    restoreWritable(externalBrandDir, [join(externalBrandDir, 'logo.svg')]);
+    restoreWritable(join(protectedRepo, testBuildDir, 'owner-notes'), [
+      join(protectedRepo, testBuildDir, 'owner-notes/keep.txt'),
+    ]);
     rmSync(linkedRepo, { recursive: true, force: true });
     rmSync(externalBuildDir, { recursive: true, force: true });
+    rmSync(fileBuildRepo, { recursive: true, force: true });
+    rmSync(topLevelLinkRepo, { recursive: true, force: true });
+    rmSync(externalTopDir, { recursive: true, force: true });
     rmSync(brandRepo, { recursive: true, force: true });
     rmSync(externalBrandDir, { recursive: true, force: true });
+    rmSync(protectedRepo, { recursive: true, force: true });
   }
 });

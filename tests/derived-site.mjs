@@ -12,13 +12,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join, parse, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import ts from 'typescript';
 
@@ -47,45 +45,6 @@ const isPrivateEntry = (source) => {
   );
 };
 
-const detachSymlinkedParents = (root, filePath) => {
-  const relDir = relative(root, dirname(filePath));
-  if (!relDir || relDir === '.' || relDir.startsWith('..')) return;
-  let current = root;
-  for (const segment of relDir.split(sep)) {
-    current = join(current, segment);
-    let stat;
-    try {
-      stat = lstatSync(current);
-    } catch {
-      continue;
-    }
-    if (stat.isSymbolicLink()) {
-      let target = null;
-      try {
-        target = realpathSync(current);
-      } catch {
-        // Broken symlink; fall through to recreate as an empty owned directory.
-      }
-      rmSync(current, { force: true });
-      if (target && statSync(target).isDirectory())
-        cpSync(target, current, {
-          recursive: true,
-          filter: (source) => !isPrivateEntry(source),
-        });
-      else mkdirSync(current, { recursive: true });
-    }
-  }
-};
-
-const writeOwnedFile = (root, filePath, content) => {
-  // Detach any symlinked parent directories inside `root` and unlink the target path so
-  // fixture writes can never follow a copied symlink back to an owner's external tree.
-  detachSymlinkedParents(root, filePath);
-  mkdirSync(dirname(filePath), { recursive: true });
-  rmSync(filePath, { force: true });
-  writeFileSync(filePath, content);
-};
-
 const assertOwnedTestBuildDir = (repo) => {
   const buildDir = resolve(repo, testBuildDir);
   let stat;
@@ -97,6 +56,47 @@ const assertOwnedTestBuildDir = (repo) => {
   }
   if (stat.isSymbolicLink())
     throw new Error(`Refusing to clean or stage inside symlinked ${testBuildDir}: ${buildDir}`);
+  if (!stat.isDirectory())
+    throw new Error(`Refusing to clean or stage inside non-directory ${testBuildDir}: ${buildDir}`);
+};
+
+const assertNoSymlinkSegments = (repo, root, filePath) => {
+  assertOwnedTestBuildDir(repo);
+  const buildDir = resolve(repo, testBuildDir);
+  const resolvedRoot = resolve(root);
+  const resolvedTarget = resolve(filePath);
+  const relRoot = relative(buildDir, resolvedRoot);
+  if (!relRoot || relRoot === '.' || relRoot.startsWith('..') || isAbsolute(relRoot))
+    throw new Error(`Refusing to write outside ${testBuildDir}: ${resolvedRoot}`);
+  const relTarget = relative(resolvedRoot, resolvedTarget);
+  if (!relTarget || relTarget === '.' || relTarget.startsWith('..') || isAbsolute(relTarget))
+    throw new Error(`Refusing to write outside staged root ${resolvedRoot}: ${resolvedTarget}`);
+
+  const segments = relative(buildDir, resolvedTarget).split(sep);
+  let current = buildDir;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = join(current, segments[i]);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') break;
+      throw error;
+    }
+    if (stat.isSymbolicLink())
+      throw new Error(`Refusing to write through symlinked path segment: ${current}`);
+    if (i < segments.length - 1 && !stat.isDirectory())
+      throw new Error(`Refusing to write through non-directory path segment: ${current}`);
+  }
+};
+
+const writeOwnedFile = (repo, root, filePath, content) => {
+  // Verify every path segment from `.test-build` through `root` down to the target file
+  // is not a symlink so fixture writes can never traverse or mutate an external tree.
+  assertNoSymlinkSegments(repo, root, filePath);
+  mkdirSync(dirname(filePath), { recursive: true });
+  rmSync(filePath, { force: true });
+  writeFileSync(filePath, content);
 };
 
 // Clears only the two test output roots owned by `npm run build:test` without removing
@@ -112,12 +112,20 @@ function stageSite(repo, targetRoot, { filter } = {}) {
   const root = resolve(repo, targetRoot);
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
-  for (const name of stagedEntries)
-    cpSync(resolve(repo, name), join(root, name), {
+  for (const name of stagedEntries) {
+    const sourceEntry = resolve(repo, name);
+    if (lstatSync(sourceEntry).isSymbolicLink())
+      throw new Error(`Refusing to stage symlinked entry "${name}": ${sourceEntry}`);
+    cpSync(sourceEntry, join(root, name), {
       recursive: true,
-      filter: (source) => !isPrivateEntry(source) && (!filter || filter(name, source)),
+      filter: (source) =>
+        !isPrivateEntry(source) &&
+        !lstatSync(source).isSymbolicLink() &&
+        (!filter || filter(name, source)),
     });
+  }
   writeOwnedFile(
+    repo,
     root,
     join(root, 'package.json'),
     JSON.stringify({ type: 'module', private: true }),
@@ -311,7 +319,7 @@ export const replaceExportedArrayInitializer = (filePath, text, name, replacemen
 };
 // When the derived copy drops the locale that `src/site.ts` imports for `Messages` (for example,
 // an `es, en` bilingual site keeping the default `en` type import), point the copy at a kept locale.
-const rewriteRemovedLocaleImports = (root, filePath, removedLocale, fallbackLocale) => {
+const rewriteRemovedLocaleImports = (repo, root, filePath, removedLocale, fallbackLocale) => {
   if (!existsSync(filePath)) return;
   const text = readFileSync(filePath, 'utf8');
   const sourceFile = ts.createSourceFile(
@@ -337,7 +345,7 @@ const rewriteRemovedLocaleImports = (root, filePath, removedLocale, fallbackLoca
       edits.push({ start, end, text: `${quote}${replacementSpecifier}${quote}` });
     }
   }
-  if (edits.length > 0) writeOwnedFile(root, filePath, applyEdits(text, edits));
+  if (edits.length > 0) writeOwnedFile(repo, root, filePath, applyEdits(text, edits));
 };
 const normalizePagePath = (path) => (path.length > 1 ? path.replace(/\/+$/, '') : path);
 const pickMenuKey = (existingKeys, preferred) => {
@@ -503,23 +511,29 @@ export function writeDerivedSite(repo = '.') {
       (name !== 'public' ||
         !templateBrandFiles.some((file) => source === resolve(repo, 'public', file))),
   });
-  writeOwnedFile(root, join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
+  writeOwnedFile(repo, root, join(root, 'src/site-routes.ts'), applyEdits(registry, edits));
   if (removedLocale)
-    rewriteRemovedLocaleImports(root, join(root, 'src/site.ts'), removedLocale, keptLocales[0]);
+    rewriteRemovedLocaleImports(
+      repo,
+      root,
+      join(root, 'src/site.ts'),
+      removedLocale,
+      keptLocales[0],
+    );
   for (const locale of keptLocales) {
     const file = join(root, `src/content/${locale}/${fixturePage.key}.ts`);
     if (!existsSync(file))
-      writeOwnedFile(root, file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
+      writeOwnedFile(repo, root, file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
   }
   const identity = createIdentity(keptLocales);
-  writeOwnedFile(root, join(root, 'src/site-data.json'), JSON.stringify(identity, null, 2));
+  writeOwnedFile(repo, root, join(root, 'src/site-data.json'), JSON.stringify(identity, null, 2));
   for (const [path, bytes] of [
     [identity.brandAssets.logo.horizontal, logo],
     [identity.brandAssets.favicon, favicon],
     [identity.brandAssets.ogImage, minimalPng],
   ]) {
     const file = join(root, 'public', path);
-    writeOwnedFile(root, file, bytes);
+    writeOwnedFile(repo, root, file, bytes);
   }
   for (const locale of keptLocales) {
     const file = join(root, `src/content/${locale}/messages.json`);
@@ -533,10 +547,11 @@ export function writeDerivedSite(repo = '.') {
         ? messages.navigation.menus
         : {};
     messages.navigation.menus = { ...existingMenus, [fixtureMenu.key]: menuLabels };
-    writeOwnedFile(root, file, JSON.stringify(messages, null, 2));
+    writeOwnedFile(repo, root, file, JSON.stringify(messages, null, 2));
     if (locale in copy) {
       for (const [page, title] of Object.entries(copy[locale].pages))
         writeOwnedFile(
+          repo,
           root,
           join(root, `src/content/${locale}/${page}.ts`),
           `export default ${JSON.stringify(
