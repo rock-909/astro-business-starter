@@ -8,6 +8,7 @@ import type { Messages } from '../site';
 type Copy = Messages['inquiry']['form'];
 type FieldName = 'fullName' | 'email' | 'message';
 type VerificationState = 'loading' | 'pending' | 'ready' | 'expired' | 'unavailable';
+type StatusOwner = 'none' | 'field-summary' | 'rate-limit' | 'other';
 const fieldNames: readonly FieldName[] = ['fullName', 'email', 'message'];
 const messageWarningThreshold = 1800;
 function isFieldName(name: string): name is FieldName {
@@ -52,9 +53,8 @@ let readyTimer: ReturnType<typeof setTimeout> | undefined;
 let activeScript: HTMLScriptElement | undefined;
 let pending = false;
 let cooldownActive = false;
-let announceRateLimitReady = false;
 let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
-let showingFieldSummary = false;
+let statusOwner: StatusOwner = 'none';
 let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
 const rejectedValues: Partial<Record<FieldName, string>> = {};
 const untouchedRestored: Partial<Record<FieldName, string>> = {};
@@ -107,11 +107,6 @@ function retireDraftNotice() {
 function canSubmitNow(): boolean {
   return !pending && !cooldownActive && Boolean(token);
 }
-function announceRateLimitReadyIfReady() {
-  if (!announceRateLimitReady || !canSubmitNow()) return;
-  announceRateLimitReady = false;
-  inform(copy.errors.rateLimitReady);
-}
 function syncButton() {
   submit.disabled = !canSubmitNow();
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
@@ -132,24 +127,28 @@ function updateMessageCounter() {
   else if (count >= messageWarningThreshold) messageCounter.dataset.tone = 'warning';
   else delete messageCounter.dataset.tone;
 }
-function report(text: string, state: 'error' | 'warning' | 'success') {
+function report(
+  text: string,
+  state: 'error' | 'warning' | 'success',
+  owner: Exclude<StatusOwner, 'none'> = 'other',
+) {
   const prefix = document.createElement('strong');
   prefix.textContent = copy.statusPrefix[state];
   status.replaceChildren(prefix, ` ${text}`);
   status.dataset.state = state;
-  showingFieldSummary = state === 'error' && text === copy.errors.fieldSummary;
+  statusOwner = owner;
 }
 // The status box takes the reference site's four tones; the text prefix carries the
 // outcome for success, warning and error without relying on colour.
-function inform(text: string) {
+function inform(text: string, owner: Exclude<StatusOwner, 'none'> = 'other') {
   status.textContent = text;
   status.dataset.state = 'info';
-  showingFieldSummary = false;
+  statusOwner = owner;
 }
 function clearStatus() {
   status.replaceChildren();
   delete status.dataset.state;
-  showingFieldSummary = false;
+  statusOwner = 'none';
 }
 // Failures read in the error colour, an expired check as a warning, progress stays grey.
 function verificationNote(text: string, tone?: 'error' | 'warning') {
@@ -366,7 +365,8 @@ discardDraftButton?.addEventListener('click', () => {
     if (!firstCleared) firstCleared = control;
   }
   updateMessageCounter();
-  if (showingFieldSummary && !form.querySelector('[aria-invalid="true"]')) clearStatus();
+  if (statusOwner === 'field-summary' && !form.querySelector('[aria-invalid="true"]'))
+    clearStatus();
   setDraftNoticeVisible(false);
   (firstCleared ?? fieldControl('fullName')).focus();
 });
@@ -405,7 +405,7 @@ form.addEventListener('input', (event) => {
   }
   if (
     applyFieldValidation(target.name as FieldName) &&
-    showingFieldSummary &&
+    statusOwner === 'field-summary' &&
     !form.querySelector('[aria-invalid="true"]')
   ) {
     clearStatus();
@@ -482,7 +482,6 @@ function renderWidget(currentAttempt: number, handoffFocus = false) {
         );
         verificationNote('');
         syncButton();
-        announceRateLimitReadyIfReady();
         if (hadFocus) focusVerificationRecoveryTarget();
       },
       'before-interactive-callback': () => {
@@ -634,14 +633,12 @@ if (!siteKey) {
 function startCooldown() {
   if (cooldownTimer !== undefined) clearTimeout(cooldownTimer);
   cooldownActive = true;
-  announceRateLimitReady = false;
   cooldownTimer = setTimeout(() => {
     cooldownTimer = undefined;
     cooldownActive = false;
     if (!pending) {
-      announceRateLimitReady = true;
+      if (statusOwner === 'rate-limit') clearStatus();
       syncButton();
-      announceRateLimitReadyIfReady();
     }
   }, RATE_LIMIT_COOLDOWN_MS);
 }
@@ -659,7 +656,7 @@ form.addEventListener('submit', async (event) => {
     if (!applyFieldValidation(name)) invalid = true;
   }
   if (invalid) {
-    report(copy.errors.fieldSummary, 'error');
+    report(copy.errors.fieldSummary, 'error', 'field-summary');
     form.querySelector<HTMLElement>('[aria-invalid=true]')?.focus();
     return;
   }
@@ -669,7 +666,6 @@ form.addEventListener('submit', async (event) => {
   }
   clearRejectedValues();
   pending = true;
-  announceRateLimitReady = false;
   // Announce the wait and keep focus off <body> while the button and fields are disabled.
   inform(copy.submitting);
   if (form.contains(document.activeElement)) status.focus();
@@ -698,7 +694,7 @@ form.addEventListener('submit', async (event) => {
             fieldError(name, copy.errors[name].invalid);
           }
         }
-        report(copy.errors.fieldSummary, 'error');
+        report(copy.errors.fieldSummary, 'error', 'field-summary');
       } else if (result.error.message.startsWith('{')) {
         let recognized = false;
         try {
@@ -717,7 +713,7 @@ form.addEventListener('submit', async (event) => {
                 fieldError(name, copy.errors[name].invalid);
               }
             }
-            report(copy.errors.fieldSummary, 'error');
+            report(copy.errors.fieldSummary, 'error', 'field-summary');
             recognized = true;
           }
         } catch {
@@ -726,7 +722,7 @@ form.addEventListener('submit', async (event) => {
         if (!recognized) report(copy.unknown, 'warning');
       } else if (result.error.message === 'RATE_LIMIT_EXCEEDED') {
         startCooldown();
-        report(copy.errors.rateLimitSummary, 'error');
+        report(copy.errors.rateLimitSummary, 'error', 'rate-limit');
       } else if (result.error.message === 'TURNSTILE_UNAVAILABLE')
         report(
           copy.errors.verificationUnavailable ?? copy.submitHelper.verificationUnavailable,
@@ -735,7 +731,7 @@ form.addEventListener('submit', async (event) => {
       else if (result.error.message.startsWith('TURNSTILE_'))
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')
-        report(copy.errors.fieldSummary, 'error');
+        report(copy.errors.fieldSummary, 'error', 'field-summary');
       else report(copy.unknown, 'warning');
     } else if (
       result.data?.success === true &&

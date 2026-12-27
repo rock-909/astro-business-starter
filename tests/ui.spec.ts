@@ -4255,11 +4255,10 @@ test('rate-limit cooldown blocks repeat submit until elapsed and still needs fre
   const state = await (await request.get(controlURL)).json();
   expect(state.calls).toHaveLength(1);
   await page.clock.fastForward(60001);
-  await expect(status).toHaveAttribute('data-state', 'info');
-  await expect(status).toHaveText(f.errors.rateLimitReady);
-  await expect(status.locator('strong')).toHaveCount(0);
-  expect(await calloutColors(page)).toEqual(await toneColors(page, 'info'));
+  await expect(status).toHaveText('');
+  await expect(status).not.toHaveAttribute('data-state', /.+/);
   await expect(submit).toBeEnabled();
+  await expect(page.locator('[data-submit-helper]')).toBeHidden();
   await request.post(controlURL, { data: { rateCount: 1 } });
   await submit.click();
   await expect(status).toHaveAttribute('data-state', 'success');
@@ -4437,45 +4436,13 @@ test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status witho
   );
 });
 
-test('429 cooldown uses authoritative timer immune to backward/forward wall-clock skew and announces ready only when submit can send', async ({
+test('429 cooldown uses authoritative timer immune to backward/forward wall-clock skew and retires cooldown status safely', async ({
   page,
   request,
   controlURL,
   site,
 }) => {
   await page.clock.install();
-
-  const installReadyCounter = async (readyText: string) => {
-    await page.evaluate((expectedReady) => {
-      const statusEl = document.querySelector('[data-form-status]')!;
-      const win = window as unknown as {
-        __readyAnnouncements?: number;
-        __readyObserver?: MutationObserver;
-      };
-      win.__readyObserver?.disconnect();
-      win.__readyAnnouncements = 0;
-      const observer = new MutationObserver(() => {
-        if (
-          statusEl.getAttribute('data-state') === 'info' &&
-          statusEl.textContent === expectedReady
-        ) {
-          win.__readyAnnouncements = (win.__readyAnnouncements ?? 0) + 1;
-        }
-      });
-      observer.observe(statusEl, {
-        childList: true,
-        characterData: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['data-state'],
-      });
-      win.__readyObserver = observer;
-    }, readyText);
-  };
-  const readyCount = () =>
-    page.evaluate(
-      () => (window as unknown as { __readyAnnouncements?: number }).__readyAnnouncements ?? 0,
-    );
 
   for (const locale of site.locales) {
     const f = form(site, locale);
@@ -4485,7 +4452,7 @@ test('429 cooldown uses authoritative timer immune to backward/forward wall-cloc
     const retryButton = page.locator('[data-turnstile-retry]');
 
     // 1. Token arrives BEFORE cooldown expiry + backward wall-clock jump (-30s):
-    // unlocks at 60s, announces rateLimitReady once, no duplicate on later token/input, no auto-send.
+    // unlocks at 60s, retires stale cooldown status without false ready claim, no auto-send.
     await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
     await page.goto(contactPath(site, locale));
     await dismissConsent(page, site);
@@ -4496,46 +4463,42 @@ test('429 cooldown uses authoritative timer immune to backward/forward wall-cloc
     await expect(status).toContainText(f.errors.rateLimitSummary);
     await expect(submit).toBeDisabled();
     await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
-    await installReadyCounter(f.errors.rateLimitReady);
 
     const t0 = await page.evaluate(() => Date.now());
     await page.clock.setSystemTime(t0 - 30_000);
     await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
     await expect(submit).toBeDisabled();
     await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
-    expect(await readyCount()).toBe(0);
 
     await page.clock.fastForward(60_000);
-    await expect(status).toHaveAttribute('data-state', 'info');
-    await expect(status).toHaveText(f.errors.rateLimitReady);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state', /.+/);
     await expect(submit).toBeEnabled();
     await expect(submitHelper).toBeHidden();
-    expect(await readyCount()).toBe(1);
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
-    // Subsequent token refresh or input edit must not emit a duplicate ready announcement or auto-send.
+    // Subsequent token refresh or input edit must keep status clean and never auto-send.
     await page.evaluate(() =>
       (
         window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
       ).__turnstileOptions.callback('refreshed-before-submit'),
     );
     await page.getByLabel(f.fullName, { exact: true }).fill('Skew Back Buyer Edited');
-    expect(await readyCount()).toBe(1);
+    await expect(status).toHaveText('');
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
     await request.post(controlURL, { data: { rateCount: 1 } });
     await submit.click();
     await expect(status).toHaveAttribute('data-state', 'success');
     await expect(status).toContainText('INQ-');
-    expect(await readyCount()).toBe(1);
     const deliveredAfterBackSkew = (await (await request.get(controlURL)).json()).calls.filter(
       (call: { url: string }) => /api\.(resend|airtable)\.com/.test(call.url),
     );
     expect(deliveredAfterBackSkew).toHaveLength(2);
 
     // 2. Token arrives AFTER cooldown expiry + no-token control:
-    // at 60s expiry with no token, submit stays disabled, status does NOT announce rateLimitReady,
-    // truthful helper is shown; once fresh token arrives, announces rateLimitReady once and enables submit.
+    // at 60s expiry with no token, stale cooldown status is cleared, submit stays disabled with
+    // truthful helper; once fresh token arrives, submit enables with no stale ready claim.
     await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
     await page.goto(contactPath(site, locale));
     await dismissConsent(page, site);
@@ -4546,7 +4509,6 @@ test('429 cooldown uses authoritative timer immune to backward/forward wall-cloc
     await expect(status).toContainText(f.errors.rateLimitSummary);
     await expect(submit).toBeDisabled();
     await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
-    await installReadyCounter(f.errors.rateLimitReady);
     await page.evaluate(() =>
       (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
         'before-interactive-callback'
@@ -4555,49 +4517,33 @@ test('429 cooldown uses authoritative timer immune to backward/forward wall-cloc
 
     await page.clock.fastForward(60_000);
     await expect(submit).toBeDisabled();
-    await expect(status).toHaveAttribute('data-state', 'error');
-    await expect(status).not.toHaveText(f.errors.rateLimitReady);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state', /.+/);
     await expect(submitHelper).toHaveText(f.submitHelper.verificationRequired);
-    expect(await readyCount()).toBe(0);
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
-    // Remaining without a token never falsely announces rateLimitReady or enables submit.
+    // Remaining without a token never falsely claims ready or enables submit.
     await page.clock.fastForward(10_000);
     await expect(submit).toBeDisabled();
-    await expect(status).toHaveAttribute('data-state', 'error');
-    await expect(status).not.toHaveText(f.errors.rateLimitReady);
+    await expect(status).toHaveText('');
     await expect(submitHelper).toHaveText(f.submitHelper.verificationRequired);
-    expect(await readyCount()).toBe(0);
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
-    // Fresh token arrives after cooldown expiry: enables submit and announces rateLimitReady once.
+    // Fresh token arrives after cooldown expiry: enables submit cleanly.
     await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
     await expect(submit).toBeEnabled();
     await expect(submitHelper).toBeHidden();
-    await expect(status).toHaveAttribute('data-state', 'info');
-    await expect(status).toHaveText(f.errors.rateLimitReady);
-    expect(await readyCount()).toBe(1);
-    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
-
-    // Subsequent token refresh or input edit must not duplicate the ready announcement.
-    await page.evaluate(() =>
-      (
-        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
-      ).__turnstileOptions.callback('refreshed-after-expiry'),
-    );
-    await page.getByLabel(f.fullName, { exact: true }).fill('Late Token Buyer Edited');
-    expect(await readyCount()).toBe(1);
+    await expect(status).toHaveText('');
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
     await request.post(controlURL, { data: { rateCount: 1 } });
     await submit.click();
     await expect(status).toHaveAttribute('data-state', 'success');
     await expect(status).toContainText('INQ-');
-    expect(await readyCount()).toBe(1);
 
     // 3. Forward wall-clock jump (+120s), 1ms-short deadline skew, and widget failure during cooldown:
-    // at 60s expiry while widget failed, submit stays disabled, status does NOT announce rateLimitReady,
-    // retry button stays visible and truthful helper is shown; after recovery + fresh token, announces once.
+    // at 60s expiry while widget failed, stale cooldown status is cleared, submit stays disabled with
+    // visible retry button and truthful helper; after recovery + fresh token, submit enables cleanly.
     await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
     await page.goto(contactPath(site, locale));
     await dismissConsent(page, site);
@@ -4607,7 +4553,6 @@ test('429 cooldown uses authoritative timer immune to backward/forward wall-cloc
     await expect(status).toHaveAttribute('data-state', 'error');
     await expect(submit).toBeDisabled();
     await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
-    await installReadyCounter(f.errors.rateLimitReady);
 
     const t1 = await page.evaluate(() => Date.now());
     await page.clock.setSystemTime(t1 + 120_000);
@@ -4615,7 +4560,6 @@ test('429 cooldown uses authoritative timer immune to backward/forward wall-cloc
     await expect(submit).toBeDisabled();
     await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
     await page.locator('[data-inquiry-form]').dispatchEvent('submit');
-    expect(await readyCount()).toBe(0);
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
     // Widget failure during cooldown keeps submit disabled after cooldown expires without false ready notice.
@@ -4628,47 +4572,185 @@ test('429 cooldown uses authoritative timer immune to backward/forward wall-cloc
     await page.clock.fastForward(30_000);
     await expect(submit).toBeDisabled();
     await expect(submitHelper).toHaveText(f.submitHelper.cooldown);
-    expect(await readyCount()).toBe(0);
 
     await page.clock.setSystemTime(t1 + 29_999);
     await page.clock.fastForward(30_000);
     await expect(submit).toBeDisabled();
-    await expect(status).toHaveAttribute('data-state', 'error');
-    await expect(status).not.toHaveText(f.errors.rateLimitReady);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state', /.+/);
     await expect(submitHelper).toHaveText(f.submitHelper.verificationUnavailable);
     await expect(retryButton).toBeVisible();
-    expect(await readyCount()).toBe(0);
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
-    // Recovery via visible retry control + fresh token announces rateLimitReady once and enables submit.
+    // Recovery via visible retry control + fresh token enables submit cleanly.
     await retryButton.click();
     await expect(retryButton).toBeHidden();
     await expect(submit).toBeEnabled();
     await expect(submitHelper).toBeHidden();
-    await expect(status).toHaveAttribute('data-state', 'info');
-    await expect(status).toHaveText(f.errors.rateLimitReady);
-    expect(await readyCount()).toBe(1);
-    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
-
-    // Subsequent token refresh or input edit must not emit a duplicate ready announcement.
-    await page.evaluate(() =>
-      (
-        window as unknown as { __turnstileOptions: { callback: (token: string) => void } }
-      ).__turnstileOptions.callback('fresh-after-recovery'),
-    );
-    await page.getByLabel(f.fullName, { exact: true }).fill('Skew Forward Buyer Edited');
-    expect(await readyCount()).toBe(1);
+    await expect(status).toHaveText('');
     expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
 
     await request.post(controlURL, { data: { rateCount: 1 } });
     await submit.click();
     await expect(status).toHaveAttribute('data-state', 'success');
     await expect(status).toContainText('INQ-');
-    expect(await readyCount()).toBe(1);
     const deliveredAfterForwardSkew = (await (await request.get(controlURL)).json()).calls.filter(
       (call: { url: string }) => /api\.(resend|airtable)\.com/.test(call.url),
     );
     expect(deliveredAfterForwardSkew).toHaveLength(2);
+  }
+});
+
+test('429 cooldown end does not leave stale ready status when token expires again', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  await page.clock.install();
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const submitHelper = page.locator('[data-submit-helper]');
+    const status = page.locator('[data-form-status]');
+
+    await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    await page.getByLabel(f.fullName, { exact: true }).fill('Late Expiry Buyer');
+    await page.getByLabel(f.email, { exact: true }).fill('late-expiry@example.test');
+    await submit.click();
+    await expect(status).toHaveAttribute('data-state', 'error');
+    await expect(status).toContainText(f.errors.rateLimitSummary);
+
+    await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+    await page.clock.fastForward(60_000);
+    await expect(submit).toBeEnabled();
+    await expect(status).not.toContainText(f.errors.rateLimitReady);
+
+    // Token expires again after cooldown ended: submit disables with truthful helper and no stale ready claim.
+    await page.evaluate(() =>
+      (window as unknown as { __turnstileOptions: Record<string, () => void> }).__turnstileOptions[
+        'expired-callback'
+      ]!(),
+    );
+    await expect(submit).toBeDisabled();
+    await expect(submitHelper).toHaveText(f.submitHelper.verificationExpired);
+    await expect(status).not.toContainText(f.errors.rateLimitReady);
+    await expect(status).toHaveText('');
+    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+  }
+});
+
+test('429 cooldown end does not claim ready to send when a required field was emptied while waiting', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  await page.clock.install();
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const status = page.locator('[data-form-status]');
+    const fullName = page.getByLabel(f.fullName, { exact: true });
+
+    await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    await fullName.fill('Emptied Field Buyer');
+    await page.getByLabel(f.email, { exact: true }).fill('emptied-field@example.test');
+    await submit.click();
+    await expect(status).toHaveAttribute('data-state', 'error');
+    await expect(status).toContainText(f.errors.rateLimitSummary);
+
+    // Buyer empties a required field while waiting during cooldown and obtains a fresh token.
+    await fullName.fill('');
+    await fullName.blur();
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+
+    await page.clock.fastForward(60_000);
+    await expect(status).not.toContainText(f.errors.rateLimitReady);
+    await expect(status).toHaveText('');
+    await expect(status).not.toHaveAttribute('data-state', /.+/);
+    await expect(fullName).toHaveAttribute('aria-invalid', 'true');
+    expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+  }
+});
+
+test('429 cooldown end preserves a newer status message triggered during cooldown', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  test.skip(!secondLocale(site), 'single-language site');
+  await page.clock.install();
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const next = site.locales.find((language): boolean => language !== locale);
+    if (!next) throw new Error(`Expected an alternate locale for ${locale}`);
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const status = page.locator('[data-form-status]');
+
+    await request.post(controlURL, { data: { reset: true, rateCount: 11, rateTtl: 60000 } });
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+    await page.getByLabel(f.fullName, { exact: true }).fill('Draft Warning Buyer');
+    await page.getByLabel(f.email, { exact: true }).fill('draft-warning@example.test');
+    await submit.click();
+    await expect(status).toHaveAttribute('data-state', 'error');
+    await expect(status).toContainText(f.errors.rateLimitSummary);
+
+    // Trigger a newer status message (unsaved-draft warning on attempted language switch) during cooldown.
+    await page.evaluate(() => {
+      const win = window as unknown as {
+        __origSetItem?: typeof Storage.prototype.setItem;
+      };
+      win.__origSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key: string, value: string) {
+        if (this === sessionStorage) throw new DOMException('Storage disabled', 'SecurityError');
+        return win.__origSetItem!.call(this, key, value);
+      };
+    });
+    try {
+      await switchLanguage(page, site, next);
+      await expect(page).toHaveURL(contactPath(site, locale));
+      await expect(status).toHaveAttribute('data-state', 'error');
+      await expect(status).toHaveText(`${f.statusPrefix.error} ${f.localeStorageUnavailable}`);
+
+      // Keep token absent until after cooldown ends so both cooldown expiry and deferred token arrival are checked.
+      await page.evaluate(() =>
+        (window as unknown as { __turnstileOptions: Record<string, () => void> })
+          .__turnstileOptions['before-interactive-callback']!(),
+      );
+
+      await page.clock.fastForward(60_000);
+      await expect(status).toHaveAttribute('data-state', 'error');
+      await expect(status).toHaveText(`${f.statusPrefix.error} ${f.localeStorageUnavailable}`);
+      await expect(submit).toBeDisabled();
+
+      // Fresh token arrives after cooldown ended: still must not overwrite or clear the newer status.
+      await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+      await expect(submit).toBeEnabled();
+      await expect(status).toHaveAttribute('data-state', 'error');
+      await expect(status).toHaveText(`${f.statusPrefix.error} ${f.localeStorageUnavailable}`);
+      expect((await (await request.get(controlURL)).json()).calls).toHaveLength(1);
+    } finally {
+      await page.evaluate(() => {
+        const win = window as unknown as {
+          __origSetItem?: typeof Storage.prototype.setItem;
+        };
+        if (win.__origSetItem) {
+          Storage.prototype.setItem = win.__origSetItem;
+          delete win.__origSetItem;
+        }
+      });
+    }
   }
 });
 
