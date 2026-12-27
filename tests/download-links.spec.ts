@@ -163,15 +163,20 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
   site,
 }) => {
   const origin = 'http://localhost:4321';
+  const encPath = (p: string) => new URL(p, origin).pathname;
   const homePage = site.pages.find((p) => p.key === 'home')!;
   const homePath = site.pathFor(site.locales[0], 'home');
+  const homeEncoded = encPath(homePath);
   const contactPath = site.pathFor(site.locales[0], 'contact');
+  const contactEncoded = encPath(contactPath);
+  const contactSlashPath = `${contactPath.replace(/\/+$/, '')}/`;
+  const contactSlashEncoded = encPath(contactSlashPath);
   const otherLocale = site.locales.find((l) => l !== site.locales[0]);
   const guidesRawPath = '/downloads/guías';
   const guidesSlashPath = '/downloads/gu/ías';
   const guidesPath = otherLocale ? `/${otherLocale}${guidesRawPath}` : guidesRawPath;
-  const guidesEncoded = new URL(guidesPath, origin).pathname;
-  const guidesSlashEncoded = new URL(guidesSlashPath, origin).pathname;
+  const guidesEncoded = encPath(guidesPath);
+  const guidesSlashEncoded = encPath(guidesSlashPath);
   const guideVariants = [
     guidesRawPath,
     '/downloads/gu%C3%ADas',
@@ -200,10 +205,10 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
     [guidesEncoded]: html200,
     '/downloads/gu%2F%C3%ADas': html200,
     '/downloads/guide.html': html200,
-    [contactPath]: html200,
-    [`${contactPath}/`]: r(301, { location: contactPath }),
+    [contactEncoded]: html200,
+    [contactSlashEncoded]: r(301, { location: contactEncoded }),
     '/downloads/ext.pdf': r(302, { location: 'https://example.invalid/b.pdf' }),
-    '/downloads/old.pdf': r(302, { location: contactPath }),
+    '/downloads/old.pdf': r(302, { location: contactEncoded }),
     '/downloads/204.pdf': r(204),
     '/downloads/r204.pdf': r(302, { location: '/downloads/204.pdf' }),
     '/downloads/205.pdf': r(205),
@@ -232,8 +237,8 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
     `${p}: broken local download link "${href}" (${why})`;
 
   pages = {
-    [normPath(homePath)]: main(
-      `<a href="/downloads/a%20手册.pdf?v=1#p=2">U</a><a href="/downloads/moved.pdf">308</a>${guideVariants.map((h) => `<a href="${h}">R</a>`).join('')}<a href="${guidesPath}" download>RD</a><a href="/downloads/guide.html">H</a><a href="${contactPath}/" download>DL</a><a href="/downloads/ext.pdf">E302</a><a href="/downloads/hd.zip">405</a><a href="/docs/v2.0">Dot</a><a href="${contactPath}">O</a><a href="#s">H</a><a href="https://example.invalid/a.pdf">E</a><a href="//cdn.example.invalid/a.pdf">P</a><a href="mailto:a@example.invalid">M</a><a href="tel:+1234">T</a>`,
+    [normPath(homeEncoded)]: main(
+      `<a href="/downloads/a%20手册.pdf?v=1#p=2">U</a><a href="/downloads/moved.pdf">308</a>${guideVariants.map((h) => `<a href="${h}">R</a>`).join('')}<a href="${guidesPath}" download>RD</a><a href="/downloads/guide.html">H</a><a href="${contactSlashPath}" download>DL</a><a href="/downloads/ext.pdf">E302</a><a href="/downloads/hd.zip">405</a><a href="/docs/v2.0">Dot</a><a href="${contactPath}">O</a><a href="#s">H</a><a href="https://example.invalid/a.pdf">E</a><a href="//cdn.example.invalid/a.pdf">P</a><a href="mailto:a@example.invalid">M</a><a href="tel:+1234">T</a>`,
     ),
     [normPath(guidesEncoded)]: main('<p>Zero downloads</p>'),
     [normPath(guidesSlashEncoded)]: main('<p>Zero downloads</p>'),
@@ -246,14 +251,14 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
     'HEAD:/downloads/a.bin:',
     `HEAD:${guidesEncoded}:`,
     'HEAD:/downloads/guide.html:',
-    `HEAD:${contactPath}/:`,
-    `HEAD:${contactPath}:`,
+    `HEAD:${contactSlashEncoded}:`,
+    `HEAD:${contactEncoded}:`,
     'HEAD:/downloads/ext.pdf:',
     'HEAD:/downloads/hd.zip:',
     'GET:/downloads/hd.zip:bytes=0-0',
   ]);
 
-  pages[normPath(homePath)] = main(
+  pages[normPath(homeEncoded)] = main(
     '<a href="/downloads/missing.pdf">404</a><a href="/downloads/gu%2fías">SL</a><a href="/downloads/gu%2Fías">SU</a><a href="/downloads/old.pdf">302H</a><a href="/downloads/204.pdf">204</a><a href="/downloads/r204.pdf">r204</a><a href="/downloads/205.pdf">205</a>',
   );
   expect(await collectBrokenLocalDownloads(page, baseSite, origin, stubFetch)).toEqual([
@@ -263,7 +268,7 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
     err(
       homePath,
       '/downloads/old.pdf',
-      `unexpected text/html response via redirect to ${contactPath}`,
+      `unexpected text/html response via redirect to ${contactEncoded}`,
     ),
     err(homePath, '/downloads/204.pdf', 'status 204'),
     err(homePath, '/downloads/r204.pdf', 'status 204 via redirect to /downloads/204.pdf'),
@@ -272,9 +277,10 @@ test('download link check passes valid controls and flags broken, 204/205, HTML-
 
   if (otherLocale) {
     const localizedHome = site.pathFor(otherLocale, 'home');
+    const localizedHomeEncoded = encPath(localizedHome);
     pages = {
-      [normPath(homePath)]: main(`<a href="${contactPath}">Ok</a>`),
-      [normPath(localizedHome)]: main('<a href="/downloads/loc-missing.pdf">404</a>'),
+      [normPath(homeEncoded)]: main(`<a href="${contactPath}">Ok</a>`),
+      [normPath(localizedHomeEncoded)]: main('<a href="/downloads/loc-missing.pdf">404</a>'),
     };
     const localizedSite: SiteLike = {
       ...site,
