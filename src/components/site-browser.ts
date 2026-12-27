@@ -193,10 +193,14 @@ function syncBannerSpace() {
     sticky ? `${banner.offsetHeight + 24}px` : '0px',
   );
 }
+const bannerFlowQueries = [
+  '(max-height: 480px)',
+  '(max-width: 359.98px) and (max-height: 600px)',
+].map((query) => window.matchMedia(query));
+syncBannerSpace();
 new ResizeObserver(syncBannerSpace).observe(banner);
-for (const query of ['(max-height: 480px)', '(max-width: 359.98px) and (max-height: 600px)']) {
-  window.matchMedia(query).addEventListener('change', syncBannerSpace);
-}
+for (const query of bannerFlowQueries) query.addEventListener('change', syncBannerSpace);
+window.addEventListener('resize', syncBannerSpace);
 
 const themeSwitcher = document.querySelector<HTMLElement>('[data-theme-switcher]')!;
 const themeButtons = [...themeSwitcher.querySelectorAll<HTMLButtonElement>('[data-theme-choice]')];

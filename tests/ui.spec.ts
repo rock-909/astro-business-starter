@@ -2440,6 +2440,39 @@ test('resizing the same page across the narrow portrait breakpoint syncs banner 
     expect(returnedStatic.customizeExpanded, `${path} returned 320x568 aria-expanded`).toBe(
       'false',
     );
+
+    // Repeat the same-page transition without reloading (320x640 -> 320x568) to ensure retained
+    // listeners keep syncing across repeated breakpoint crossings.
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    await settled(page);
+
+    await expect(banner).toBeVisible();
+    const secondSticky = await readBannerMetrics();
+    const secondExpectedSpace = `${secondSticky.bannerOffsetHeight + 24}px`;
+    expect(secondSticky.bannerPosition, `${path} second 320x640 position`).toBe('sticky');
+    expect(secondSticky.bannerSpace, `${path} second 320x640 --cookie-banner-space`).toBe(
+      secondExpectedSpace,
+    );
+    expect(secondSticky.scrollPaddingBottom, `${path} second 320x640 scroll-padding-bottom`).toBe(
+      secondExpectedSpace,
+    );
+
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    await settled(page);
+
+    await expect(banner).toBeVisible();
+    const secondStatic = await readBannerMetrics();
+    expect(secondStatic.bannerPosition, `${path} second 320x568 position`).toBe('static');
+    expect(secondStatic.bannerSpace, `${path} second 320x568 --cookie-banner-space`).toBe('0px');
+    expect(secondStatic.scrollPaddingBottom, `${path} second 320x568 scroll-padding-bottom`).toBe(
+      '0px',
+    );
   }
 });
 
