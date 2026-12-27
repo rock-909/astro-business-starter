@@ -1621,17 +1621,14 @@ test('submenu parent triggers keep non-color active-section cues across desktop,
   site,
   baseURL,
 }) => {
-  const contrastRatio = (fg: number[], bg: number[]) => {
-    const luminance = (channels: number[]) => {
-      const [r, g, b] = channels.slice(0, 3).map((value) => {
-        const channel = value / 255;
-        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-      });
-      return r! * 0.2126 + g! * 0.7152 + b! * 0.722;
-    };
-    const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
-    return (light! + 0.05) / (dark! + 0.05);
-  };
+  expect(contrastRatio([0, 0, 255], [255, 255, 255]), 'blue on white WCAG contrast').toBeCloseTo(
+    8.592,
+    2,
+  );
+  expect(contrastRatio([0, 0, 255], [0, 0, 0]), 'blue on black WCAG contrast').toBeCloseTo(
+    2.444,
+    2,
+  );
   const desktopLook = (locator: ReturnType<Page['locator']>) =>
     locator.evaluate((element) => {
       const style = getComputedStyle(element);
