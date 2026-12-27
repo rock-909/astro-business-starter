@@ -342,7 +342,6 @@ const createLaunchMessages = (menus) => ({
           tooLong: 'Message must be 2000 characters or fewer',
         },
         rateLimitSummary: 'Too many attempts. Wait about a minute, then send your inquiry again.',
-        rateLimitReady: 'You can send your inquiry again now.',
       },
       website: 'Website',
       unknown: 'We could not confirm the result. Your details are kept below.',
@@ -3306,14 +3305,21 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   );
 
   // Legacy derived-site locale without inquiry.form.draft, without errors.verificationUnavailable,
-  // and with legacy submitHelper.submitting must remain valid.
+  // and with legacy submitHelper.submitting and errors.rateLimitReady must remain valid.
   const legacyLocale = structuredClone(sample);
   delete legacyLocale.inquiry.form.draft;
   delete legacyLocale.inquiry.form.errors.verificationUnavailable;
   legacyLocale.inquiry.form.submitHelper.submitting = 'Sending your inquiry…';
+  legacyLocale.inquiry.form.errors.rateLimitReady = 'You can send your inquiry again now.';
   const validatedLegacy = assertValidMessages(sampleLocale, legacyLocale);
   assert.equal(validatedLegacy.inquiry.form.draft, undefined);
   assert.equal(validatedLegacy.inquiry.form.errors.verificationUnavailable, undefined);
+  assert.equal('rateLimitReady' in validatedLegacy.inquiry.form.errors, false);
+
+  const legacyEmptyRateLimitReady = structuredClone(sample);
+  legacyEmptyRateLimitReady.inquiry.form.errors.rateLimitReady = '';
+  const validatedLegacyEmpty = assertValidMessages(sampleLocale, legacyEmptyRateLimitReady);
+  assert.equal('rateLimitReady' in validatedLegacyEmpty.inquiry.form.errors, false);
 
   const blankVerificationUnavailable = structuredClone(sample);
   blankVerificationUnavailable.inquiry.form.errors.verificationUnavailable = '   ';
@@ -3573,11 +3579,13 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
       'single-locale custom-path contact page must not render a static mailto fallback after </form>',
     );
 
-    // 4. Legacy single-locale site without inquiry.form.draft (and with legacy submitHelper.submitting)
-    //    builds cleanly and omits draft notice/discard controls instead of rendering blank or English fallback copy.
+    // 4. Legacy single-locale site without inquiry.form.draft (and with legacy submitHelper.submitting
+    //    and errors.rateLimitReady) builds cleanly and omits draft notice/discard controls instead of
+    //    rendering blank or English fallback copy.
     const legacySingleMessages = structuredClone(singleMessages);
     delete legacySingleMessages.inquiry.form.draft;
     legacySingleMessages.inquiry.form.submitHelper.submitting = 'Envoi en cours…';
+    legacySingleMessages.inquiry.form.errors.rateLimitReady = 'Vous pouvez renvoyer votre demande.';
     writeFileSync(
       join(singleFixture, `src/content/${singleLocale}/messages.json`),
       JSON.stringify(legacySingleMessages, null, 2),
