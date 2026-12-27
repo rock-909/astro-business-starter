@@ -129,6 +129,7 @@
       "errors": {
         "fieldSummary": "Please review the highlighted fields and try again.",
         "securitySummary": "Security verification did not complete. Please try again.",
+        "verificationUnavailable": "Security verification is temporarily unavailable. Please try again in a few minutes.",
         "fullName": {
           "required": "Full name is required",
           "invalid": "Full name contains invalid characters",

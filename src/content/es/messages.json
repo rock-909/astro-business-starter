@@ -129,6 +129,7 @@
       "errors": {
         "fieldSummary": "Revisa los campos resaltados e inténtalo de nuevo.",
         "securitySummary": "La verificación de seguridad no se ha completado. Inténtalo de nuevo.",
+        "verificationUnavailable": "La verificación de seguridad no está disponible temporalmente. Inténtalo de nuevo en unos minutos.",
         "fullName": {
           "required": "El nombre completo es obligatorio",
           "invalid": "El nombre completo contiene caracteres no válidos",

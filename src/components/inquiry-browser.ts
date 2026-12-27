@@ -707,7 +707,10 @@ form.addEventListener('submit', async (event) => {
           }
         }, 60_000);
       } else if (result.error.message === 'TURNSTILE_UNAVAILABLE')
-        report(copy.turnstile.unavailable, 'error');
+        report(
+          copy.errors.verificationUnavailable ?? copy.submitHelper.verificationUnavailable,
+          'error',
+        );
       else if (result.error.message.startsWith('TURNSTILE_'))
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')

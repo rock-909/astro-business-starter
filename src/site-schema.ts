@@ -248,6 +248,7 @@ const messagesSchema = object({
       errors: object({
         fieldSummary: string(),
         securitySummary: string(),
+        verificationUnavailable: nonBlankString.optional(),
         fullName: object({
           required: string(),
           invalid: string(),

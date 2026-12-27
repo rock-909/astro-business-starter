@@ -3334,11 +3334,22 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
     customDraftWithError.inquiry.form.draft,
   );
 
-  // Legacy derived-site locale without inquiry.form.draft and with legacy submitHelper.submitting must remain valid.
+  // Legacy derived-site locale without inquiry.form.draft, without errors.verificationUnavailable,
+  // and with legacy submitHelper.submitting must remain valid.
   const legacyLocale = structuredClone(sample);
   delete legacyLocale.inquiry.form.draft;
+  delete legacyLocale.inquiry.form.errors.verificationUnavailable;
   legacyLocale.inquiry.form.submitHelper.submitting = 'Sending your inquiry…';
-  assert.equal(assertValidMessages(sampleLocale, legacyLocale).inquiry.form.draft, undefined);
+  const validatedLegacy = assertValidMessages(sampleLocale, legacyLocale);
+  assert.equal(validatedLegacy.inquiry.form.draft, undefined);
+  assert.equal(validatedLegacy.inquiry.form.errors.verificationUnavailable, undefined);
+
+  const blankVerificationUnavailable = structuredClone(sample);
+  blankVerificationUnavailable.inquiry.form.errors.verificationUnavailable = '   ';
+  assert.throws(
+    () => assertValidMessages(sampleLocale, blankVerificationUnavailable),
+    /Invalid messages[\s\S]*verificationUnavailable/,
+  );
 
   const missingRestored = structuredClone(customDraft);
   delete missingRestored.inquiry.form.draft.restored;

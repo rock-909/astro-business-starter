@@ -4266,6 +4266,137 @@ test('rate-limit cooldown blocks repeat submit until elapsed and still needs fre
   await expect(status).toContainText('INQ-');
 });
 
+test('503 TURNSTILE_UNAVAILABLE after widget reset reports accurate status without hidden reload copy, preserves draft, and recovers on fresh token', async ({
+  page,
+  request,
+  controlURL,
+  site,
+}) => {
+  const email = site.site.contact.email;
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const expectedUnavailable =
+      f.errors.verificationUnavailable ?? f.submitHelper.verificationUnavailable;
+    expect(expectedUnavailable).not.toBe(f.turnstile.unavailable);
+
+    const submit = page.getByRole('button', { name: f.submit, exact: true });
+    const status = page.locator('[data-form-status]');
+    const submitHelper = page.locator('[data-submit-helper]');
+    const retryButton = page.locator('[data-turnstile-retry]');
+
+    await request.post(controlURL, { data: { reset: true, turnstile: 'unavailable' } });
+    await page.goto(contactPath(site, locale));
+    await dismissConsent(page, site);
+
+    await page.getByLabel(f.fullName, { exact: true }).fill('Temp Unavailable Buyer');
+    await page.getByLabel(f.email, { exact: true }).fill('temp-unavailable@example.test');
+    await page
+      .getByLabel(messageLabel(site, locale), { exact: true })
+      .fill('Need quote for 50 units.');
+    await submit.click();
+
+    await expect(status).toHaveAttribute('data-state', 'error');
+    await expect(status.locator('strong')).toHaveText(f.statusPrefix.error);
+    await expect(status).toHaveText(`${f.statusPrefix.error} ${expectedUnavailable}`);
+    await expect(status).not.toContainText(f.turnstile.unavailable);
+    await expect(status).not.toContainText(/TURNSTILE_UNAVAILABLE|internal-error|503/i);
+    await expect(status).toBeFocused();
+    await expect(retryButton).toBeHidden();
+    await expect(submit).toBeDisabled();
+    await expect(submitHelper).toHaveText(f.submitHelper.verificationRequired);
+
+    await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue(
+      'Temp Unavailable Buyer',
+    );
+    await expect(page.getByLabel(f.email, { exact: true })).toHaveValue(
+      'temp-unavailable@example.test',
+    );
+    await expect(page.getByLabel(messageLabel(site, locale), { exact: true })).toHaveValue(
+      'Need quote for 50 units.',
+    );
+    expect(
+      await page.evaluate(() => JSON.parse(sessionStorage.getItem('inquiry-draft')!).fullName),
+    ).toBe('Temp Unavailable Buyer');
+
+    if (email) {
+      await expect(page.locator('main a[href^="mailto:"]:visible')).toHaveCount(1);
+      await expect(page.locator('.contact-methods a[href^="mailto:"]')).toHaveAttribute(
+        'href',
+        `mailto:${email}`,
+      );
+      await expect(page.locator('section.inquiry a[href^="mailto:"]:visible')).toHaveCount(0);
+    } else {
+      await expect(page.locator('main a[href^="mailto:"]')).toHaveCount(0);
+      await expect(page.locator('section.inquiry a[href^="mailto:"]')).toHaveCount(0);
+    }
+
+    const beforeRecovery = await (await request.get(controlURL)).json();
+    expect(
+      beforeRecovery.calls.filter((call: { url: string }) =>
+        /api\.(resend|airtable)\.com/.test(call.url),
+      ),
+    ).toHaveLength(0);
+    expect(
+      beforeRecovery.calls.filter((call: { url: string }) =>
+        /turnstile\/v0\/siteverify/.test(call.url),
+      ),
+    ).toHaveLength(1);
+
+    // Server verification recovers: fresh token + explicit buyer submit still required (no auto-retry).
+    await request.post(controlURL, { data: { turnstile: 'accept' } });
+    await expect(submit).toBeDisabled();
+    await page.getByRole('button', { name: '[Test] Complete verification', exact: true }).click();
+    await expect(submit).toBeEnabled();
+    const afterToken = await (await request.get(controlURL)).json();
+    expect(afterToken.calls).toHaveLength(beforeRecovery.calls.length);
+
+    await submit.click();
+    await expect(status).toHaveAttribute('data-state', 'success');
+    await expect(status).toContainText('INQ-');
+  }
+
+  // Older locale dictionary without optional errors.verificationUnavailable falls back to localized helper text.
+  const locale = homeLocale(site);
+  const f = form(site, locale);
+  const targetPath = contactPath(site, locale);
+  await page.route(
+    (url) => url.pathname === targetPath,
+    async (route) => {
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const response = await route.fetch();
+      const html = (await response.text()).replace(
+        /data-copy="([^"]+)"/,
+        (_match, encoded: string) => {
+          const decoded = encoded
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&amp;/g, '&');
+          const parsed = JSON.parse(decoded) as { errors?: Record<string, unknown> };
+          if (parsed.errors) delete parsed.errors.verificationUnavailable;
+          return `data-copy="${escapeHtml(JSON.stringify(parsed))}"`;
+        },
+      );
+      await route.fulfill({ response, body: html });
+    },
+  );
+  await request.post(controlURL, { data: { reset: true, turnstile: 'unavailable' } });
+  await page.goto(targetPath);
+  await dismissConsent(page, site);
+  await page.getByLabel(f.fullName, { exact: true }).fill('Old Locale Buyer');
+  await page.getByLabel(f.email, { exact: true }).fill('old-locale@example.test');
+  await page.getByRole('button', { name: f.submit, exact: true }).click();
+  const status = page.locator('[data-form-status]');
+  await expect(status).toHaveAttribute('data-state', 'error');
+  await expect(status).toHaveText(
+    `${f.statusPrefix.error} ${f.submitHelper.verificationUnavailable}`,
+  );
+  await expect(page.locator('[data-turnstile-retry]')).toBeHidden();
+  await expect(status).toBeFocused();
+  await expect(page.getByLabel(f.fullName, { exact: true })).toHaveValue('Old Locale Buyer');
+});
+
 test('losing the real Action response after provider acceptance retains data and does not retry', async ({
   page,
   request,
