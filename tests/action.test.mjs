@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parse } from 'devalue';
-import { readFileSync, readdirSync } from 'node:fs';
+import {
+  cpSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   startHarness,
   action,
@@ -838,6 +849,32 @@ function assertBrandAssetResponse(path, contentType, bytes, baseUrl) {
   }
 }
 
+function assertSitemapEntryLastmod(entry, locale, key, pageContent) {
+  assert.ok(!entry.includes('<lastmod></lastmod>'), `${locale} ${key} no empty lastmod`);
+  if (key === 'home') {
+    assert.ok(!entry.includes('<lastmod>'), `${locale} home omits lastmod`);
+    return;
+  }
+  const rawUpdatedAt = pageContent(locale, key).metadata.updatedAt;
+  const updatedAt = typeof rawUpdatedAt === 'string' ? rawUpdatedAt.trim() : '';
+  const lastmodTagCount = (entry.match(/<lastmod>/g) || []).length;
+  assert.ok(lastmodTagCount <= 1, `${locale} ${key} has at most one lastmod`);
+  const lastmodMatch = entry.match(/<lastmod>([^<]*)<\/lastmod>/);
+  assert.equal(
+    Boolean(lastmodMatch),
+    lastmodTagCount === 1,
+    `${locale} ${key} lastmod tag is well-formed`,
+  );
+  if (lastmodMatch) {
+    assert.ok(lastmodMatch[1].length > 0, `${locale} ${key} lastmod is non-empty`);
+    assert.equal(
+      lastmodMatch[1],
+      xmlEscape(updatedAt),
+      `${locale} ${key} lastmod matches updatedAt`,
+    );
+  }
+}
+
 // The template and a derived site (contact methods, logo, social links, company, own
 // copy) run the same Worker paths; expectations come from each build's own site config.
 for (const root of ['.', derivedRoot]) {
@@ -890,36 +927,6 @@ for (const root of ['.', derivedRoot]) {
         const response = await get(path, { redirect: 'manual' });
         assert.equal(response.status, 200, `${path} is linked from a built page`);
       }
-      const isValidW3cLastmod = (value) => {
-        const match =
-          /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):(\d{2})))?)?)?$/.exec(
-            value,
-          );
-        if (!match) return false;
-        const [, yearText, monthText, dayText, hourText, minuteText, secondText, , tzH, tzM] =
-          match;
-        const year = Number(yearText);
-        if (monthText !== undefined) {
-          const month = Number(monthText);
-          if (month < 1 || month > 12) return false;
-          if (dayText !== undefined) {
-            const day = Number(dayText);
-            const date = new Date(0);
-            date.setUTCFullYear(year, month - 1, day);
-            if (
-              date.getUTCFullYear() !== year ||
-              date.getUTCMonth() !== month - 1 ||
-              date.getUTCDate() !== day
-            )
-              return false;
-          }
-        }
-        if (hourText !== undefined && (Number(hourText) > 23 || Number(minuteText) > 59))
-          return false;
-        if (secondText !== undefined && Number(secondText) > 59) return false;
-        if (tzH !== undefined && (Number(tzH) > 23 || Number(tzM) > 59)) return false;
-        return true;
-      };
       const listed = pages.filter((page) => page.sitemap);
       const sitemap = await (await get('/sitemap.xml')).text();
       const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
@@ -934,21 +941,7 @@ for (const root of ['.', derivedRoot]) {
             continue;
           }
           assert.ok(entry, `${locale} ${key} is listed`);
-          assert.ok(!entry.includes('<lastmod></lastmod>'), `${locale} ${key} no empty lastmod`);
-          if (key === 'home') {
-            assert.ok(!entry.includes('<lastmod>'), `${locale} home omits lastmod`);
-          } else {
-            const rawUpdatedAt = pageContent(locale, key).metadata.updatedAt;
-            const updatedAt = typeof rawUpdatedAt === 'string' ? rawUpdatedAt.trim() : '';
-            if (isValidW3cLastmod(updatedAt)) {
-              assert.ok(
-                entry.includes(`<lastmod>${xmlEscape(updatedAt)}</lastmod>`),
-                `${locale} ${key} preserves valid lastmod ${updatedAt}`,
-              );
-            } else {
-              assert.ok(!entry.includes('<lastmod>'), `${locale} ${key} omits invalid lastmod`);
-            }
-          }
+          assertSitemapEntryLastmod(entry, locale, key, pageContent);
           // Every listed URL names all of its language versions and x-default targets defaultLocale.
           for (const language of locales)
             assert.ok(
@@ -1041,6 +1034,108 @@ for (const root of ['.', derivedRoot]) {
     }
   });
 }
+
+test('workerd /sitemap.xml omits 2026-02-30 and retains 2024-02-29 on a derived site', async () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'astro-workerd-sitemap-lastmod-'));
+  let h;
+  try {
+    const derivedAbs = resolve(derivedRoot);
+    const excluded = new Set([join(derivedAbs, 'dist'), join(derivedAbs, 'node_modules')]);
+    cpSync(derivedAbs, fixture, {
+      recursive: true,
+      filter: (source) => !excluded.has(source),
+    });
+    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+
+    const env = {
+      ...process.env,
+      PUBLIC_APP_ENV: 'experiment',
+      PUBLIC_SITE_URL: fixtureEnv.PUBLIC_SITE_URL,
+      ASTRO_TELEMETRY_DISABLED: '1',
+      WRANGLER_SEND_METRICS: 'false',
+      WRANGLER_HIDE_BANNER: 'true',
+      npm_config_offline: 'true',
+      npm_config_update_notifier: 'false',
+    };
+    const initialSite = await loadSite(fixture, env);
+    const nonHomeListed = initialSite.pages.filter((page) => page.sitemap && page.key !== 'home');
+    assert.ok(
+      nonHomeListed.length >= 2,
+      'derived site fixture should have at least two sitemap-listed non-home pages',
+    );
+    const [invalidPage, validPage] = nonHomeListed;
+    for (const locale of initialSite.locales) {
+      for (const [page, updatedAt] of [
+        [invalidPage, '2026-02-30'],
+        [validPage, '2024-02-29'],
+      ]) {
+        const current = initialSite.pageContent(locale, page.key);
+        writeFileSync(
+          join(fixture, `src/content/${locale}/${page.key}.ts`),
+          `export default ${JSON.stringify(
+            { ...current, metadata: { ...current.metadata, updatedAt } },
+            null,
+            2,
+          )};\n`,
+        );
+      }
+    }
+
+    const result = spawnSync(
+      process.execPath,
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      {
+        cwd: fixture,
+        env,
+        encoding: 'utf8',
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+
+    const builtSite = await loadSite(fixture, env);
+    h = await startHarness({ root: fixture });
+    const response = await h.mf.dispatchFetch('http://localhost/sitemap.xml');
+    assert.equal(response.status, 200);
+    const sitemap = await response.text();
+    const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
+    const listed = builtSite.pages.filter((page) => page.sitemap);
+    assert.equal(entries.length, builtSite.locales.length * listed.length);
+
+    for (const locale of builtSite.locales) {
+      for (const { key, sitemap: shown } of builtSite.pages) {
+        const entry = entries.find((url) =>
+          url.includes(`<loc>${xmlEscape(builtSite.canonical(locale, key))}</loc>`),
+        );
+        if (!shown) {
+          assert.equal(entry, undefined, `${key} stays out of the sitemap`);
+          continue;
+        }
+        assert.ok(entry, `${locale} ${key} is listed`);
+        assertSitemapEntryLastmod(entry, locale, key, builtSite.pageContent);
+      }
+      const invalidEntry = entries.find((url) =>
+        url.includes(`<loc>${xmlEscape(builtSite.canonical(locale, invalidPage.key))}</loc>`),
+      );
+      assert.ok(
+        invalidEntry && !invalidEntry.includes('<lastmod>'),
+        `${locale} ${invalidPage.key} with 2026-02-30 must omit <lastmod>: ${invalidEntry}`,
+      );
+      const validEntry = entries.find((url) =>
+        url.includes(`<loc>${xmlEscape(builtSite.canonical(locale, validPage.key))}</loc>`),
+      );
+      assert.ok(
+        validEntry && validEntry.includes('<lastmod>2024-02-29</lastmod>'),
+        `${locale} ${validPage.key} with 2024-02-29 must retain <lastmod>: ${validEntry}`,
+      );
+    }
+  } finally {
+    if (h) await h.close();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
 
 test('unconfirmed identity, unreviewed legal copy and missing credentials fail readiness', () => {
   const identity = JSON.parse(readFileSync(new URL('../src/site-data.json', import.meta.url)));
