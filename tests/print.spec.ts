@@ -1128,8 +1128,40 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
 
     await page.emulateMedia({ media: 'print', colorScheme: 'light' });
 
+    const t = site.messages(locale);
+    const hasDraftNotice = Boolean(t.inquiry.form.draft);
+    const { privacy, terms } = t.footer.sections.support;
+    const legalLinks = {
+      '{privacy}': { text: privacy, href: site.pathFor(locale, 'privacy') },
+      '{terms}': { text: terms, href: site.pathFor(locale, 'terms') },
+    } as const;
+    const expectedPrivacyText = t.inquiry.form.privacyNotice.replace(
+      /\{privacy\}|\{terms\}/g,
+      (token) => legalLinks[token as keyof typeof legalLinks].text,
+    );
+    const expectedPrivacyLinks = (
+      t.inquiry.form.privacyNotice.match(/\{privacy\}|\{terms\}/g) ?? []
+    ).map((token) => legalLinks[token as keyof typeof legalLinks]);
+
+    const draftNoticeLocator = page.locator('.draft-notice');
+    if (hasDraftNotice) {
+      expect(
+        await draftNoticeLocator.count(),
+        `${contactPath} .draft-notice count`,
+      ).toBeGreaterThan(0);
+      const draftMetrics = await draftNoticeLocator.first().evaluate((el) => ({
+        display: getComputedStyle(el).display,
+        width: el.getBoundingClientRect().width,
+        height: el.getBoundingClientRect().height,
+      }));
+      expect(draftMetrics.display, `${contactPath} print .draft-notice`).toBe('none');
+      expect(draftMetrics.width, `${contactPath} print .draft-notice width`).toBe(0);
+      expect(draftMetrics.height, `${contactPath} print .draft-notice height`).toBe(0);
+    } else {
+      expect(await draftNoticeLocator.count(), `${contactPath} .draft-notice count`).toBe(0);
+    }
+
     const hiddenFormSelectors = [
-      '.draft-notice',
       '.field-pair',
       '.field',
       'input',
@@ -1163,9 +1195,20 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
       .evaluate((el) => getComputedStyle(el).display);
     expect(splitDisplay, `${contactPath} print .page-split display`).toBe('block');
 
-    await expect(page.locator('.privacy-notice')).toBeVisible();
-    const privacyLinksCount = await page.locator('.privacy-notice a[href]').count();
-    expect(privacyLinksCount, `${contactPath} print privacy links`).toBeGreaterThan(0);
+    if (expectedPrivacyText.trim()) {
+      await expect(page.locator('.privacy-notice')).toBeVisible();
+    }
+    await expect(page.locator('.privacy-notice')).toHaveText(expectedPrivacyText);
+    const privacyLinks = page.locator('.privacy-notice a[href]');
+    await expect(privacyLinks).toHaveCount(expectedPrivacyLinks.length);
+    await expect(privacyLinks).toHaveText(expectedPrivacyLinks.map((item) => item.text));
+    for (let index = 0; index < expectedPrivacyLinks.length; index++) {
+      await expect(privacyLinks.nth(index)).toBeVisible();
+      await expect(privacyLinks.nth(index)).toHaveAttribute(
+        'href',
+        expectedPrivacyLinks[index].href,
+      );
+    }
 
     if (hasContactMethods) {
       await expect(page.locator('.contact-methods')).toBeVisible();
@@ -1249,6 +1292,97 @@ test('print hides inquiry form chrome and errors, prevents data leakage, preserv
 
     await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
     await expect(page.locator('#fullName')).toBeVisible();
+  }
+});
+
+test('fixture-owned inquiry draft notice stays hidden while privacy notice links remain visible in print and A4 PDF', async ({
+  page,
+  site,
+}) => {
+  const locale = site.locales[0] as Locale;
+  const targetPath = site.pathFor(locale, pickPrintablePageKey(site));
+  const probePath = '/__print-inquiry-fixture-probe';
+  const privacyHref = site.pathFor(locale, 'privacy');
+  const termsHref = site.pathFor(locale, 'terms');
+
+  await page.route(`**${probePath}`, async (route) => {
+    const baseResponse = await route.fetch({
+      url: new URL(targetPath, route.request().url()).href,
+    });
+    const baseHtml = await baseResponse.text();
+    const probeMain = [
+      '<main id="main-content" tabindex="-1">',
+      '<div class="page-split">',
+      '<div class="page-main">',
+      '<header class="page-header"><h1>Inquiry Print Fixture</h1></header>',
+      '<section class="inquiry" id="inquiry" aria-label="Contact form">',
+      '<form data-inquiry-form novalidate>',
+      '<div class="draft-notice" data-draft-notice>',
+      '<div class="draft-notice-copy">',
+      '<p>SYNTH_FIXTURE_DRAFT_RESTORED</p>',
+      '<p class="draft-notice-error" id="draft-error" data-draft-error role="alert">SYNTH_FIXTURE_DRAFT_ERROR</p>',
+      '</div>',
+      '<button type="button" class="button outline draft-discard" data-draft-discard>SYNTH_FIXTURE_DRAFT_DISCARD</button>',
+      '</div>',
+      `<p class="privacy-notice">SYNTH_FIXTURE_PRIVACY_PREFIX <a class="text-link" href="${privacyHref}">SYNTH_FIXTURE_PRIVACY_LINK</a> / <a class="text-link" href="${termsHref}">SYNTH_FIXTURE_TERMS_LINK</a>.</p>`,
+      '</form>',
+      '</section>',
+      '</div>',
+      '</div>',
+      '</main>',
+    ].join('');
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: baseHtml.replace(/<main\b[^>]*>[\s\S]*?<\/main>/, probeMain),
+    });
+  });
+
+  await page.emulateMedia({ media: 'screen', colorScheme: 'light' });
+  const response = await page.goto(probePath);
+  expect(response?.status(), probePath).toBe(200);
+
+  // Screen preconditions: both draft notice and privacy links are visible.
+  await expect(page.locator('.draft-notice')).toBeVisible();
+  await expect(page.locator('.privacy-notice')).toBeVisible();
+  await expect(page.locator('.privacy-notice a[href]')).toHaveCount(2);
+
+  // Print media: draft notice collapses completely while privacy notice and both links stay visible.
+  await page.emulateMedia({ media: 'print', colorScheme: 'light' });
+  const draftMetrics = await page.locator('.draft-notice').evaluate((el) => ({
+    display: getComputedStyle(el).display,
+    width: el.getBoundingClientRect().width,
+    height: el.getBoundingClientRect().height,
+  }));
+  expect(draftMetrics.display, 'fixture print .draft-notice display').toBe('none');
+  expect(draftMetrics.width, 'fixture print .draft-notice width').toBe(0);
+  expect(draftMetrics.height, 'fixture print .draft-notice height').toBe(0);
+
+  await expect(page.locator('.privacy-notice')).toBeVisible();
+  const fixtureLinks = page.locator('.privacy-notice a[href]');
+  await expect(fixtureLinks).toHaveCount(2);
+  await expect(fixtureLinks).toHaveText(['SYNTH_FIXTURE_PRIVACY_LINK', 'SYNTH_FIXTURE_TERMS_LINK']);
+  await expect(fixtureLinks.nth(0)).toBeVisible();
+  await expect(fixtureLinks.nth(0)).toHaveAttribute('href', privacyHref);
+  await expect(fixtureLinks.nth(1)).toBeVisible();
+  await expect(fixtureLinks.nth(1)).toHaveAttribute('href', termsHref);
+
+  // Real A4 PDF: draft notice text/button never leaks; privacy notice and links are preserved.
+  const pdf = await page.pdf({ format: 'A4', printBackground: false });
+  const pdfText = normalizePdfText(extractPdfPagesText(pdf).join('\n'));
+  for (const forbidden of [
+    'SYNTH_FIXTURE_DRAFT_RESTORED',
+    'SYNTH_FIXTURE_DRAFT_ERROR',
+    'SYNTH_FIXTURE_DRAFT_DISCARD',
+  ]) {
+    expect(pdfText, `fixture PDF must not leak ${forbidden}`).not.toContain(forbidden);
+  }
+  for (const required of [
+    'SYNTH_FIXTURE_PRIVACY_PREFIX',
+    'SYNTH_FIXTURE_PRIVACY_LINK',
+    'SYNTH_FIXTURE_TERMS_LINK',
+  ]) {
+    expect(pdfText, `fixture PDF preserves ${required}`).toContain(required);
   }
 });
 
