@@ -1510,6 +1510,54 @@ test('footer columns and cookie settings control stay within visualViewport acro
       return collapsed;
     };
 
+    const tabToFooterConsentTrigger = async (label: string) => {
+      const firstFooterLink = page.locator('.footer-columns .footer-link').first();
+      await firstFooterLink.focus();
+
+      const maxTabs = await page.evaluate(() => {
+        const footerColumns = document.querySelector('.footer-columns');
+        if (!footerColumns) return 0;
+        const focusables = footerColumns.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        return focusables.length + 1;
+      });
+
+      const readFocusState = async () =>
+        page.evaluate(() => {
+          const footerColumns = document.querySelector('.footer-columns');
+          const active = document.activeElement;
+          const isConsent =
+            active instanceof HTMLElement &&
+            active.hasAttribute('data-open-consent') &&
+            active.tabIndex >= 0;
+          const inFooterColumns = Boolean(
+            footerColumns && active && footerColumns.contains(active),
+          );
+          const isFirstFooterLink = active === footerColumns?.querySelector('.footer-link');
+          return { isConsent, inFooterColumns, isFirstFooterLink };
+        });
+
+      const initial = await readFocusState();
+      let reachedConsent = initial.isConsent;
+
+      if (!reachedConsent) {
+        for (let step = 0; step < maxTabs; step += 1) {
+          await page.keyboard.press('Tab');
+          const state = await readFocusState();
+          if (state.isConsent) {
+            reachedConsent = true;
+            break;
+          }
+          if (!state.inFooterColumns || state.isFirstFooterLink) {
+            break;
+          }
+        }
+      }
+
+      expect(reachedConsent, `${label} Tab reaches [data-open-consent]`).toBe(true);
+    };
+
     for (const locale of site.locales) {
       const { cookie } = site.messages(locale);
       const homeUrl = site.pathFor(locale, 'home');
@@ -1536,17 +1584,7 @@ test('footer columns and cookie settings control stay within visualViewport acro
       await page.getByRole('button', { name: cookie.rejectAll, exact: true }).click();
       const banner = page.getByRole('region', { name: cookie.title });
       await expect(banner).toBeHidden();
-      const firstFooterLink = page.locator('.footer-columns .footer-link').first();
-      await firstFooterLink.focus();
-      let reachedConsent = false;
-      for (let step = 0; step < 20; step += 1) {
-        reachedConsent = await page.evaluate(
-          () => document.activeElement?.hasAttribute('data-open-consent') ?? false,
-        );
-        if (reachedConsent) break;
-        await page.keyboard.press('Tab');
-      }
-      expect(reachedConsent, `${locale} 320x568 @200% Tab reaches [data-open-consent]`).toBe(true);
+      await tabToFooterConsentTrigger(`${locale} 320x568 @200%`);
       await assertNoFooterOverflow(
         { width: 320, height: 568 },
         32,
@@ -1667,6 +1705,55 @@ test('footer columns and cookie settings control stay within visualViewport acro
       } finally {
         await page.unroute((url) => url.pathname === primaryHome, routeHandler);
       }
+    }
+
+    // Derived sites may add arbitrary footer links (>20) before [data-open-consent].
+    const primaryCookie = site.messages(primaryLocale).cookie;
+    const manyLinksRouteHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const response = await route.fetch();
+      const extraSupportLinks = Array.from(
+        { length: 20 },
+        (_, i) =>
+          `<li><a class="footer-link" href="#support-doc-${i + 1}">Support Guide ${i + 1}</a></li>`,
+      ).join('');
+      const html = (await response.text()).replace(
+        '<li data-open-consent-item>',
+        `${extraSupportLinks}<li data-open-consent-item>`,
+      );
+      await route.fulfill({ response, body: html });
+    };
+    await page.route((url) => url.pathname === primaryHome, manyLinksRouteHandler);
+    try {
+      await page.goto(primaryHome);
+      const precedingLinksCount = await page.evaluate(() => {
+        const links = [...document.querySelectorAll('.footer-columns .footer-link')];
+        return links.findIndex((el) => el.hasAttribute('data-open-consent'));
+      });
+      expect(
+        precedingLinksCount,
+        `${primaryLocale} has >=20 preceding footer links before [data-open-consent]`,
+      ).toBeGreaterThanOrEqual(20);
+
+      await page.getByRole('button', { name: primaryCookie.rejectAll, exact: true }).click();
+      const banner = page.getByRole('region', { name: primaryCookie.title });
+      await expect(banner).toBeHidden();
+      await tabToFooterConsentTrigger(`${primaryLocale} 20+ preceding links 320x568 @200%`);
+      await assertNoFooterOverflow(
+        { width: 320, height: 568 },
+        32,
+        `${primaryLocale} 20+ preceding links 320x568 @200% focused [data-open-consent]`,
+        primaryCookie.settings,
+      );
+      await page.keyboard.press('Enter');
+      await expect(
+        banner,
+        `${primaryLocale} 20+ preceding links Enter on [data-open-consent] opens banner`,
+      ).toBeVisible();
+      await expect(banner.locator('[data-consent-customize]')).toBeFocused();
+      await page.evaluate(() => localStorage.removeItem('cookie-consent'));
+    } finally {
+      await page.unroute((url) => url.pathname === primaryHome, manyLinksRouteHandler);
     }
   } finally {
     await context.close();
