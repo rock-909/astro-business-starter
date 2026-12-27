@@ -80,7 +80,9 @@ const messageLabel = (site: Site, locale: Locale) =>
 const expectedPrivacyNoticeText = (site: Site, locale: Locale) => {
   const t = site.messages(locale);
   const { privacy, terms } = t.footer.sections.support;
-  return t.inquiry.form.privacyNotice.replaceAll('{privacy}', privacy).replaceAll('{terms}', terms);
+  return t.inquiry.form.privacyNotice.replace(/\{privacy\}|\{terms\}/g, (token) =>
+    token === '{privacy}' ? privacy : terms,
+  );
 };
 const expectedPrivacyNoticeLinks = (site: Site, locale: Locale) => {
   const t = site.messages(locale);
@@ -1130,21 +1132,24 @@ test('contact pages reflow on phones without horizontal scrolling', async ({ pag
       true,
     );
   }
-  const t = site.messages(homeLocale(site));
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.goto(contactPath(site, homeLocale(site)));
+  await page.goto(contactPath(site, locale));
   await dismissConsent(page, site);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  const { privacy, terms } = t.footer.sections.support;
-  await expect(page.locator('.privacy-notice')).toHaveText(
-    t.inquiry.form.privacyNotice.replace('{privacy}', privacy).replace('{terms}', terms),
-  );
-  const legalLinks = { '{privacy}': privacy, '{terms}': terms };
-  await expect(page.locator('.privacy-notice a')).toHaveText(
-    (t.inquiry.form.privacyNotice.match(/\{privacy\}|\{terms\}/g) ?? []).map(
-      (placeholder) => legalLinks[placeholder as keyof typeof legalLinks],
-    ),
-  );
+  const privacyNotice = page.locator('.privacy-notice');
+  const expectedNoticeText = expectedPrivacyNoticeText(site, locale);
+  expect(expectedNoticeText.trim().length).toBeGreaterThan(0);
+  await expect(privacyNotice).toBeVisible();
+  await expect(privacyNotice).toHaveText(expectedNoticeText);
+  const expectedLinks = expectedPrivacyNoticeLinks(site, locale);
+  const privacyLinks = privacyNotice.locator('a');
+  await expect(privacyLinks).toHaveCount(expectedLinks.length);
+  await expect(privacyLinks).toHaveText(expectedLinks.map((link) => link.name));
+  for (const [index, expected] of expectedLinks.entries()) {
+    await expect(privacyLinks.nth(index)).toHaveAttribute('href', expected.href);
+  }
   // In-site links and buttons carry no external-link arrow; only new-tab social links do.
   await expect(page.locator('[data-submit]')).toHaveText(t.inquiry.form.submit);
 });
