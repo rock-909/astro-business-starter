@@ -372,7 +372,6 @@ form.addEventListener('change', (event) => {
   if (!target) return;
   delete untouchedRestored[target.name as FieldName];
   setDraftNoticeVisible(false);
-  saveDraft(form);
   updateMessageCounter();
 });
 form.addEventListener('reset', () => {

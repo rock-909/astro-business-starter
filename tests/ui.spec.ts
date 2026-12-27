@@ -6073,7 +6073,7 @@ test('draft restoration notice, explicit discard, focus management, and draft sa
   }
 });
 
-test('draft discard preserves autofilled/edited fields, errors, hidden inputs, handles disabled storage and uncertain delivery across desktop and mobile', async ({
+test('draft discard preserves pre-populated/edited fields, errors, hidden inputs, handles disabled storage and uncertain delivery across desktop and mobile', async ({
   browser,
   baseURL,
   request,
@@ -6094,21 +6094,21 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
         .replace('{count}', numberFormat.format(count))
         .replace('{max}', numberFormat.format(2000));
     for (const viewport of viewports) {
-      // (i) Partial restore + independent autofill, unrelated error, hidden inputs, and unrelated storage key.
+      // (i) Partial restore + independently pre-populated fields, unrelated error, hidden inputs, and unrelated storage key.
       const context = await browser.newContext({
         baseURL,
         viewport: { width: viewport.width, height: viewport.height },
       });
       const page = await context.newPage();
       await page.addInitScript(() => {
-        if (window.name !== 'simulate-autofill') return;
+        if (window.name !== 'prepopulate-fields') return;
         window.name = '';
         const observer = new MutationObserver(() => {
           const fullName = document.getElementById('fullName') as HTMLInputElement | null;
           const email = document.getElementById('email') as HTMLInputElement | null;
           if (fullName && email) {
-            fullName.value = 'Autofilled Buyer';
-            email.value = 'bad-autofill-email';
+            fullName.value = 'Prepopulated Buyer';
+            email.value = 'bad-prepopulated-email';
             observer.disconnect();
           }
         });
@@ -6134,18 +6134,18 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
             message: 'Restored draft message only.',
           }),
         );
-        window.name = 'simulate-autofill';
+        window.name = 'prepopulate-fields';
       });
       await page.reload();
 
-      await expect(fullNameInput).toHaveValue('Autofilled Buyer');
-      await expect(emailInput).toHaveValue('bad-autofill-email');
+      await expect(fullNameInput).toHaveValue('Prepopulated Buyer');
+      await expect(emailInput).toHaveValue('bad-prepopulated-email');
       await expect(messageInput).toHaveValue('Restored draft message only.');
 
       if (f.draft) {
         await expect(notice).toBeVisible();
 
-        // Trigger an unrelated validation error on the independently autofilled email field
+        // Trigger an unrelated validation error on the pre-populated email field
         // and populate hidden honeypot + Turnstile hidden input before clicking discard.
         await emailInput.focus();
         await emailInput.blur();
@@ -6164,8 +6164,8 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
         await discard.click();
         await expect(notice).toBeHidden();
         await expect(messageInput).toHaveValue('');
-        await expect(fullNameInput).toHaveValue('Autofilled Buyer');
-        await expect(emailInput).toHaveValue('bad-autofill-email');
+        await expect(fullNameInput).toHaveValue('Prepopulated Buyer');
+        await expect(emailInput).toHaveValue('bad-prepopulated-email');
         await expect(page.locator('#email-error')).toBeVisible();
         await expect(emailInput).toHaveAttribute('aria-invalid', 'true');
         await expect(page.locator('[data-message-counter]')).toHaveText(expectedCounter(0));
@@ -6185,8 +6185,8 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
           website: 'honeypot-sentinel',
           turnstile: 'turnstile-sentinel',
           draft: {
-            fullName: 'Autofilled Buyer',
-            email: 'bad-autofill-email',
+            fullName: 'Prepopulated Buyer',
+            email: 'bad-prepopulated-email',
             message: '',
           },
           other: 'keep-intact',
@@ -6194,8 +6194,8 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
 
         // Reload: preserved fields survive and discarded message is not re-injected.
         await page.reload();
-        await expect(fullNameInput).toHaveValue('Autofilled Buyer');
-        await expect(emailInput).toHaveValue('bad-autofill-email');
+        await expect(fullNameInput).toHaveValue('Prepopulated Buyer');
+        await expect(emailInput).toHaveValue('bad-prepopulated-email');
         await expect(messageInput).toHaveValue('');
         expect(await page.evaluate(() => sessionStorage.getItem('unrelated-app-key'))).toBe(
           'keep-intact',
@@ -6337,6 +6337,64 @@ test('draft discard preserves autofilled/edited fields, errors, hidden inputs, h
         `${f.referenceLabel}: INQ-`,
       );
       await noStorageContext.close();
+    }
+  }
+});
+
+test('change event alone without input does not save inquiry draft or restore values on reload across desktop and mobile', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  const viewports = [
+    { name: 'desktop', width: 1280, height: 900 },
+    { name: 'mobile', width: 375, height: 812 },
+  ] as const;
+
+  for (const locale of site.locales) {
+    const f = form(site, locale);
+    const routePath = contactPath(site, locale);
+    for (const viewport of viewports) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+      });
+      const page = await context.newPage();
+      await mockWidget(page);
+      await page.goto(routePath);
+      await dismissConsent(page, site);
+
+      const notice = page.locator('[data-draft-notice]');
+      const fullNameInput = page.getByLabel(f.fullName, { exact: true });
+      const emailInput = page.getByLabel(f.email, { exact: true });
+      const messageInput = page.getByLabel(messageLabel(site, locale), { exact: true });
+
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+
+      await page.evaluate(() => {
+        const fullName = document.getElementById('fullName') as HTMLInputElement;
+        const email = document.getElementById('email') as HTMLInputElement;
+        fullName.value = 'Synthetic Buyer';
+        email.value = 'synthetic.buyer@example.test';
+        email.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      if (f.draft) await expect(notice).toBeHidden();
+      else await expect(notice).toHaveCount(0);
+
+      await page.reload();
+      await expect(fullNameInput).toHaveValue('');
+      await expect(emailInput).toHaveValue('');
+      await expect(messageInput).toHaveValue('');
+      expect(await page.evaluate(() => sessionStorage.getItem('inquiry-draft'))).toBeNull();
+      if (f.draft) await expect(notice).toBeHidden();
+      else await expect(notice).toHaveCount(0);
+
+      await context.close();
     }
   }
 });
