@@ -14,7 +14,7 @@ import {
   logsMatching,
   defaultState,
 } from './harness.mjs';
-import { derivedRoot, minimalPng } from './derived-site.mjs';
+import { derivedRoot, minimalPng, templateRoot } from './derived-site.mjs';
 import { loadSite, publishedArticles, testOfflineEnv } from './site-config.mjs';
 import {
   buildSitemapFixture,
@@ -52,7 +52,7 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
       'normalized shared payload, explicit IDs, exact Airtable fields, no security/unknown leakage',
       async () => {
         reset();
-        const { locales, localeTable } = await loadSite();
+        const { locales, localeTable } = await loadSite(templateRoot);
         const locale = locales.at(-1);
         const response = await action(h, {
           ...validInput,
@@ -214,7 +214,7 @@ test('actual built Astro Action in pinned workerd: security and delivery contrac
         // Static assets do not execute native form Actions: the asset router rejects
         // POST with 405 before reaching Astro (dynamic routes use the origin gate).
         reset();
-        const { locales, pathFor } = await loadSite();
+        const { locales, pathFor } = await loadSite(templateRoot);
         assert.equal(
           (
             await action(h, validInput, {
@@ -873,7 +873,7 @@ function assertSitemapEntryLastmod(entry, locale, key, pageContent) {
 
 // The template and a derived site (contact methods, logo, social links, company, own
 // copy) run the same Worker paths; expectations come from each build's own site config.
-for (const root of ['.', derivedRoot]) {
+for (const root of [templateRoot, derivedRoot]) {
   test(`static assets, SEO endpoints, health, 404 and client secret boundary (${root})`, async () => {
     const { site, locales, defaultLocale, pages, pathFor, canonical, pageContent } =
       await loadSite(root);

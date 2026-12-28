@@ -1,18 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { stringify as stringifyYaml } from 'yaml';
+import { astroBuildFlags, stageFixtureSite } from './derived-site.mjs';
 import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
 const decodeHtml = (text) =>
@@ -45,18 +38,7 @@ test('rendered Content Collections markdown handles multi-bold paragraphs, thema
 
   const fixture = mkdtempSync(join(tmpdir(), 'astro-markdown-'));
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
-      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-    }
-    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+    stageFixtureSite(fixture, checkout);
 
     for (const locale of locales) {
       const pageFile = join(fixture, `src/content/pages/${locale}/markdown-fixture.md`);
@@ -102,7 +84,7 @@ test('rendered Content Collections markdown handles multi-bold paragraphs, thema
 
     const result = spawnSync(
       process.execPath,
-      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         env: {

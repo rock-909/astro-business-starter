@@ -1,43 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import ts from 'typescript';
-import { appendExportedArrayElement, replaceExportedArrayInitializer } from './derived-site.mjs';
+import {
+  appendExportedArrayElement,
+  astroBuildFlags,
+  replaceExportedArrayInitializer,
+  stageFixtureSite,
+  writeOwnedFile,
+} from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
-import { loadSite, testBuildEnv } from './site-config.mjs';
+import { loadSite, testBuildEnv, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
 
-const buildMultiMenuFixture = ({ reordered = false, omitLogo = false } = {}) => {
+const buildMultiMenuFixture = async ({ reordered = false, omitLogo = false } = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'astro-submenu-active-'));
-  for (const name of [
-    'src',
-    'public',
-    'scripts',
-    'astro.config.mjs',
-    'wrangler.jsonc',
-    'tsconfig.json',
-    'package.json',
-  ]) {
-    cpSync(resolve('.', name), join(dir, name), { recursive: true });
-  }
-  symlinkSync(resolve('.', 'node_modules'), join(dir, 'node_modules'), 'dir');
+  stageFixtureSite(dir);
+  const templateSite = await loadSite(dir);
 
   if (omitLogo) {
     const siteDataPath = join(dir, 'src/site-data.json');
     const siteData = JSON.parse(readFileSync(siteDataPath, 'utf8'));
     if (siteData.brandAssets?.logo) delete siteData.brandAssets.logo;
-    writeFileSync(siteDataPath, JSON.stringify(siteData, null, 2));
+    writeOwnedFile(dir, siteDataPath, JSON.stringify(siteData, null, 2));
   }
 
   const routesPath = join(dir, 'src/site-routes.ts');
@@ -73,62 +60,61 @@ const buildMultiMenuFixture = ({ reordered = false, omitLogo = false } = {}) => 
     'navMenus',
     JSON.stringify(menus, null, 2),
   );
-  writeFileSync(routesPath, routesText);
+  writeOwnedFile(dir, routesPath, routesText);
 
   // Add content and menu labels for every configured locale in the checkout.
-  const baseSite = loadSite('.');
-  return baseSite.then(async (templateSite) => {
-    for (const locale of templateSite.locales) {
-      const pagesDir = join(dir, `src/content/pages/${locale}`);
-      mkdirSync(pagesDir, { recursive: true });
-      const contentFile = join(pagesDir, `${syntheticKey}.md`);
-      if (!existsSync(contentFile) && !existsSync(join(pagesDir, `${syntheticKey}.mdx`))) {
-        writeFileSync(
-          contentFile,
-          `---
+  for (const locale of templateSite.locales) {
+    const pagesDir = join(dir, `src/content/pages/${locale}`);
+    const contentFile = join(pagesDir, `${syntheticKey}.md`);
+    if (!existsSync(contentFile) && !existsSync(join(pagesDir, `${syntheticKey}.mdx`))) {
+      writeOwnedFile(
+        dir,
+        contentFile,
+        `---
 title: ${JSON.stringify(`Specs (${locale})`)}
 description: ${JSON.stringify(`Synthetic submenu-only page (${locale}).`)}
 updatedAt: '2026-10-01'
 seo:
   title: ${JSON.stringify(`Specs (${locale})`)}
-  description: ${JSON.stringify(`Synthetic page (${locale}).`)}
+  description: ${JSON.stringify(`Synthetic page (${locale})`)}
 ---
 
 ## Specs
 
 Synthetic submenu-only content for ${locale}.
 `,
-        );
-      }
-      const messagesPath = join(dir, `src/content/${locale}/messages.json`);
-      const messages = JSON.parse(readFileSync(messagesPath, 'utf8'));
-      messages.navigation.menus = {
-        ...(messages.navigation.menus && typeof messages.navigation.menus === 'object'
-          ? messages.navigation.menus
-          : {}),
-        'section-alpha': {
-          label: `Alpha ${locale}`,
-          groups: { docs: `Docs ${locale}`, external: `External ${locale}` },
-          links: { portal: `Portal ${locale}` },
-        },
-        'section-beta': {
-          label: `Beta ${locale}`,
-          groups: { shared: `Shared ${locale}` },
-        },
-      };
-      writeFileSync(messagesPath, JSON.stringify(messages, null, 2));
+      );
     }
+    const messagesPath = join(dir, `src/content/${locale}/messages.json`);
+    const messages = JSON.parse(readFileSync(messagesPath, 'utf8'));
+    messages.navigation.menus = {
+      ...(messages.navigation.menus && typeof messages.navigation.menus === 'object'
+        ? messages.navigation.menus
+        : {}),
+      'section-alpha': {
+        label: `Alpha ${locale}`,
+        groups: { docs: `Docs ${locale}`, external: `External ${locale}` },
+        links: { portal: `Portal ${locale}` },
+      },
+      'section-beta': {
+        label: `Beta ${locale}`,
+        groups: { shared: `Shared ${locale}` },
+      },
+    };
+    writeOwnedFile(dir, messagesPath, JSON.stringify(messages, null, 2));
+  }
 
-    const astroBin = resolve('.', 'node_modules/.bin/astro');
-    const build = spawnSync(astroBin, ['build'], {
-      cwd: dir,
-      env: { ...process.env, ...testBuildEnv },
-      encoding: 'utf8',
-    });
-    assert.equal(build.status, 0, `fixture astro build failed:\n${build.stdout}\n${build.stderr}`);
-    const site = await loadSite(dir, { ...process.env, ...testBuildEnv });
-    return { dir, site };
+  const astroBin = resolve('.', 'node_modules/astro/bin/astro.mjs');
+  const build = spawnSync(process.execPath, [astroBin, 'build', ...astroBuildFlags(dir)], {
+    cwd: dir,
+    env: { ...process.env, ...testBuildEnv, ...testOfflineEnv },
+    encoding: 'utf8',
+    ...testBuildSpawnOptions,
   });
+  assert.ifError(build.error);
+  assert.equal(build.status, 0, `fixture astro build failed:\n${build.stdout}\n${build.stderr}`);
+  const site = await loadSite(dir, { ...process.env, ...testBuildEnv });
+  return { dir, site };
 };
 
 const desktopTriggerAttrs = (html, menuKey) => {

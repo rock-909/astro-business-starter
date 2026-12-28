@@ -1,6 +1,7 @@
 node_modules/
 .astro/
 .wrangler/
+.test-build/
 dist/
 .dev.vars*
 !.dev.vars.example

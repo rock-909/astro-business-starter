@@ -1,5 +1,5 @@
 import { defineConfig } from '@playwright/test';
-import { derivedRoot } from './tests/derived-site.mjs';
+import { derivedRoot, templateRoot } from './tests/derived-site.mjs';
 import type { SiteOptions } from './tests/site-test';
 
 // TEST_PORT moves the four loopback servers (template app and control, derived app and
@@ -9,7 +9,7 @@ if (!Number.isInteger(base) || base < 1024 || base > 65532)
   throw new Error('TEST_PORT must be a port number from 1024 to 65532');
 const url = (offset: number) => `http://127.0.0.1:${base + offset}`;
 const servers = [
-  { name: 'template', root: '.', app: 0, control: 1 },
+  { name: 'template', root: templateRoot, app: 0, control: 1 },
   { name: 'derived', root: derivedRoot, app: 2, control: 3 },
 ];
 export default defineConfig<SiteOptions>({

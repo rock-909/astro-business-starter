@@ -7,11 +7,11 @@ import { securityHeaders } from '../src/security-headers.ts';
 import { locales, localizedPath, pages } from '../src/site-routes.ts';
 import { smokeIssues } from '../scripts/deploy-smoke.mjs';
 import { startHarness } from './harness.mjs';
-import { derivedRoot } from './derived-site.mjs';
+import { derivedRoot, templateRoot } from './derived-site.mjs';
 
 // Each build is checked by its own copy of the script, so the derived site's page and
 // language tables (English only, an extra About page) decide what is requested.
-for (const root of ['.', derivedRoot]) {
+for (const root of [templateRoot, derivedRoot]) {
   test(`deploy smoke passes against the built Worker without contacting a provider (${root})`, async () => {
     const script = pathToFileURL(resolve(root, 'scripts/deploy-smoke.mjs')).href;
     const { smokeIssues: smoke } = await import(script);
