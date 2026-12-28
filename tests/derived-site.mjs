@@ -609,7 +609,15 @@ const assertConfinedInputDir = (label, rawValue) => {
   }
 };
 
-const raw = typeof userConfig === 'function' ? await userConfig() : (userConfig ?? {});
+const modeFlagIndex = process.argv.indexOf('--mode');
+const mode =
+  modeFlagIndex !== -1 && process.argv[modeFlagIndex + 1]
+    ? process.argv[modeFlagIndex + 1]
+    : 'production';
+const raw =
+  typeof userConfig === 'function'
+    ? await userConfig({ command: 'build', mode })
+    : (userConfig ?? {});
 if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
   throw new Error('astro.config.mjs must export an object');
 }
@@ -648,6 +656,26 @@ export default {
 };
 `;
 
+const selectTestBuildConfigFile = (root) => {
+  let index = 0;
+  while (true) {
+    const candidate = index === 0 ? testBuildConfigFile : `astro.test-build.config.${index}.mjs`;
+    const candidatePath = join(root, candidate);
+    try {
+      const stat = lstatSync(candidatePath);
+      if (stat.isFile() && readFileSync(candidatePath, 'utf8') === confinedAstroConfigSource) {
+        return candidate;
+      }
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        return candidate;
+      }
+      throw error;
+    }
+    index += 1;
+  }
+};
+
 /**
  * Writes an owned Astro wrapper config inside a staged test root that confines `outDir`,
  * `cacheDir`, `build.client`, and `build.server` to `<root>` and fails closed on
@@ -657,8 +685,9 @@ export default {
  * @returns {string[]}
  */
 export function astroConfigFlags(root) {
-  writeOwnedFile(root, join(root, testBuildConfigFile), confinedAstroConfigSource);
-  return ['--config', testBuildConfigFile];
+  const configFile = selectTestBuildConfigFile(root);
+  writeOwnedFile(root, join(root, configFile), confinedAstroConfigSource);
+  return ['--config', configFile];
 }
 
 /**
@@ -673,6 +702,11 @@ export function astroBuildFlags(root) {
 const publicDirProbeSentinel = '__ASTRO_PUBLIC_DIR_JSON__';
 const astroConfigPublicDirProbe = `import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+const modeFlagIndex = process.argv.indexOf('--mode');
+const mode =
+  modeFlagIndex !== -1 && process.argv[modeFlagIndex + 1]
+    ? process.argv[modeFlagIndex + 1]
+    : 'production';
 const normalize = (value) => {
   if (value === undefined) return { set: false };
   if (value === false) return { set: true, disabled: true };
@@ -684,7 +718,7 @@ const mod = await import(pathToFileURL(resolve('astro.config.mjs')).href);
 const exported = mod.default;
 const raw =
   typeof exported === 'function'
-    ? await exported({ command: 'build', mode: 'production' })
+    ? await exported({ command: 'build', mode })
     : (exported ?? {});
 const isPlainObject = raw && typeof raw === 'object' && !Array.isArray(raw);
 const vite = isPlainObject ? raw.vite : undefined;
@@ -702,16 +736,14 @@ process.stdout.write('\\n${publicDirProbeSentinel}' + JSON.stringify(payload) + 
 const isRestrictedInputDirSegment = (segment) =>
   isPrivateEntry(segment) || excludedConfigImportRoots.has(segment);
 
-const readAstroConfigPublicDirs = (root, env = testBuildProcessEnv()) => {
-  const result = spawnSync(
-    process.execPath,
-    ['--input-type=module', '-e', astroConfigPublicDirProbe],
-    {
-      cwd: root,
-      encoding: 'utf8',
-      env,
-    },
-  );
+const readAstroConfigPublicDirs = (root, env = testBuildProcessEnv(), mode = 'production') => {
+  const args = ['--input-type=module', '-e', astroConfigPublicDirProbe];
+  if (mode && mode !== 'production') args.push('--', '--mode', mode);
+  const result = spawnSync(process.execPath, args, {
+    cwd: root,
+    encoding: 'utf8',
+    env,
+  });
   if (result.error || result.status !== 0) return null;
   const markerIndex = result.stdout.lastIndexOf(publicDirProbeSentinel);
   if (markerIndex === -1) return null;
@@ -783,9 +815,9 @@ const resolveConfinedPublicDir = (label, entry, root, repoRoot) => {
   return { relPath, sourceDir, realSourceDir };
 };
 
-const resolveConfiguredPublicDirs = (repo, root, { env, publicSourceRepo = repo } = {}) => {
+const resolveConfiguredPublicDirs = (repo, root, { env, mode, publicSourceRepo = repo } = {}) => {
   const repoRoot = resolve(publicSourceRepo);
-  const probe = readAstroConfigPublicDirs(root, env);
+  const probe = readAstroConfigPublicDirs(root, env, mode);
   const configuredPublic = probe?.publicDir?.set
     ? resolveConfinedPublicDir('publicDir', probe.publicDir, root, repoRoot)
     : null;
@@ -864,7 +896,7 @@ const stagePublicDirectory = (root, publicDirInfo, { filter } = {}) => {
 function stageSiteWithMeta(
   repo,
   targetRoot,
-  { filter, assertTestBuildDir = true, env, publicSourceRepo } = {},
+  { filter, assertTestBuildDir = true, env, mode, files, publicSourceRepo } = {},
 ) {
   if (assertTestBuildDir) assertOwnedTestBuildDir(repo);
   const root = resolve(repo, targetRoot);
@@ -901,8 +933,14 @@ function stageSiteWithMeta(
     }),
   );
   symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
+  if (files) {
+    for (const [file, content] of Object.entries(files)) {
+      writeOwnedFile(root, join(root, file), content);
+    }
+  }
   const { effectivePublicDirRel, publicDirsToStage } = resolveConfiguredPublicDirs(repo, root, {
     env,
+    mode,
     publicSourceRepo,
   });
   for (const publicDirInfo of publicDirsToStage) {
@@ -927,13 +965,19 @@ export function writeTemplateSite(repo = '.') {
  * staged root and its resolved private public directory.
  * @param {string} targetRoot
  * @param {string} [repo='.']
- * @param {{ env?: NodeJS.ProcessEnv; publicSourceRepo?: string }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv; mode?: string; files?: Record<string, string | Buffer>; publicSourceRepo?: string }} [options]
  * @returns {{ root: string; publicDir: string }}
  */
-export function stageFixtureSite(targetRoot, repo = '.', { env, publicSourceRepo } = {}) {
+export function stageFixtureSite(
+  targetRoot,
+  repo = '.',
+  { env, mode, files, publicSourceRepo } = {},
+) {
   const { root, effectivePublicDirRel } = stageSiteWithMeta(repo, targetRoot, {
     assertTestBuildDir: false,
     env,
+    mode,
+    files,
     publicSourceRepo,
   });
   return { root, publicDir: join(root, effectivePublicDirRel) };

@@ -1296,10 +1296,10 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
         Object.assign(env, scenario.env);
         stageFixtureSite(fixture, root, {
           env,
+          mode: scenario.mode,
+          files: scenario.files,
           ...(scenario.root ? { publicSourceRepo: checkout } : {}),
         });
-        for (const [file, text] of Object.entries(scenario.files))
-          writeOwnedFile(fixture, join(fixture, file), text);
         if (scenario.ready) {
           // Approves exactly the languages this copy ships.
           const legalReviewed = Object.fromEntries(contentLocales(fixture).map((l) => [l, true]));
@@ -4718,6 +4718,200 @@ test('stageFixtureSite, writeLaunchCopy, and saveBaseAstroConfig preserve owner 
     rmSync(expFixture, { recursive: true, force: true });
     rmSync(prodFixture, { recursive: true, force: true });
     rmSync(badFixture, { recursive: true, force: true });
+  }
+});
+
+test('dotenv-only loadEnv publicDir aligns with readiness builds and CLI wrapper preserves owner astro.test-build.config.mjs across template and derived builds', () => {
+  const checkout = resolve('.');
+  const astroBin = resolve('node_modules/astro/bin/astro.mjs');
+  const buildTestScript = resolve('scripts/build-test.mjs');
+  const dotenvRepo = mkdtempSync(join(tmpdir(), 'astro-dotenv-public-repo-'));
+  const blockedFixture = mkdtempSync(join(tmpdir(), 'astro-dotenv-blocked-'));
+  const readyFixture = mkdtempSync(join(tmpdir(), 'astro-dotenv-ready-'));
+  const shellOverrideFixture = mkdtempSync(join(tmpdir(), 'astro-dotenv-shell-'));
+  const externalDir = mkdtempSync(join(tmpdir(), 'astro-dotenv-external-'));
+  const externalFixture = mkdtempSync(join(tmpdir(), 'astro-dotenv-external-fix-'));
+  const wrapperRepo = mkdtempSync(join(tmpdir(), 'astro-wrapper-collision-repo-'));
+  try {
+    // 1. Owner config using Vite `loadEnv('production', process.cwd(), 'PUBLIC_')` to switch
+    // between `release-public` (production) and `preview-public` (other), plus an owner `.env`
+    // that must never be copied into staged fixtures.
+    stageFixtureSite(dotenvRepo, checkout);
+    mkdirSync(join(dotenvRepo, 'preview-public'), { recursive: true });
+    mkdirSync(join(dotenvRepo, 'release-public'), { recursive: true });
+    writeOwnedFile(dotenvRepo, join(dotenvRepo, 'preview-public/env-probe.txt'), 'preview-only\n');
+    writeOwnedFile(dotenvRepo, join(dotenvRepo, 'release-public/env-probe.txt'), 'release-only\n');
+    writeOwnedFile(
+      dotenvRepo,
+      join(dotenvRepo, '.env'),
+      'PUBLIC_APP_ENV=production\nOWNER_PRIVATE_TOKEN=must-not-stage\n',
+    );
+    const savedBase = saveBaseAstroConfig(dotenvRepo);
+    writeWrappedAstroConfig(dotenvRepo, savedBase, {
+      imports: ["import { loadEnv } from 'vite';"],
+      preamble: [
+        "const loadedPublicEnv = loadEnv('production', process.cwd(), 'PUBLIC_');",
+        "const resolvedPublicDir = loadedPublicEnv.PUBLIC_APP_ENV === 'production' ? './release-public' : './preview-public';",
+      ],
+      clearPublicDirs: true,
+      body: '  publicDir: resolvedPublicDir,',
+    });
+
+    const baseEnv = { ...process.env, ...testOfflineEnv };
+    delete baseEnv.PUBLIC_APP_ENV;
+    delete baseEnv.PUBLIC_SITE_URL;
+
+    // 1a. Dotenv-only production reaches the real readiness refusal (not missing publicDir).
+    const { publicDir: blockedPublicDir } = stageFixtureSite(blockedFixture, dotenvRepo, {
+      env: baseEnv,
+      files: {
+        '.env': 'PUBLIC_APP_ENV=production\nPUBLIC_SITE_URL=https://supplier.co.uk\n',
+      },
+    });
+    assert.equal(blockedPublicDir, join(blockedFixture, 'release-public'));
+    assert.doesNotMatch(readFileSync(join(blockedFixture, '.env'), 'utf8'), /OWNER_PRIVATE_TOKEN/);
+    const blockedBuild = spawnSync(
+      process.execPath,
+      [astroBin, 'build', ...astroBuildFlags(blockedFixture)],
+      { cwd: blockedFixture, env: baseEnv, encoding: 'utf8', ...testBuildSpawnOptions },
+    );
+    assert.ifError(blockedBuild.error);
+    assert.notEqual(blockedBuild.status, 0);
+    assert.match(blockedBuild.stdout + blockedBuild.stderr, /Production build blocked/);
+
+    // 1b. Dotenv-only production with launch-ready prerequisites succeeds and emits release-public.
+    const { publicDir: readyPublicDir } = stageFixtureSite(readyFixture, dotenvRepo, {
+      env: baseEnv,
+      files: {
+        '.env': Object.entries(productionPrerequisites)
+          .map(([key, value]) => `${key}=${value}`)
+          .join('\n'),
+      },
+    });
+    assert.equal(readyPublicDir, join(readyFixture, 'release-public'));
+    const legalReviewed = Object.fromEntries(contentLocales(readyFixture).map((l) => [l, true]));
+    writeOwnedFile(
+      readyFixture,
+      join(readyFixture, 'src/site-data.json'),
+      JSON.stringify({
+        ...launchIdentity,
+        readiness: { ...launchIdentity.readiness, legalReviewed },
+      }),
+    );
+    writeLaunchCopy(readyFixture);
+    const readyBuild = spawnSync(
+      process.execPath,
+      [astroBin, 'build', ...astroBuildFlags(readyFixture)],
+      { cwd: readyFixture, env: baseEnv, encoding: 'utf8', ...testBuildSpawnOptions },
+    );
+    assert.ifError(readyBuild.error);
+    assert.equal(readyBuild.status, 0, readyBuild.stdout + readyBuild.stderr);
+    assert.equal(
+      readFileSync(join(readyFixture, 'dist/client/env-probe.txt'), 'utf8'),
+      'release-only\n',
+    );
+
+    // 1c. Shell `PUBLIC_APP_ENV=experiment` overrides dotenv `production` and stages preview-public.
+    const shellExpEnv = {
+      ...baseEnv,
+      PUBLIC_APP_ENV: 'experiment',
+      PUBLIC_SITE_URL: 'https://shell.supplier.co.uk',
+    };
+    const { publicDir: shellPublicDir } = stageFixtureSite(shellOverrideFixture, dotenvRepo, {
+      env: shellExpEnv,
+      files: {
+        '.env': 'PUBLIC_APP_ENV=production\nPUBLIC_SITE_URL=https://dotenv.supplier.co.uk\n',
+      },
+    });
+    assert.equal(shellPublicDir, join(shellOverrideFixture, 'preview-public'));
+    const shellBuild = spawnSync(
+      process.execPath,
+      [astroBin, 'build', ...astroBuildFlags(shellOverrideFixture)],
+      { cwd: shellOverrideFixture, env: shellExpEnv, encoding: 'utf8', ...testBuildSpawnOptions },
+    );
+    assert.ifError(shellBuild.error);
+    assert.equal(shellBuild.status, 0, shellBuild.stdout + shellBuild.stderr);
+    assert.equal(
+      readFileSync(join(shellOverrideFixture, 'dist/client/env-probe.txt'), 'utf8'),
+      'preview-only\n',
+    );
+
+    // 1d. External `publicDir` still fails closed even with synthetic dotenv present.
+    writeWrappedAstroConfig(dotenvRepo, savedBase, {
+      clearPublicDirs: true,
+      body: `  publicDir: ${JSON.stringify(externalDir)},`,
+    });
+    assert.throws(
+      () =>
+        stageFixtureSite(externalFixture, dotenvRepo, {
+          env: baseEnv,
+          files: { '.env': 'PUBLIC_APP_ENV=production\n' },
+        }),
+      /Refusing to build with external publicDir outside staged test root/,
+    );
+
+    // 2. Owner `astro.config.mjs` re-exporting `./astro.test-build.config.mjs`: real
+    // `scripts/build-test.mjs` (template + derived check/build) selects a non-colliding
+    // CLI wrapper filename and preserves the owner's module verbatim in both staged roots.
+    stageFixtureSite(wrapperRepo, checkout);
+    let ownerWrapperModule;
+    if (hasEntry(join(wrapperRepo, 'astro.test-build.config.mjs'))) {
+      ownerWrapperModule = readFileSync(join(wrapperRepo, 'astro.test-build.config.mjs'), 'utf8');
+    } else {
+      const savedWrapperBase = saveBaseAstroConfig(wrapperRepo);
+      ownerWrapperModule = `export { default } from ${JSON.stringify(`./${savedWrapperBase}`)};\n`;
+      writeOwnedFile(
+        wrapperRepo,
+        join(wrapperRepo, 'astro.test-build.config.mjs'),
+        ownerWrapperModule,
+      );
+      writeOwnedFile(
+        wrapperRepo,
+        join(wrapperRepo, 'astro.config.mjs'),
+        "export { default } from './astro.test-build.config.mjs';\n",
+      );
+    }
+    const buildTestRes = spawnSync(process.execPath, [buildTestScript], {
+      cwd: wrapperRepo,
+      env: { ...process.env, ...testOfflineEnv },
+      encoding: 'utf8',
+      ...testBuildSpawnOptions,
+    });
+    assert.ifError(buildTestRes.error);
+    assert.equal(buildTestRes.status, 0, buildTestRes.stdout + buildTestRes.stderr);
+
+    const stagedTemplate = join(wrapperRepo, templateRoot);
+    const stagedDerived = join(wrapperRepo, derivedRoot);
+    assert.equal(
+      readFileSync(join(wrapperRepo, 'astro.test-build.config.mjs'), 'utf8'),
+      ownerWrapperModule,
+    );
+    assert.equal(
+      readFileSync(join(stagedTemplate, 'astro.test-build.config.mjs'), 'utf8'),
+      ownerWrapperModule,
+      'template build must preserve owner astro.test-build.config.mjs verbatim',
+    );
+    assert.equal(
+      readFileSync(join(stagedDerived, 'astro.test-build.config.mjs'), 'utf8'),
+      ownerWrapperModule,
+      'derived build must preserve owner astro.test-build.config.mjs verbatim',
+    );
+    const [, templateWrapperFile] = astroConfigFlags(stagedTemplate);
+    const [, derivedWrapperFile] = astroConfigFlags(stagedDerived);
+    assert.notEqual(templateWrapperFile, 'astro.test-build.config.mjs');
+    assert.notEqual(derivedWrapperFile, 'astro.test-build.config.mjs');
+    assert.ok(existsSync(join(stagedTemplate, templateWrapperFile)));
+    assert.ok(existsSync(join(stagedDerived, derivedWrapperFile)));
+    assert.ok(existsSync(join(stagedTemplate, 'dist/client/index.html')));
+    assert.ok(existsSync(join(stagedDerived, 'dist/client/index.html')));
+  } finally {
+    rmSync(dotenvRepo, { recursive: true, force: true });
+    rmSync(blockedFixture, { recursive: true, force: true });
+    rmSync(readyFixture, { recursive: true, force: true });
+    rmSync(shellOverrideFixture, { recursive: true, force: true });
+    rmSync(externalDir, { recursive: true, force: true });
+    rmSync(externalFixture, { recursive: true, force: true });
+    rmSync(wrapperRepo, { recursive: true, force: true });
   }
 });
 
