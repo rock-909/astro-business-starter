@@ -702,14 +702,14 @@ process.stdout.write('\\n${publicDirProbeSentinel}' + JSON.stringify(payload) + 
 const isRestrictedInputDirSegment = (segment) =>
   isPrivateEntry(segment) || excludedConfigImportRoots.has(segment);
 
-const readAstroConfigPublicDirs = (root) => {
+const readAstroConfigPublicDirs = (root, env = testBuildProcessEnv()) => {
   const result = spawnSync(
     process.execPath,
     ['--input-type=module', '-e', astroConfigPublicDirProbe],
     {
       cwd: root,
       encoding: 'utf8',
-      env: testBuildProcessEnv(),
+      env,
     },
   );
   if (result.error || result.status !== 0) return null;
@@ -783,9 +783,9 @@ const resolveConfinedPublicDir = (label, entry, root, repoRoot) => {
   return { relPath, sourceDir, realSourceDir };
 };
 
-const resolveConfiguredPublicDirs = (repo, root) => {
-  const repoRoot = resolve(repo);
-  const probe = readAstroConfigPublicDirs(root);
+const resolveConfiguredPublicDirs = (repo, root, { env, publicSourceRepo = repo } = {}) => {
+  const repoRoot = resolve(publicSourceRepo);
+  const probe = readAstroConfigPublicDirs(root, env);
   const configuredPublic = probe?.publicDir?.set
     ? resolveConfinedPublicDir('publicDir', probe.publicDir, root, repoRoot)
     : null;
@@ -861,7 +861,11 @@ const stagePublicDirectory = (root, publicDirInfo, { filter } = {}) => {
     writeOwnedFile(root, destination, readFileSync(realTarget));
 };
 
-function stageSiteWithMeta(repo, targetRoot, { filter, assertTestBuildDir = true } = {}) {
+function stageSiteWithMeta(
+  repo,
+  targetRoot,
+  { filter, assertTestBuildDir = true, env, publicSourceRepo } = {},
+) {
   if (assertTestBuildDir) assertOwnedTestBuildDir(repo);
   const root = resolve(repo, targetRoot);
   rmSync(root, { recursive: true, force: true });
@@ -897,7 +901,10 @@ function stageSiteWithMeta(repo, targetRoot, { filter, assertTestBuildDir = true
     }),
   );
   symlinkSync(resolve(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
-  const { effectivePublicDirRel, publicDirsToStage } = resolveConfiguredPublicDirs(repo, root);
+  const { effectivePublicDirRel, publicDirsToStage } = resolveConfiguredPublicDirs(repo, root, {
+    env,
+    publicSourceRepo,
+  });
   for (const publicDirInfo of publicDirsToStage) {
     stagePublicDirectory(root, publicDirInfo, { filter });
   }
@@ -920,11 +927,14 @@ export function writeTemplateSite(repo = '.') {
  * staged root and its resolved private public directory.
  * @param {string} targetRoot
  * @param {string} [repo='.']
+ * @param {{ env?: NodeJS.ProcessEnv; publicSourceRepo?: string }} [options]
  * @returns {{ root: string; publicDir: string }}
  */
-export function stageFixtureSite(targetRoot, repo = '.') {
+export function stageFixtureSite(targetRoot, repo = '.', { env, publicSourceRepo } = {}) {
   const { root, effectivePublicDirRel } = stageSiteWithMeta(repo, targetRoot, {
     assertTestBuildDir: false,
+    env,
+    publicSourceRepo,
   });
   return { root, publicDir: join(root, effectivePublicDirRel) };
 }
