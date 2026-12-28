@@ -85,7 +85,6 @@ async function renderStaticContentProbe(
 }
 
 const renderedIsolatedContactCache = new Map<string, Promise<Map<Locale, string>>>();
-const VIRTUAL_SITE_DATA_ID = '\0isolated-print-site-data';
 const ORIG_CONTACT_QUERY = '?__isolated_orig_contact';
 
 function safeRealpath(filePath: string): string {
@@ -113,13 +112,15 @@ async function renderIsolatedContactMains(
   const task = (async () => {
     // Read-only in-memory overlay: never copy src/ or write to any file in siteRoot
     // (eliminating any possibility of write-through across symlinks/hardlinks or mode changes),
-    // and keep wrapped contact modules anchored to their original directory via query forwarding
-    // so relative imports like `./contact.md?raw` or `./messages.json` resolve identically.
+    // keep site-data.json on its real .json id so Vite's native JSON transform preserves both
+    // default and top-level named exports, and keep wrapped contact modules anchored to their
+    // original directory via query forwarding so relative imports like `./contact.md?raw` or
+    // `./messages.json` resolve identically.
     const siteDataPath = resolve(absoluteRoot, 'src', 'site-data.json');
     const siteDataRealPath = safeRealpath(siteDataPath);
     const siteData = JSON.parse(readFileSync(siteDataPath, 'utf8')) as Record<string, unknown>;
     mutateSiteData(siteData);
-    const mutatedSiteDataModule = `export default ${JSON.stringify(siteData)};\n`;
+    const mutatedSiteDataJson = JSON.stringify(siteData);
 
     const contactOverridesByPath = new Map<
       string,
@@ -144,16 +145,13 @@ async function renderIsolatedContactMains(
       name: 'isolated-contact-print-overlay',
       enforce: 'pre',
       async resolveId(source, importer, options) {
-        if (source === VIRTUAL_SITE_DATA_ID) return VIRTUAL_SITE_DATA_ID;
+        if (contactOverridesByPath.size === 0) return null;
         if (contactOverridesByVirtualId.has(source)) return source;
         if (source.endsWith(ORIG_CONTACT_QUERY)) return source;
         const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
         if (!resolved) return null;
         const queryIdx = resolved.id.indexOf('?');
         const cleanId = queryIdx >= 0 ? resolved.id.slice(0, queryIdx) : resolved.id;
-        if (queryIdx < 0 && (cleanId === siteDataPath || cleanId === siteDataRealPath)) {
-          return VIRTUAL_SITE_DATA_ID;
-        }
         const contactOverride = contactOverridesByPath.get(cleanId);
         if (queryIdx < 0 && contactOverride) {
           contactOverridesByVirtualId.set(contactOverride.virtualId, {
@@ -165,8 +163,13 @@ async function renderIsolatedContactMains(
         return null;
       },
       load(id) {
-        if (id === VIRTUAL_SITE_DATA_ID) {
-          return mutatedSiteDataModule;
+        if (
+          !id.includes('?') &&
+          (id === siteDataPath ||
+            id === siteDataRealPath ||
+            (id.endsWith('.json') && safeRealpath(id) === siteDataRealPath))
+        ) {
+          return mutatedSiteDataJson;
         }
         const override = contactOverridesByVirtualId.get(id);
         if (override) {
