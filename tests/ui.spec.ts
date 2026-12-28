@@ -78,6 +78,55 @@ async function dismissConsent(page: Page, site: Site) {
 const form = (site: Site, locale: Locale) => site.messages(locale).inquiry.form;
 const messageLabel = (site: Site, locale: Locale) =>
   `${form(site, locale).message} (${form(site, locale).optional})`;
+const expectedPrivacyNoticeText = (site: Site, locale: Locale) => {
+  const t = site.messages(locale);
+  const { privacy, terms } = t.footer.sections.support;
+  return t.inquiry.form.privacyNotice.replace(/\{privacy\}|\{terms\}/g, (token) =>
+    token === '{privacy}' ? privacy : terms,
+  );
+};
+const expectedPrivacyNoticeLinks = (site: Site, locale: Locale) => {
+  const t = site.messages(locale);
+  const legal = {
+    '{privacy}': {
+      name: t.footer.sections.support.privacy,
+      href: site.pathFor(locale, 'privacy'),
+    },
+    '{terms}': {
+      name: t.footer.sections.support.terms,
+      href: site.pathFor(locale, 'terms'),
+    },
+  };
+  return (t.inquiry.form.privacyNotice.match(/\{privacy\}|\{terms\}/g) ?? []).map(
+    (token) => legal[token as keyof typeof legal],
+  );
+};
+async function postFormFocusTarget(page: Page, site: Site, locale: Locale) {
+  const inquiry = page.locator('form[data-inquiry-form]');
+  const privacyNotice = inquiry.locator('.privacy-notice');
+  const expectedText = expectedPrivacyNoticeText(site, locale);
+  expect(expectedText.trim().length).toBeGreaterThan(0);
+  await expect(privacyNotice).toBeVisible();
+  await expect(privacyNotice).toHaveText(expectedText);
+
+  const expectedLinks = expectedPrivacyNoticeLinks(site, locale);
+  const privacyLinks = privacyNotice.locator('a');
+  await expect(privacyLinks).toHaveCount(expectedLinks.length);
+  const [firstExpectedLink] = expectedLinks;
+  if (firstExpectedLink) {
+    const firstLink = privacyLinks.first();
+    await expect(firstLink).toHaveText(firstExpectedLink.name);
+    await expect(firstLink).toHaveAttribute('href', firstExpectedLink.href);
+    return firstLink;
+  }
+  const firstFooterControl = page
+    .getByRole('contentinfo')
+    .locator('a[href], button:not([disabled])')
+    .filter({ visible: true })
+    .first();
+  await expect(firstFooterControl).toBeVisible();
+  return firstFooterControl;
+}
 // Each language is offered under its own name, in the header menu on wide screens and in
 // the phone drawer below 52.5em (840px at 16px).
 const languageLink = (page: Page, site: Site, locale: Locale) =>
@@ -1054,21 +1103,24 @@ test('contact pages reflow on phones without horizontal scrolling', async ({ pag
       true,
     );
   }
-  const t = site.messages(homeLocale(site));
+  const locale = homeLocale(site);
+  const t = site.messages(locale);
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.goto(contactPath(site, homeLocale(site)));
+  await page.goto(contactPath(site, locale));
   await dismissConsent(page, site);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  const { privacy, terms } = t.footer.sections.support;
-  await expect(page.locator('.privacy-notice')).toHaveText(
-    t.inquiry.form.privacyNotice.replace('{privacy}', privacy).replace('{terms}', terms),
-  );
-  const legalLinks = { '{privacy}': privacy, '{terms}': terms };
-  await expect(page.locator('.privacy-notice a')).toHaveText(
-    (t.inquiry.form.privacyNotice.match(/\{privacy\}|\{terms\}/g) ?? []).map(
-      (placeholder) => legalLinks[placeholder as keyof typeof legalLinks],
-    ),
-  );
+  const privacyNotice = page.locator('.privacy-notice');
+  const expectedNoticeText = expectedPrivacyNoticeText(site, locale);
+  expect(expectedNoticeText.trim().length).toBeGreaterThan(0);
+  await expect(privacyNotice).toBeVisible();
+  await expect(privacyNotice).toHaveText(expectedNoticeText);
+  const expectedLinks = expectedPrivacyNoticeLinks(site, locale);
+  const privacyLinks = privacyNotice.locator('a');
+  await expect(privacyLinks).toHaveCount(expectedLinks.length);
+  await expect(privacyLinks).toHaveText(expectedLinks.map((link) => link.name));
+  for (const [index, expected] of expectedLinks.entries()) {
+    await expect(privacyLinks.nth(index)).toHaveAttribute('href', expected.href);
+  }
   // In-site links and buttons carry no external-link arrow; only new-tab social links do.
   await expect(page.locator('[data-submit]')).toHaveText(t.inquiry.form.submit);
 });
@@ -2339,7 +2391,33 @@ test('footer links are grey without an underline and darken on hover; in-content
     await settled(page);
   }
   // Links inside sentences are foreground text with a lighter underline that darkens on hover.
-  const inContent = page.locator('.privacy-notice a').first();
+  const privacyNotice = page.locator('.privacy-notice');
+  const expectedNoticeText = expectedPrivacyNoticeText(site, locale);
+  expect(expectedNoticeText.trim().length).toBeGreaterThan(0);
+  await expect(privacyNotice).toBeVisible();
+  await expect(privacyNotice).toHaveText(expectedNoticeText);
+
+  const expectedLinks = expectedPrivacyNoticeLinks(site, locale);
+  const privacyLinks = privacyNotice.locator('a');
+  await expect(privacyLinks).toHaveCount(expectedLinks.length);
+
+  let inContent: ReturnType<Page['locator']>;
+  if (expectedLinks.length > 0) {
+    for (const [index, expected] of expectedLinks.entries()) {
+      const link = privacyLinks.nth(index);
+      await expect(link).toHaveText(expected.name);
+      await expect(link).toHaveAttribute('href', expected.href);
+    }
+    inContent = privacyLinks.first();
+  } else {
+    await page.goto(site.pathFor(locale, 'home'));
+    await dismissConsent(page, site);
+    await page.mouse.move(0, 0);
+    await settled(page);
+    inContent = page.locator('main').getByRole('link', { name: t.home.contactLink, exact: true });
+    await expect(inContent).toBeVisible();
+    await expect(inContent).toHaveAttribute('href', contactPath(site, locale));
+  }
   const resting = await look(inContent);
   expect(resting).toMatchObject({ color: foreground, underline: 'underline' });
   expect(resting.decoration).not.toBe(foreground);
@@ -4934,9 +5012,7 @@ test('keyboard and assistive tech never reach the honeypot field', async ({ page
   await expect(honeypot.locator('..')).toHaveAttribute('aria-hidden', 'true');
 
   await page.getByLabel(f.fullName, { exact: true }).focus();
-  const privacy = inquiry.getByRole('link', {
-    name: site.messages(locale).footer.sections.support.privacy,
-  });
+  const postFormTarget = await postFormFocusTarget(page, site, locale);
   const visited: string[] = [];
   for (let presses = 0; presses < 12; presses++) {
     await page.keyboard.press('Tab');
@@ -4945,11 +5021,11 @@ test('keyboard and assistive tech never reach the honeypot field', async ({ page
         () => document.activeElement?.id || document.activeElement?.tagName || '',
       ),
     );
-    if (await privacy.evaluate((link) => link === document.activeElement)) break;
+    if (await postFormTarget.evaluate((el) => el === document.activeElement)) break;
   }
   expect(visited).toContain('message');
   expect(visited).not.toContain('website');
-  await expect(privacy).toBeFocused();
+  await expect(postFormTarget).toBeFocused();
 });
 
 test('session draft survives refresh and a legal-page round trip', async ({ page, site }) => {
@@ -6674,7 +6750,7 @@ test('keyboard Turnstile retry keeps visible focus across loading, re-failure, s
     const status = page.locator('[data-verification-status]');
     const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
     const submit = page.getByRole('button', { name: f.submit, exact: true });
-    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+    const postSubmitTarget = await postFormFocusTarget(page, site, locale);
 
     await expect(status).toHaveText(f.turnstile.loadFailed);
     await expect(retry).toBeVisible();
@@ -6698,13 +6774,13 @@ test('keyboard Turnstile retry keeps visible focus across loading, re-failure, s
     await page.keyboard.press('Tab');
     await assertVisibleFocus(retry, forcedColors);
 
-    // 2) Loading state -> next Tab reaches privacy link, and user-moved focus is NOT stolen on success.
+    // 2) Loading state -> next Tab reaches post-submit target, and user-moved focus is NOT stolen on success.
     nextMode = 'hold-then-ok';
     await page.keyboard.press('Enter');
     await expect(status).toHaveText(f.turnstile.loading);
     await assertVisibleFocus(status, forcedColors);
     await page.keyboard.press('Tab');
-    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+    await assertVisibleFocus(postSubmitTarget, forcedColors);
 
     await fullNameField.focus();
     await expect(fullNameField).toBeFocused();
@@ -6713,7 +6789,7 @@ test('keyboard Turnstile retry keeps visible focus across loading, re-failure, s
     await expect(submit).toBeEnabled();
     await expect(fullNameField).toBeFocused();
 
-    // 3) Success while status still holds focus -> focus moves to enabled submit, next Tab reaches privacy link.
+    // 3) Success while status still holds focus -> focus moves to enabled submit, next Tab reaches post-submit target.
     nextMode = 'error';
     await page.goto(contactPath(site, locale), { waitUntil: 'domcontentloaded' });
     await dismissConsent(page, site);
@@ -6732,7 +6808,7 @@ test('keyboard Turnstile retry keeps visible focus across loading, re-failure, s
     await expect(submit).toBeEnabled();
     await assertVisibleFocus(submit, forcedColors);
     await page.keyboard.press('Tab');
-    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+    await assertVisibleFocus(postSubmitTarget, forcedColors);
   }
 });
 
@@ -6798,7 +6874,7 @@ test('late Turnstile auto-recovery preserves visible focus without trapping on h
     const status = page.locator('[data-verification-status]');
     const retry = page.getByRole('button', { name: f.turnstile.retry, exact: true });
     const submit = page.getByRole('button', { name: f.submit, exact: true });
-    const firstPrivacyLink = page.locator('.privacy-notice a').first();
+    const postSubmitTarget = await postFormFocusTarget(page, site, locale);
 
     await page.clock.fastForward(10_001);
     await expect(status).toHaveText(f.turnstile.loadFailed);
@@ -6815,7 +6891,7 @@ test('late Turnstile auto-recovery preserves visible focus without trapping on h
     await expect(submit).toBeEnabled();
     await assertVisibleFocus(submit, forcedColors);
     await page.keyboard.press('Tab');
-    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+    await assertVisibleFocus(postSubmitTarget, forcedColors);
 
     // 2) Post-mount silent timeout -> user Tabs to retry without pressing Enter -> late callback recovers.
     await page.unroute(turnstileUrl);
@@ -6848,7 +6924,7 @@ test('late Turnstile auto-recovery preserves visible focus without trapping on h
     await expect(submit).toBeEnabled();
     await assertVisibleFocus(submit, forcedColors);
     await page.keyboard.press('Tab');
-    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+    await assertVisibleFocus(postSubmitTarget, forcedColors);
 
     // 3) Hidden <input type="hidden" name="cf-turnstile-response"> in widget slot does not trap focus.
     await page.unroute(turnstileUrl);
@@ -6882,7 +6958,7 @@ test('late Turnstile auto-recovery preserves visible focus without trapping on h
     await expect(submit).toBeDisabled();
     await assertVisibleFocus(messageField, forcedColors);
     await page.keyboard.press('Tab');
-    await assertVisibleFocus(firstPrivacyLink, forcedColors);
+    await assertVisibleFocus(postSubmitTarget, forcedColors);
 
     // 4) Non-stealing: if user moves focus away from retry before late recovery fires, keep their focus.
     heldScript = new Promise<void>((resolve) => {
