@@ -1736,3 +1736,416 @@ test('footer columns and cookie settings control stay within visualViewport acro
     await context.close();
   }
 });
+
+const mobileDrawerViewports = [
+  { width: 320, height: 568 },
+  { width: 375, height: 812 },
+  { width: 390, height: 844 },
+] as const;
+
+const mobileDrawerFontSizes = [
+  { label: '100%', standard: 16, fixed: 13 },
+  { label: '200%', standard: 32, fixed: 26 },
+] as const;
+
+async function assertMobileDrawerGeometry(page: Page, contextLabel: string) {
+  const metrics = await page.evaluate(() => {
+    const drawer = document.querySelector<HTMLDialogElement>('dialog[data-mobile-drawer]');
+    if (!drawer) return null;
+    const drawerRect = drawer.getBoundingClientRect();
+    const drawerStyle = getComputedStyle(drawer);
+    const borderLeft = parseFloat(drawerStyle.borderLeftWidth) || 0;
+    const innerLeft = drawerRect.left + borderLeft;
+    const innerRight = innerLeft + drawer.clientWidth;
+
+    const ctaRow = drawer.querySelector<HTMLElement>('.mobile-cta');
+    const ctaRowRect = ctaRow?.getBoundingClientRect() ?? null;
+    const cta = drawer.querySelector<HTMLElement>('.mobile-cta .button');
+    const ctaRect = cta?.getBoundingClientRect() ?? null;
+    const ctaTextRects: { left: number; right: number; top: number; bottom: number }[] = [];
+    if (cta) {
+      const walker = document.createTreeWalker(cta, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node) {
+        if (node.textContent?.trim()) {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (rect.width > 0 && rect.height > 0) {
+              ctaTextRects.push({
+                left: rect.left,
+                right: rect.right,
+                top: rect.top,
+                bottom: rect.bottom,
+              });
+            }
+          }
+        }
+        node = walker.nextNode();
+      }
+    }
+    const controls = [
+      ...drawer.querySelectorAll<Element>(
+        '.mobile-nav-item, .mobile-language-label, .mobile-nav-item svg.chevron, .mobile-cta .button, .mobile-sub-link, .mobile-language-option',
+      ),
+    ]
+      .filter((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      })
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          selector: `${el.tagName.toLowerCase()}${el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).join('.') : ''}`,
+          text: el.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+          left: rect.left,
+          right: rect.right,
+          scrollWidth: el instanceof HTMLElement ? el.scrollWidth : 0,
+          clientWidth: el instanceof HTMLElement ? el.clientWidth : 0,
+        };
+      });
+
+    return {
+      drawerScrollWidth: drawer.scrollWidth,
+      drawerClientWidth: drawer.clientWidth,
+      innerLeft,
+      innerRight,
+      ctaRowScrollWidth: ctaRow?.scrollWidth ?? 0,
+      ctaRowClientWidth: ctaRow?.clientWidth ?? 0,
+      ctaRowLeft: ctaRowRect?.left ?? 0,
+      ctaRowRight: ctaRowRect?.right ?? 0,
+      ctaScrollWidth: cta?.scrollWidth ?? 0,
+      ctaClientWidth: cta?.clientWidth ?? 0,
+      ctaLeft: ctaRect?.left ?? 0,
+      ctaRight: ctaRect?.right ?? 0,
+      ctaTextRects,
+      controls,
+    };
+  });
+
+  expect(metrics, `${contextLabel}: mobile drawer present`).not.toBeNull();
+  if (!metrics) return;
+
+  expect(
+    metrics.drawerScrollWidth,
+    `${contextLabel}: drawer scrollWidth (${metrics.drawerScrollWidth}) <= clientWidth (${metrics.drawerClientWidth})`,
+  ).toBeLessThanOrEqual(metrics.drawerClientWidth);
+
+  if (metrics.ctaRowClientWidth > 0) {
+    expect(
+      metrics.ctaRowScrollWidth,
+      `${contextLabel}: .mobile-cta scrollWidth (${metrics.ctaRowScrollWidth}) <= clientWidth (${metrics.ctaRowClientWidth})`,
+    ).toBeLessThanOrEqual(metrics.ctaRowClientWidth);
+    expect(
+      metrics.ctaRowLeft,
+      `${contextLabel}: .mobile-cta left (${metrics.ctaRowLeft.toFixed(1)}) >= drawer innerLeft (${metrics.innerLeft.toFixed(1)})`,
+    ).toBeGreaterThanOrEqual(metrics.innerLeft - 0.5);
+    expect(
+      metrics.ctaRowRight,
+      `${contextLabel}: .mobile-cta right (${metrics.ctaRowRight.toFixed(1)}) <= drawer innerRight (${metrics.innerRight.toFixed(1)})`,
+    ).toBeLessThanOrEqual(metrics.innerRight + 0.5);
+  }
+
+  expect(
+    metrics.ctaScrollWidth,
+    `${contextLabel}: .mobile-cta .button scrollWidth (${metrics.ctaScrollWidth}) <= clientWidth (${metrics.ctaClientWidth})`,
+  ).toBeLessThanOrEqual(metrics.ctaClientWidth);
+
+  if (metrics.ctaClientWidth > 0) {
+    expect(
+      metrics.ctaTextRects.length,
+      `${contextLabel}: .mobile-cta .button renders visible text rects`,
+    ).toBeGreaterThan(0);
+    for (const [index, textRect] of metrics.ctaTextRects.entries()) {
+      expect(
+        textRect.left,
+        `${contextLabel}: .mobile-cta .button text rect #${index} left (${textRect.left.toFixed(1)}) >= button left (${metrics.ctaLeft.toFixed(1)})`,
+      ).toBeGreaterThanOrEqual(metrics.ctaLeft - 0.5);
+      expect(
+        textRect.right,
+        `${contextLabel}: .mobile-cta .button text rect #${index} right (${textRect.right.toFixed(1)}) <= button right (${metrics.ctaRight.toFixed(1)})`,
+      ).toBeLessThanOrEqual(metrics.ctaRight + 0.5);
+      expect(
+        textRect.left,
+        `${contextLabel}: .mobile-cta .button text rect #${index} left (${textRect.left.toFixed(1)}) >= drawer innerLeft (${metrics.innerLeft.toFixed(1)})`,
+      ).toBeGreaterThanOrEqual(metrics.innerLeft - 0.5);
+      expect(
+        textRect.right,
+        `${contextLabel}: .mobile-cta .button text rect #${index} right (${textRect.right.toFixed(1)}) <= drawer innerRight (${metrics.innerRight.toFixed(1)})`,
+      ).toBeLessThanOrEqual(metrics.innerRight + 0.5);
+    }
+  }
+
+  expect(metrics.controls.length, `${contextLabel}: visible drawer controls`).toBeGreaterThan(0);
+  for (const control of metrics.controls) {
+    expect(
+      control.left,
+      `${contextLabel}: ${control.selector} ("${control.text}") left (${control.left.toFixed(1)}) >= drawer innerLeft (${metrics.innerLeft.toFixed(1)})`,
+    ).toBeGreaterThanOrEqual(metrics.innerLeft - 0.5);
+    expect(
+      control.right,
+      `${contextLabel}: ${control.selector} ("${control.text}") right (${control.right.toFixed(1)}) <= drawer innerRight (${metrics.innerRight.toFixed(1)})`,
+    ).toBeLessThanOrEqual(metrics.innerRight + 0.5);
+    if (control.clientWidth > 0) {
+      expect(
+        control.scrollWidth,
+        `${contextLabel}: ${control.selector} ("${control.text}") scrollWidth (${control.scrollWidth}) <= clientWidth (${control.clientWidth})`,
+      ).toBeLessThanOrEqual(control.clientWidth);
+    }
+  }
+}
+
+async function assertMobileDrawerAtRoute(
+  page: Page,
+  site: Site,
+  url: string,
+  locale: (typeof site.locales)[number],
+  label: string,
+  inputMode: 'keyboard' | 'touch',
+) {
+  await page.goto(url);
+  const openButton = page.locator('[data-mobile-open]');
+  await expect(openButton, `${label}: mobile menu button visible`).toBeVisible();
+
+  if (inputMode === 'keyboard') {
+    await openButton.focus();
+    await page.keyboard.press('Enter');
+  } else {
+    await openButton.tap();
+  }
+
+  const drawer = page.locator('dialog[data-mobile-drawer]');
+  await expect(drawer, `${label}: mobile drawer visible`).toBeVisible();
+
+  await assertMobileDrawerGeometry(page, `${label} (closed disclosures)`);
+
+  const groups = drawer.locator('.mobile-group');
+  await expect(groups, `${label}: submenu count matches site.navMenus`).toHaveCount(
+    site.navMenus.length,
+  );
+  for (const [index, menu] of site.navMenus.entries()) {
+    const group = groups.nth(index);
+    const summary = group.locator('> summary.mobile-nav-item');
+    await expect(summary, `${label}: submenu "${menu.key}" label`).toContainText(
+      site.menuLabels(locale, menu).label,
+    );
+    if (inputMode === 'keyboard') {
+      await summary.focus();
+      await page.keyboard.press('Enter');
+    } else {
+      await summary.tap();
+    }
+    await expect(group, `${label}: submenu "${menu.key}" expanded`).toHaveAttribute('open', '');
+    await summary.locator('.chevron').evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((animation) => animation.finished));
+    });
+    await assertMobileDrawerGeometry(page, `${label} (submenu "${menu.key}" open)`);
+  }
+
+  if (site.locales.length > 1) {
+    const langDetails = drawer.locator('.mobile-language');
+    const langSummary = langDetails.locator('> summary.mobile-nav-item');
+    await expect(langSummary, `${label}: language switcher visible`).toBeVisible();
+    if (inputMode === 'keyboard') {
+      await langSummary.focus();
+      await page.keyboard.press('Enter');
+    } else {
+      await langSummary.tap();
+    }
+    await expect(langDetails, `${label}: language switcher expanded`).toHaveAttribute('open', '');
+    await langSummary.locator('.chevron').evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((animation) => animation.finished));
+    });
+    await assertMobileDrawerGeometry(page, `${label} (language switcher open)`);
+  } else {
+    await expect(
+      drawer.locator('.mobile-language'),
+      `${label}: language switcher omitted on single-locale site`,
+    ).toHaveCount(0);
+  }
+
+  if (inputMode === 'keyboard') {
+    const visibleFocusableCount = await drawer.evaluate((el) => {
+      const candidates = [
+        ...el.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+        ),
+      ];
+      return candidates.filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      }).length;
+    });
+    expect(visibleFocusableCount, `${label}: focusable controls in drawer`).toBeGreaterThan(0);
+
+    const closeButton = drawer.locator('[data-mobile-close]');
+    await closeButton.focus();
+    const visited = new Set<string>();
+    for (let step = 0; step < visibleFocusableCount; step += 1) {
+      const activeKey = await drawer.evaluate((el) => {
+        const active = document.activeElement;
+        if (!active || !el.contains(active)) return null;
+        return `${active.tagName}:${active.textContent?.replace(/\s+/g, ' ').trim() ?? ''}`;
+      });
+      expect(activeKey, `${label}: focus remains inside drawer at step ${step}`).not.toBeNull();
+      if (activeKey) visited.add(activeKey);
+      await page.keyboard.press('Tab');
+    }
+    expect(visited.size, `${label}: Tab traverses multiple drawer controls`).toBeGreaterThan(1);
+
+    await page.keyboard.press('Escape');
+    await expect(drawer, `${label}: Escape closes drawer`).toBeHidden();
+    await expect(openButton, `${label}: Escape restores focus to [data-mobile-open]`).toBeFocused();
+  } else {
+    await drawer.locator('[data-mobile-close]').tap();
+    await expect(drawer, `${label}: touch close hides drawer`).toBeHidden();
+  }
+}
+
+test('mobile drawer wraps controls without clipping or horizontal overflow at 100% and 200% text resize across keyboard and touch', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  test.setTimeout(90_000);
+
+  for (const inputMode of ['keyboard', 'touch'] as const) {
+    const context = await browser.newContext({
+      baseURL,
+      hasTouch: inputMode === 'touch',
+    });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+
+    try {
+      for (const fontSize of mobileDrawerFontSizes) {
+        await cdp.send('Page.setFontSizes', {
+          fontSizes: { standard: fontSize.standard, fixed: fontSize.fixed },
+        });
+
+        for (const viewport of mobileDrawerViewports) {
+          await page.setViewportSize(viewport);
+          for (const locale of site.locales) {
+            const url = site.pathFor(locale, 'home');
+            await assertMobileDrawerAtRoute(
+              page,
+              site,
+              url,
+              locale,
+              `${locale} ${fontSize.label} ${viewport.width}x${viewport.height} ${inputMode}`,
+              inputMode,
+            );
+          }
+        }
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('mobile drawer wraps longer spaced and unbroken localized navigation, language, and CTA labels at 100% and 200% text resize', async ({
+  browser,
+  baseURL,
+  site,
+}) => {
+  test.setTimeout(90_000);
+
+  const variants = [
+    {
+      name: 'long-spaced',
+      nav: 'Industrial Manufacturing Overview',
+      cta: 'Request a Comprehensive Enterprise Quotation',
+      language: 'Preferred Display Language',
+    },
+    {
+      name: 'long-unbroken',
+      nav: 'Industrieproduktionsübersicht',
+      cta: 'Produktkonfigurationsanfrage',
+      language: 'SpracheinstellungenAuswahl',
+    },
+  ] as const;
+
+  const hasDirectNavLink = site.pages.some(
+    (item) => 'nav' in item && item.nav === 'main' && item.key !== 'contact',
+  );
+
+  const rewriteDrawerHtml = (
+    html: string,
+    variant: (typeof variants)[number],
+    routePath: string,
+  ) => {
+    let updated = hasDirectNavLink
+      ? html.replace(
+          /(<a[^>]*class="mobile-nav-item"[^>]*>)[\s\S]*?(<\/a>)/,
+          (_, open: string, close: string) => `${open}${variant.nav}${close}`,
+        )
+      : html.replace(
+          /(<nav[^>]*id="mobile-navigation"[^>]*>\s*<ul[^>]*>)/,
+          (_, open: string) =>
+            `${open}<li><a class="mobile-nav-item" href="${routePath}" data-test-fixture-nav-link="true">${variant.nav}</a></li>`,
+        );
+    updated = updated.replace(
+      /(<li[^>]*class="mobile-cta"[^>]*>\s*<a[^>]*class="button"[^>]*>)[\s\S]*?(<\/a>)/,
+      (_, open: string, close: string) => `${open}${variant.cta}${close}`,
+    );
+    updated = updated.replace(
+      /(<details[^>]*class="mobile-language"[^>]*>[\s\S]*?<span[^>]*class="mobile-language-label"[^>]*>[\s\S]*?<\/svg>)[\s\S]*?(<\/span>)/,
+      (_, open: string, close: string) => `${open}${variant.language}${close}`,
+    );
+    return updated;
+  };
+
+  for (const inputMode of ['keyboard', 'touch'] as const) {
+    const context = await browser.newContext({
+      baseURL,
+      hasTouch: inputMode === 'touch',
+    });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+
+    try {
+      for (const variant of variants) {
+        const locale = site.locales[0];
+        const routePath = site.pathFor(locale, 'home');
+        const routeHandler = async (route: Parameters<Parameters<Page['route']>[1]>[0]) => {
+          if (route.request().resourceType() !== 'document') return route.continue();
+          const response = await route.fetch();
+          const html = rewriteDrawerHtml(await response.text(), variant, routePath);
+          await route.fulfill({ response, body: html });
+        };
+
+        await page.route((url) => url.pathname === routePath, routeHandler);
+        try {
+          for (const fontSize of mobileDrawerFontSizes) {
+            await cdp.send('Page.setFontSizes', {
+              fontSizes: { standard: fontSize.standard, fixed: fontSize.fixed },
+            });
+            for (const viewport of [
+              { width: 320, height: 568 },
+              { width: 390, height: 844 },
+            ]) {
+              await page.setViewportSize(viewport);
+              const label = `${variant.name} (${locale}) ${fontSize.label} ${viewport.width}x${viewport.height} ${inputMode}`;
+              await assertMobileDrawerAtRoute(page, site, routePath, locale, label, inputMode);
+
+              // Confirm the document-route fixture actually applied to the rendered drawer.
+              const drawer = page.locator('dialog[data-mobile-drawer]');
+              await expect(drawer.locator('a.mobile-nav-item').first()).toHaveText(variant.nav);
+              await expect(drawer.locator('.mobile-cta .button')).toHaveText(variant.cta);
+              if (site.locales.length > 1) {
+                await expect(
+                  drawer.locator('.mobile-language > summary .mobile-language-label').first(),
+                ).toContainText(variant.language);
+              }
+            }
+          }
+        } finally {
+          await page.unroute((url) => url.pathname === routePath, routeHandler);
+        }
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
