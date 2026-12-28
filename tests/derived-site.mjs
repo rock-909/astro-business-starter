@@ -806,7 +806,21 @@ const resolveConfiguredPublicDirs = (repo, root) => {
   }
 
   const defaultSource = resolve(repoRoot, 'public');
-  const defaultStat = lstatSync(defaultSource);
+  let defaultStat;
+  try {
+    defaultStat = lstatSync(defaultSource);
+  } catch (error) {
+    if (
+      !probe &&
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    ) {
+      return { effectivePublicDirRel: 'public', publicDirsToStage: [] };
+    }
+    throw error;
+  }
   if (defaultStat.isSymbolicLink()) {
     throw new Error(`Refusing to stage symlinked entry "public": ${defaultSource}`);
   }

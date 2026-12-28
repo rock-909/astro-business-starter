@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { assertValidMessages, assertValidSiteConfig } from '../src/site-schema.ts';
@@ -1289,18 +1289,10 @@ test('real Astro builds use dotenv, mode files and shell precedence for launch r
       const fixture = mkdtempSync(join(tmpdir(), 'astro-config-'));
       const root = scenario.root ?? checkout;
       try {
-        for (const name of [
-          'src',
-          'public',
-          'scripts',
-          'astro.config.mjs',
-          'wrangler.jsonc',
-          'tsconfig.json',
-          'package.json',
-        ]) {
-          cpSync(join(root, name), join(fixture, name), { recursive: true });
+        const { publicDir: fixturePublicDir } = stageFixtureSite(fixture, root);
+        if (fixturePublicDir !== join(fixture, 'public') && existsSync(join(root, 'public'))) {
+          cpSync(join(root, 'public'), join(fixture, 'public'), { recursive: true });
         }
-        symlinkSync(join(root, 'node_modules'), join(fixture, 'node_modules'), 'dir');
         for (const [file, text] of Object.entries(scenario.files))
           writeFileSync(join(fixture, file), text);
         if (scenario.ready) {
@@ -1649,18 +1641,7 @@ test('optional metadata.seo.title falls back to localized metadata.title without
   const checkout = resolve('.');
   const fixture = mkdtempSync(join(tmpdir(), 'astro-seo-title-'));
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
-      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-    }
-    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+    stageFixtureSite(fixture, checkout);
 
     // Freeze only the local fixture's brand/template and three regression pages so an owner
     // checkout's custom titleTemplate, &-bearing copy, or extra pages (e.g. about/product) still verify.
@@ -2682,18 +2663,7 @@ test('inquiry form selects unknownNoEmail only when contact email is unset, and 
   ]) {
     const fixture = mkdtempSync(join(tmpdir(), 'astro-unknown-copy-'));
     try {
-      for (const name of [
-        'src',
-        'public',
-        'scripts',
-        'astro.config.mjs',
-        'wrangler.jsonc',
-        'tsconfig.json',
-        'package.json',
-      ]) {
-        cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-      }
-      symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+      stageFixtureSite(fixture, checkout);
       writeFileSync(
         join(fixture, 'src/site-data.json'),
         JSON.stringify({ ...identity, contact: { ...identity.contact, email } }),
@@ -2914,25 +2884,14 @@ test('custom footer navigation and support labels are preserved, fall back when 
   };
   const createFooterLabelsFixture = (sourceRoot = resolve('.')) => {
     const fixture = mkdtempSync(join(tmpdir(), 'astro-footer-labels-'));
-    const excludedSrcPaths = new Set([
-      resolve(sourceRoot, 'src/content'),
-      resolve(sourceRoot, 'src/site-routes.ts'),
-      resolve(sourceRoot, 'src/site-data.json'),
-    ]);
-    cpSync(resolve(sourceRoot, 'src'), join(fixture, 'src'), {
-      recursive: true,
-      filter: (source) => !excludedSrcPaths.has(source),
-    });
-    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(sourceRoot, name), join(fixture, name), { recursive: true });
-    mkdirSync(join(fixture, 'public'), { recursive: true });
-    writeFileSync(join(fixture, 'public/opengraph-image.png'), minimalPng);
-    writeFileSync(
-      join(fixture, 'public/icon.svg'),
+    const { publicDir: fixturePublicDir } = stageFixtureSite(fixture, sourceRoot);
+    rmSync(join(fixture, 'src/content'), { recursive: true, force: true });
+    writeOwnedFile(fixture, join(fixturePublicDir, 'opengraph-image.png'), minimalPng);
+    writeOwnedFile(
+      fixture,
+      join(fixturePublicDir, 'icon.svg'),
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123"/></svg>\n',
     );
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
 
     // Self-owned minimal route registry with multiline property-order-independent `terms`
     // (`path` before `key`) and fixed fixture pages including `constructor`.
@@ -3150,17 +3109,8 @@ test('custom footer navigation and support labels are preserved, fall back when 
   const consumerCheckout = mkdtempSync(join(tmpdir(), 'astro-footer-consumer-'));
   let isolatedFromConsumer;
   try {
-    const consumerExcludedSrcPaths = new Set([
-      resolve('src/content'),
-      resolve('src/site-routes.ts'),
-      resolve('src/site-data.json'),
-    ]);
-    cpSync(resolve('src'), join(consumerCheckout, 'src'), {
-      recursive: true,
-      filter: (source) => !consumerExcludedSrcPaths.has(source),
-    });
-    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(name), join(consumerCheckout, name), { recursive: true });
+    stageFixtureSite(consumerCheckout);
+    rmSync(join(consumerCheckout, 'src/content'), { recursive: true, force: true });
     const consumerLocale = 'es';
     mkdirSync(join(consumerCheckout, `src/content/${consumerLocale}`), { recursive: true });
     const consumerRoutesPath = join(consumerCheckout, 'src/site-routes.ts');
@@ -3704,20 +3654,21 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
   const externalDir = mkdtempSync(join(tmpdir(), 'astro-brand-alias-ext-'));
   let harness;
   try {
-    stageFixtureSite(tempRepo);
+    const { publicDir: tempPublicDir } = stageFixtureSite(tempRepo);
+    const publicDirRel = relative(tempRepo, tempPublicDir);
 
     const logoV2Bytes =
       '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40"><rect width="160" height="40" fill="#0f4c81"/><text x="14" y="25" fill="#fff">AliasV2</text></svg>\n';
-    writeOwnedFile(tempRepo, join(tempRepo, 'public/brand/logo-v2.svg'), logoV2Bytes);
-    rmSync(join(tempRepo, 'public/brand/logo.svg'), { force: true });
-    symlinkSync('logo-v2.svg', join(tempRepo, 'public/brand/logo.svg'), 'file');
+    writeOwnedFile(tempRepo, join(tempPublicDir, 'brand/logo-v2.svg'), logoV2Bytes);
+    rmSync(join(tempPublicDir, 'brand/logo.svg'), { force: true });
+    symlinkSync('logo-v2.svg', join(tempPublicDir, 'brand/logo.svg'), 'file');
 
     const externalSvg = join(externalDir, 'external-sentinel.svg');
     const externalSvgBytes =
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>\n';
     writeFileSync(externalSvg, externalSvgBytes);
-    rmSync(join(tempRepo, 'public/brand/external-sentinel.svg'), { force: true });
-    symlinkSync(externalSvg, join(tempRepo, 'public/brand/external-sentinel.svg'), 'file');
+    rmSync(join(tempPublicDir, 'brand/external-sentinel.svg'), { force: true });
+    symlinkSync(externalSvg, join(tempPublicDir, 'brand/external-sentinel.svg'), 'file');
 
     const siteData = JSON.parse(readFileSync(join(tempRepo, 'src/site-data.json'), 'utf8'));
     siteData.brandAssets.logo = {
@@ -3733,9 +3684,10 @@ test('writeTemplateSite serves in-public relative brand asset alias with HTTP 20
     );
 
     const staged = writeTemplateSite(tempRepo);
-    assert.equal(lstatSync(join(staged, 'public/brand/logo.svg')).isSymbolicLink(), false);
-    assert.equal(readFileSync(join(staged, 'public/brand/logo.svg'), 'utf8'), logoV2Bytes);
-    assert.ok(!existsSync(join(staged, 'public/brand/external-sentinel.svg')));
+    const stagedPublicDir = join(staged, publicDirRel);
+    assert.equal(lstatSync(join(stagedPublicDir, 'brand/logo.svg')).isSymbolicLink(), false);
+    assert.equal(readFileSync(join(stagedPublicDir, 'brand/logo.svg'), 'utf8'), logoV2Bytes);
+    assert.ok(!existsSync(join(stagedPublicDir, 'brand/external-sentinel.svg')));
 
     const astroBin = resolve('node_modules/astro/bin/astro.mjs');
     const build = spawnSync(process.execPath, [astroBin, 'build', ...astroBuildFlags(staged)], {
@@ -3985,11 +3937,50 @@ test('staged-tree reads fail cleanly when source files are skipped by staging fi
   }
 });
 
+const saveBaseAstroConfig = (repoDir) => {
+  const baseConfigSource = readFileSync(join(repoDir, 'astro.config.mjs'), 'utf8');
+  writeOwnedFile(repoDir, join(repoDir, 'astro.base-config.mjs'), baseConfigSource);
+};
+
+const writeWrappedAstroConfig = (
+  repoDir,
+  { imports = [], preamble = [], clearPublicDirs = false, body = '', viteOverrides = '' } = {},
+) => {
+  const lines = [
+    "import baseConfig from './astro.base-config.mjs';",
+    ...imports,
+    '',
+    ...preamble,
+    "const resolvedBase = typeof baseConfig === 'function' ? await baseConfig({ command: 'build', mode: 'production' }) : (baseConfig ?? {});",
+  ];
+  if (clearPublicDirs) {
+    lines.push(
+      'const { publicDir: _ignoredPublicDir, vite: baseVite, ...restBase } = resolvedBase;',
+      "const { publicDir: _ignoredVitePublicDir, ...restVite } = baseVite && typeof baseVite === 'object' ? baseVite : {};",
+    );
+  } else {
+    lines.push(
+      'const restBase = resolvedBase;',
+      "const restVite = resolvedBase.vite && typeof resolvedBase.vite === 'object' ? resolvedBase.vite : {};",
+    );
+  }
+  lines.push('export default {', '  ...restBase,');
+  if (body) lines.push(body);
+  if (viteOverrides) {
+    lines.push('  vite: {', '    ...restVite,', viteOverrides, '  },');
+  } else if (clearPublicDirs) {
+    lines.push('  vite: restVite,');
+  }
+  lines.push('};', '');
+  writeOwnedFile(repoDir, join(repoDir, 'astro.config.mjs'), lines.join('\n'));
+};
+
 test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.mjs imports while rejecting symlinks, secrets, and external paths', () => {
   const tempRepo = mkdtempSync(join(tmpdir(), 'astro-config-import-repo-'));
   const externalDir = mkdtempSync(join(tmpdir(), 'astro-config-import-ext-'));
   try {
     stageFixtureSite(tempRepo);
+    saveBaseAstroConfig(tempRepo);
     mkdirSync(join(tempRepo, 'config'), { recursive: true });
     writeFileSync(
       join(tempRepo, 'config/settings.json'),
@@ -4016,15 +4007,13 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
     writeFileSync(join(externalDir, 'outside-helper.mjs'), 'export const leaked = true;\n');
     symlinkSync(join(externalDir, 'outside-helper.mjs'), join(tempRepo, 'linked-helper.mjs'));
 
-    const configSource = readFileSync(join(tempRepo, 'astro.config.mjs'), 'utf8');
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      `import { trailingSlashMode } from './root-helper.mjs';\nimport { brandCompressHtml } from './scripts/config-bridge.mjs';\n${configSource.replace(
-        "trailingSlash: 'never'",
-        'trailingSlash: trailingSlashMode,\n  compressHTML: brandCompressHtml',
-      )}`,
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      imports: [
+        "import { trailingSlashMode } from './root-helper.mjs';",
+        "import { brandCompressHtml } from './scripts/config-bridge.mjs';",
+      ],
+      body: '  trailingSlash: trailingSlashMode,\n  compressHTML: brandCompressHtml,',
+    });
 
     const astroBin = resolve('node_modules/astro/bin/astro.mjs');
     const runSync = (cwd, useWrapper = false) =>
@@ -4077,14 +4066,10 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
         2,
       ),
     );
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      `import { brandCompressHtml } from '#brand';\n${configSource.replace(
-        "trailingSlash: 'never'",
-        "trailingSlash: 'never',\n  compressHTML: brandCompressHtml",
-      )}`,
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      imports: ["import { brandCompressHtml } from '#brand';"],
+      body: '  compressHTML: brandCompressHtml,',
+    });
     const hashSourceSync = runSync(tempRepo);
     assert.ifError(hashSourceSync.error);
     assert.equal(hashSourceSync.status, 0, `${hashSourceSync.stdout}\n${hashSourceSync.stderr}`);
@@ -4105,11 +4090,10 @@ test('writeTemplateSite and writeDerivedSite stage ordinary local astro.config.m
       join(tempRepo, 'scripts/unsafe-bridge.mjs'),
       "export { leaked } from '../linked-helper.mjs';\n",
     );
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      `import { leaked } from './scripts/unsafe-bridge.mjs';\nvoid leaked;\n${configSource}`,
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      imports: ["import { leaked } from './scripts/unsafe-bridge.mjs';"],
+      preamble: ['void leaked;'],
+    });
     const unsafeStaged = writeTemplateSite(tempRepo);
     assert.ok(!existsSync(join(unsafeStaged, 'linked-helper.mjs')));
     const unsafeSync = runSync(unsafeStaged, true);
@@ -4138,7 +4122,8 @@ test('scripts/build-test.mjs confines custom outDir, cacheDir, build.server, and
   const clientMarkerPath = join(protectedClientDir, 'client-marker.txt');
   const markerBytes = 'harmless-custom-outdir-marker\n';
   try {
-    stageFixtureSite(tempRepo);
+    const { publicDir: tempPublicDir } = stageFixtureSite(tempRepo);
+    saveBaseAstroConfig(tempRepo);
     writeFileSync(outMarkerPath, markerBytes);
     writeFileSync(cacheMarkerPath, markerBytes);
     writeFileSync(serverMarkerPath, markerBytes);
@@ -4150,19 +4135,17 @@ test('scripts/build-test.mjs confines custom outDir, cacheDir, build.server, and
     chmodSync(protectedServerDir, 0o555);
     chmodSync(protectedClientDir, 0o555);
 
-    const baseConfigSource = readFileSync(join(tempRepo, 'astro.config.mjs'), 'utf8');
     const validContactSource = readFileSync(
       join(tempRepo, `src/content/${locales[0]}/contact.ts`),
       'utf8',
     );
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      baseConfigSource.replace(
-        'export default defineConfig({',
-        `export default defineConfig({\n  outDir: ${JSON.stringify(customOutDir)},\n  cacheDir: ${JSON.stringify(protectedCacheDir)},\n  build: { server: ${JSON.stringify(protectedServerDir)}, client: ${JSON.stringify(protectedClientDir)} },`,
-      ),
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      body: [
+        `  outDir: ${JSON.stringify(customOutDir)},`,
+        `  cacheDir: ${JSON.stringify(protectedCacheDir)},`,
+        `  build: { ...(restBase.build && typeof restBase.build === 'object' ? restBase.build : {}), server: ${JSON.stringify(protectedServerDir)}, client: ${JSON.stringify(protectedClientDir)} },`,
+      ].join('\n'),
+    });
     const buildTestScript = resolve('scripts/build-test.mjs');
     const astroBin = resolve('node_modules/astro/bin/astro.mjs');
     const runBuildTest = () =>
@@ -4175,9 +4158,9 @@ test('scripts/build-test.mjs confines custom outDir, cacheDir, build.server, and
 
     // 1. Success path: custom outDir, protected cacheDir, protected build.server, and protected
     // build.client stay byte-for-byte untouched across build + check + sync while real adapter
-    // outputs and default `public/` assets land inside `.test-build/*/dist`.
+    // outputs and active public assets land inside `.test-build/*/dist`.
     const defaultProbeBytes = 'default-public-probe-bytes-v1\n';
-    writeFileSync(join(tempRepo, 'public/default-public-probe.txt'), defaultProbeBytes);
+    writeOwnedFile(tempRepo, join(tempPublicDir, 'default-public-probe.txt'), defaultProbeBytes);
     const okRun = runBuildTest();
     assert.ifError(okRun.error);
     assert.equal(okRun.status, 0, `${okRun.stdout}\n${okRun.stderr}`);
@@ -4251,14 +4234,10 @@ test('scripts/build-test.mjs confines custom outDir, cacheDir, build.server, and
       join(tempRepo, `src/content/${locales[0]}/contact.ts`),
       validContactSource,
     );
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      baseConfigSource.replace(
-        'export default defineConfig({',
-        `export default defineConfig({\n  publicDir: ${JSON.stringify(externalPublicDir)},`,
-      ),
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      clearPublicDirs: true,
+      body: `  publicDir: ${JSON.stringify(externalPublicDir)},`,
+    });
     const externalPublicRun = runBuildTest();
     assert.ifError(externalPublicRun.error);
     assert.notEqual(externalPublicRun.status, 0, 'external publicDir must fail closed');
@@ -4301,7 +4280,7 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
     });
   try {
     stageFixtureSite(tempRepo);
-    const baseConfigSource = readFileSync(join(tempRepo, 'astro.config.mjs'), 'utf8');
+    saveBaseAstroConfig(tempRepo);
 
     // Synthetic existing production outputs that must stay byte-for-byte untouched.
     const distSentinelPath = join(tempRepo, 'dist/client/prod-sentinel.txt');
@@ -4318,6 +4297,7 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
     // outputs with matching bytes, without mutating source `./owner-public` or `dist/`.
     rmSync(join(tempRepo, 'public'), { recursive: true, force: true });
     const ownerPublicDir = join(tempRepo, 'owner-public');
+    rmSync(ownerPublicDir, { recursive: true, force: true });
     const probeBytes = 'root-public-probe-exact-bytes-v1\n';
     mkdirSync(ownerPublicDir, { recursive: true });
     writeFileSync(join(ownerPublicDir, 'root-public-probe.txt'), probeBytes);
@@ -4329,14 +4309,10 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
       join(ownerPublicDir, 'escape-probe.txt'),
       'file',
     );
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      baseConfigSource.replace(
-        'export default defineConfig({',
-        "export default defineConfig({\n  publicDir: './owner-public',",
-      ),
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      clearPublicDirs: true,
+      body: "  publicDir: './owner-public',",
+    });
     const customPublicRun = runBuildTest();
     assert.ifError(customPublicRun.error);
     assert.equal(customPublicRun.status, 0, `${customPublicRun.stdout}\n${customPublicRun.stderr}`);
@@ -4424,17 +4400,14 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
     // between staging and test build even when `PUBLIC_APP_ENV` is absent or `production` in the
     // caller's shell.
     const previewPublicDir = join(tempRepo, 'preview-public');
+    rmSync(previewPublicDir, { recursive: true, force: true });
     const previewProbeBytes = 'preview-public-only-bytes-v1\n';
     mkdirSync(previewPublicDir, { recursive: true });
     writeFileSync(join(previewPublicDir, 'preview-only.txt'), previewProbeBytes);
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      baseConfigSource.replace(
-        'export default defineConfig({',
-        "export default defineConfig({\n  publicDir: process.env.PUBLIC_APP_ENV === 'experiment' ? './preview-public' : './public',",
-      ),
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      clearPublicDirs: true,
+      body: "  publicDir: process.env.PUBLIC_APP_ENV === 'experiment' ? './preview-public' : './public',",
+    });
     const envWithoutAppEnv = { ...process.env };
     delete envWithoutAppEnv.PUBLIC_APP_ENV;
     const envConditionalRun = spawnSync(process.execPath, [buildTestScript], {
@@ -4488,14 +4461,14 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
     // 3. Custom harmless in-root `vite.publicDir: './owner-vite-public'` is resolved, safely
     // staged, and emitted into BOTH template and derived client outputs with matching bytes.
     const vitePublicDir = join(tempRepo, 'owner-vite-public');
+    rmSync(vitePublicDir, { recursive: true, force: true });
     const viteProbeBytes = 'vite-public-probe-exact-bytes-v1\n';
     mkdirSync(vitePublicDir, { recursive: true });
     writeFileSync(join(vitePublicDir, 'root-public-probe.txt'), viteProbeBytes);
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      baseConfigSource.replace('vite: {', "vite: {\n    publicDir: './owner-vite-public',"),
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      clearPublicDirs: true,
+      viteOverrides: "    publicDir: './owner-vite-public',",
+    });
     const viteTemplate = writeTemplateSite(tempRepo);
     const viteDerived = writeDerivedSite(tempRepo);
     for (const stagedRoot of [viteTemplate, viteDerived]) {
@@ -4522,64 +4495,51 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
     const failClosedCases = [
       {
         label: 'missing publicDir',
-        patch: (src) =>
-          src.replace(
-            'export default defineConfig({',
-            "export default defineConfig({\n  publicDir: './missing-owner-public',",
-          ),
+        options: { clearPublicDirs: true, body: "  publicDir: './missing-owner-public'," },
         pattern: /Refusing to build with missing publicDir/,
       },
       {
         label: 'missing vite.publicDir',
-        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: './missing-vite-public',"),
+        options: {
+          clearPublicDirs: true,
+          viteOverrides: "    publicDir: './missing-vite-public',",
+        },
         pattern: /Refusing to build with missing vite\.publicDir/,
       },
       {
         label: 'private publicDir',
-        patch: (src) =>
-          src.replace(
-            'export default defineConfig({',
-            "export default defineConfig({\n  publicDir: './.env-public',",
-          ),
+        options: { clearPublicDirs: true, body: "  publicDir: './.env-public'," },
         pattern: /Refusing to build with private publicDir/,
       },
       {
         label: 'private vite.publicDir',
-        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: './.wrangler',"),
+        options: { clearPublicDirs: true, viteOverrides: "    publicDir: './.wrangler'," },
         pattern: /Refusing to build with private vite\.publicDir/,
       },
       {
         label: 'symlink-escaping publicDir',
-        patch: (src) =>
-          src.replace(
-            'export default defineConfig({',
-            "export default defineConfig({\n  publicDir: './linked-public',",
-          ),
+        options: { clearPublicDirs: true, body: "  publicDir: './linked-public'," },
         pattern: /Refusing to build with symlinked publicDir path/,
       },
       {
         label: 'symlink-escaping vite.publicDir',
-        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: './linked-public',"),
+        options: { clearPublicDirs: true, viteOverrides: "    publicDir: './linked-public'," },
         pattern: /Refusing to build with symlinked vite\.publicDir path/,
       },
       {
         label: 'non-directory publicDir',
-        patch: (src) =>
-          src.replace(
-            'export default defineConfig({',
-            "export default defineConfig({\n  publicDir: './not-a-dir-public',",
-          ),
+        options: { clearPublicDirs: true, body: "  publicDir: './not-a-dir-public'," },
         pattern: /Refusing to build with non-directory publicDir/,
       },
       {
         label: 'out-of-root vite.publicDir',
-        patch: (src) => src.replace('vite: {', "vite: {\n    publicDir: '../outside-public',"),
+        options: { clearPublicDirs: true, viteOverrides: "    publicDir: '../outside-public'," },
         pattern: /Refusing to build with external vite\.publicDir outside staged test root/,
       },
     ];
 
-    for (const { label, patch, pattern } of failClosedCases) {
-      writeOwnedFile(tempRepo, join(tempRepo, 'astro.config.mjs'), patch(baseConfigSource));
+    for (const { label, options, pattern } of failClosedCases) {
+      writeWrappedAstroConfig(tempRepo, options);
       assert.throws(
         () => writeTemplateSite(tempRepo),
         pattern,
@@ -4589,14 +4549,10 @@ test('scripts/build-test.mjs stages and emits custom publicDir and vite.publicDi
     }
 
     // End-to-end `scripts/build-test.mjs` fail-closed check on missing in-root publicDir.
-    writeOwnedFile(
-      tempRepo,
-      join(tempRepo, 'astro.config.mjs'),
-      baseConfigSource.replace(
-        'export default defineConfig({',
-        "export default defineConfig({\n  publicDir: './missing-owner-public',",
-      ),
-    );
+    writeWrappedAstroConfig(tempRepo, {
+      clearPublicDirs: true,
+      body: "  publicDir: './missing-owner-public',",
+    });
     const missingRun = runBuildTest();
     assert.ifError(missingRun.error);
     assert.notEqual(missingRun.status, 0, 'missing publicDir must fail scripts/build-test.mjs');
@@ -4723,17 +4679,7 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
   const fixture = mkdtempSync(join(tmpdir(), 'astro-form-fallback-'));
   const singleFixture = mkdtempSync(join(tmpdir(), 'astro-form-single-locale-'));
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-    ])
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    stageFixtureSite(fixture);
 
     const siteDataPath = join(fixture, 'src/site-data.json');
     const siteData = JSON.parse(readFileSync(siteDataPath, 'utf8'));
@@ -4784,28 +4730,14 @@ test('inquiry.form.draft schema validation and derived-site fallback/custom-copy
 
     // 3. Single-locale site with a self-owned registry (quoted locale key + custom contact path)
     //    and custom draft copy renders custom strings and scoped fallback in built contact HTML.
-    const excludedSrcPaths = new Set([
-      resolve('src/content'),
-      resolve('src/site-routes.ts'),
-      resolve('src/site-data.json'),
-    ]);
-    cpSync(resolve('src'), join(singleFixture, 'src'), {
-      recursive: true,
-      filter: (source) => !excludedSrcPaths.has(source),
-    });
-    for (const name of ['scripts', 'astro.config.mjs', 'wrangler.jsonc', 'tsconfig.json'])
-      cpSync(resolve(name), join(singleFixture, name), { recursive: true });
-    mkdirSync(join(singleFixture, 'public'), { recursive: true });
-    writeFileSync(join(singleFixture, 'public/opengraph-image.png'), minimalPng);
-    writeFileSync(
-      join(singleFixture, 'public/icon.svg'),
+    const { publicDir: singlePublicDir } = stageFixtureSite(singleFixture);
+    rmSync(join(singleFixture, 'src/content'), { recursive: true, force: true });
+    writeOwnedFile(singleFixture, join(singlePublicDir, 'opengraph-image.png'), minimalPng);
+    writeOwnedFile(
+      singleFixture,
+      join(singlePublicDir, 'icon.svg'),
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123"/></svg>\n',
     );
-    writeFileSync(
-      join(singleFixture, 'package.json'),
-      JSON.stringify({ type: 'module', private: true }),
-    );
-    symlinkSync(resolve('node_modules'), join(singleFixture, 'node_modules'), 'dir');
 
     const singleLocale = 'fr-CA';
     writeFileSync(
