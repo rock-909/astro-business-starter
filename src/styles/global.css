@@ -1623,6 +1623,9 @@ input[type='checkbox'] {
   font-style: normal;
   overflow-wrap: anywhere;
 }
+.contact-print-url {
+  display: none;
+}
 /* Inquiry form: no card or title; 14px labels, 40px fields with 8px corners, 32px rhythm. */
 .inquiry {
   scroll-margin-top: 96px;
@@ -2108,6 +2111,7 @@ textarea[aria-invalid='true'] {
     color: var(--foreground);
   }
   body {
+    display: block;
     min-height: auto;
   }
   .site-header {
@@ -2117,12 +2121,19 @@ textarea[aria-invalid='true'] {
     backdrop-filter: none;
     box-shadow: none;
   }
+  .site-header:not(:has(.brand)) {
+    display: none;
+  }
   *,
   *::before,
   *::after {
     box-shadow: none !important;
     transition: none !important;
     animation: none !important;
+  }
+  :focus,
+  :focus-visible {
+    outline: none !important;
   }
   html[data-consent-pending] .cookie-banner[hidden],
   [data-cookie-banner],
@@ -2136,11 +2147,49 @@ textarea[aria-invalid='true'] {
   .header-nav,
   .header-right,
   .drawer,
-  .content-toc {
+  .content-toc,
+  .draft-notice,
+  .field-pair,
+  .field,
+  input,
+  textarea,
+  select,
+  button,
+  .honeypot,
+  .verification,
+  .field-error,
+  .field-counter,
+  .submit-actions,
+  .form-status:empty,
+  .form-status:not([data-state='success']) {
     display: none !important;
   }
-  .static-content.has-toc {
+  .static-content.has-toc,
+  .page-split {
     display: block;
+  }
+  .page-split {
+    max-width: 1080px;
+  }
+  .page-split .page-main,
+  .page-split .page-aside {
+    grid-column: auto;
+  }
+  .page-split .page-aside {
+    margin-top: 16px;
+  }
+  .contact-print-url {
+    display: block;
+    margin: 16px 0 0;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    overflow-wrap: anywhere;
+  }
+  [data-inquiry-form] > .form-status[data-state='success']:not(:empty) {
+    margin-top: 0;
+  }
+  [data-inquiry-form] > .privacy-notice {
+    margin-top: 16px;
   }
   h1,
   h2,
@@ -2151,15 +2200,26 @@ textarea[aria-invalid='true'] {
   .site-footer,
   .footer-inner,
   .footer-bottom,
-  table,
   tr,
-  .content-table,
   .fallback,
-  .form-status {
+  .form-status[data-state='success'] {
     break-inside: avoid;
     page-break-inside: avoid;
   }
   .content-table {
     overflow-x: visible;
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+  .content-table table,
+  table {
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tfoot {
+    display: table-footer-group;
   }
 }
