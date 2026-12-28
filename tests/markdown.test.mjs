@@ -1,17 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { astroBuildFlags, stageFixtureSite } from './derived-site.mjs';
 import {
   loadSite,
   loadSsrModule,
@@ -71,18 +64,7 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
 
   const fixture = mkdtempSync(join(tmpdir(), 'astro-markdown-'));
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
-      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-    }
-    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+    stageFixtureSite(fixture, checkout);
 
     const routeDir = join(fixture, 'src/pages/markdown-fixture');
     mkdirSync(routeDir, { recursive: true });
@@ -106,7 +88,7 @@ test('rendered static markdown handles multi-bold paragraphs, ****, and external
 
     const result = spawnSync(
       process.execPath,
-      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         env: {

@@ -1,20 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { contrastRatio, installColorProbe } from './color-contrast';
 import {
+  astroBuildFlags,
   replaceExportedArrayInitializer,
   replaceExportedObjectInitializer,
   rewriteRemovedLocaleImports,
+  stageFixtureSite,
+  writeOwnedFile,
 } from './derived-site.mjs';
 import { startHarness } from './harness.mjs';
 import { loadSite, testBuildSpawnOptions, testOfflineEnv } from './site-config.mjs';
@@ -2110,12 +2105,9 @@ test('mobile submenu active-section checks distinguish a menu title from an iden
   const fixture = mkdtempSync(join(tmpdir(), 'astro-submenu-same-name-group-'));
   let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
   try {
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    stageFixtureSite(fixture);
 
-    const baseSite = await loadSite(resolve('.'));
+    const baseSite = await loadSite(fixture);
     const targetPageKey =
       baseSite.pages.find((entry) => entry.key === 'terms')?.key ??
       baseSite.pages.find((entry) => entry.key !== 'home')?.key;
@@ -2145,7 +2137,8 @@ test('mobile submenu active-section checks distinguish a menu title from an iden
 
     const routesPath = join(fixture, 'src/site-routes.ts');
     const routesSource = readFileSync(routesPath, 'utf8');
-    writeFileSync(
+    writeOwnedFile(
+      fixture,
       routesPath,
       replaceExportedArrayInitializer(
         routesPath,
@@ -2174,12 +2167,12 @@ test('mobile submenu active-section checks distinguish a menu title from an iden
           links: { datasheet: 'Datasheet PDF' },
         },
       };
-      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+      writeOwnedFile(fixture, msgPath, JSON.stringify(messages, null, 2));
     }
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         encoding: 'utf8',
@@ -4700,14 +4693,11 @@ async function withBuiltLogoFixture(
   const fixture = mkdtempSync(join(tmpdir(), 'astro-logo-fixture-'));
   let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
   try {
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
-    mkdirSync(join(fixture, 'public/brand'), { recursive: true });
-    writeFileSync(join(fixture, 'public/brand/logo.svg'), options.svg);
-    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
-    writeFileSync(
+    const { publicDir } = stageFixtureSite(fixture);
+    writeOwnedFile(fixture, join(publicDir, 'brand/logo.svg'), options.svg);
+    const identity = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
+    writeOwnedFile(
+      fixture,
       join(fixture, 'src/site-data.json'),
       JSON.stringify(
         {
@@ -4729,7 +4719,7 @@ async function withBuiltLogoFixture(
     );
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         encoding: 'utf8',
@@ -7380,32 +7370,18 @@ async function withBuiltHeaderFixture(
   const fixture = mkdtempSync(join(tmpdir(), `${options.prefix}-`));
   let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
   try {
-    const baseSite = await loadSite(resolve('.'));
+    const { publicDir } = stageFixtureSite(fixture);
+    const baseSite = await loadSite(fixture);
     const keptLocale = baseSite.defaultLocale;
     const keptLocaleMeta = baseSite.localeTable[keptLocale];
     const droppedLocales = options.singleLocale
       ? baseSite.locales.filter((locale) => locale !== keptLocale)
       : [];
-    const droppedContentDirs = new Set(
-      droppedLocales.map((locale) => resolve('src/content', locale)),
-    );
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-    ]) {
-      cpSync(resolve(name), join(fixture, name), {
-        recursive: true,
-        filter: (source) => !droppedContentDirs.has(source),
-      });
+    for (const droppedLocale of droppedLocales) {
+      rmSync(join(fixture, 'src/content', droppedLocale), { recursive: true, force: true });
     }
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
 
-    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
+    const identity = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
     const nextIdentity: Record<string, unknown> = {
       ...identity,
       ...(options.siteName ? { name: options.siteName } : {}),
@@ -7417,8 +7393,7 @@ async function withBuiltHeaderFixture(
       };
     }
     if (options.logo) {
-      mkdirSync(join(fixture, 'public/brand'), { recursive: true });
-      writeFileSync(join(fixture, 'public/brand', options.logo.filename), options.logo.svg);
+      writeOwnedFile(fixture, join(publicDir, 'brand', options.logo.filename), options.logo.svg);
       nextIdentity.brandAssets = {
         ...identity.brandAssets,
         logo: {
@@ -7430,7 +7405,11 @@ async function withBuiltHeaderFixture(
       };
     }
     if (options.siteName || options.singleLocale || options.logo) {
-      writeFileSync(join(fixture, 'src/site-data.json'), JSON.stringify(nextIdentity, null, 2));
+      writeOwnedFile(
+        fixture,
+        join(fixture, 'src/site-data.json'),
+        JSON.stringify(nextIdentity, null, 2),
+      );
     }
 
     const routesPath = join(fixture, 'src/site-routes.ts');
@@ -7457,7 +7436,7 @@ async function withBuiltHeaderFixture(
       'navMenus',
       JSON.stringify(options.menus, null, 2),
     );
-    writeFileSync(routesPath, routesSource);
+    writeOwnedFile(fixture, routesPath, routesSource);
     for (const droppedLocale of droppedLocales) {
       rewriteRemovedLocaleImports(join(fixture, 'src/site.ts'), droppedLocale, keptLocale);
     }
@@ -7466,7 +7445,8 @@ async function withBuiltHeaderFixture(
     if (options.extraContentPages) {
       for (const locale of retainedLocales) {
         for (const [key, title] of options.extraContentPages) {
-          writeFileSync(
+          writeOwnedFile(
+            fixture,
             join(fixture, `src/content/${locale}/${key}.ts`),
             `export default ${JSON.stringify(
               {
@@ -7490,12 +7470,12 @@ async function withBuiltHeaderFixture(
       const msgPath = join(fixture, `src/content/${locale}/messages.json`);
       const messages = JSON.parse(readFileSync(msgPath, 'utf8'));
       options.mutateMessages(messages, locale);
-      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+      writeOwnedFile(fixture, msgPath, JSON.stringify(messages, null, 2));
     }
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         encoding: 'utf8',
@@ -7503,11 +7483,12 @@ async function withBuiltHeaderFixture(
           ...process.env,
           PUBLIC_APP_ENV: 'experiment',
           PUBLIC_SITE_URL: 'https://example.invalid',
-          ASTRO_TELEMETRY_DISABLED: '1',
-          WRANGLER_SEND_METRICS: 'false',
+          ...testOfflineEnv,
         },
+        ...testBuildSpawnOptions,
       },
     );
+    expect(build.error).toBeUndefined();
     expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
 
     harness = await startHarness({ root: fixture });
@@ -7832,6 +7813,14 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
         exact: true,
       });
 
+      const waitForBreakpointSync = () =>
+        page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        );
+
       await submenuTrigger.focus();
       await page.keyboard.press('ArrowDown');
       await expect(submenuPanel).toBeVisible();
@@ -7845,6 +7834,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
 
       // Resizing back to desktop keeps the submenu closed.
       await page.setViewportSize({ width: 1280, height: 800 });
+      await waitForBreakpointSync();
       await expect(submenuPanel).toBeHidden();
       await expect(submenuTrigger).toHaveAttribute('aria-expanded', 'false');
 
@@ -7860,6 +7850,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
 
       // At 32px desktop (1680x800), keyboard submenu open/Escape and 1680 -> 1679 transition work cleanly.
       await page.setViewportSize({ width: 1680, height: 800 });
+      await waitForBreakpointSync();
       await expect(submenuTrigger).toBeVisible();
       await submenuTrigger.focus();
       await page.keyboard.press('ArrowDown');
@@ -7878,6 +7869,7 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
       // Restore 16px for language menu & mobile drawer transitions.
       await cdp.send('Page.setFontSizes', { fontSizes: { standard: 16 } });
       await page.setViewportSize({ width: 1280, height: 800 });
+      await waitForBreakpointSync();
 
       if (fixtureSite.locales.length > 1) {
         const langMenu = page.locator('[data-language-menu]');
@@ -7893,11 +7885,13 @@ test('wide logo and long translated labels scale cleanly across 16px/24px/32px b
 
         // Resizing back to desktop keeps the language menu closed.
         await page.setViewportSize({ width: 1280, height: 800 });
+        await waitForBreakpointSync();
         await expect(langMenu).not.toHaveAttribute('open', '');
       }
 
       // Open mobile drawer -> resize above 52.5em -> closes drawer and returns focus to desktop header.
       await page.setViewportSize({ width: 800, height: 800 });
+      await waitForBreakpointSync();
       await mobileOpener.focus();
       await page.keyboard.press('Enter');
       const drawer = page.getByRole('dialog', { name: t.accessibility.mobileNavigation });
@@ -9648,13 +9642,12 @@ async function withBuiltLongSubmenuFixture(
   const fixture = mkdtempSync(join(tmpdir(), 'astro-long-submenu-fixture-'));
   let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
   try {
-    for (const name of ['src', 'public', 'scripts', 'astro.config.mjs', 'wrangler.jsonc'])
-      cpSync(resolve(name), join(fixture, name), { recursive: true });
-    writeFileSync(join(fixture, 'package.json'), JSON.stringify({ type: 'module', private: true }));
-    symlinkSync(resolve('node_modules'), join(fixture, 'node_modules'), 'dir');
+    stageFixtureSite(fixture);
+    const baseSite = await loadSite(fixture);
 
-    const identity = JSON.parse(readFileSync(resolve('src/site-data.json'), 'utf8'));
-    writeFileSync(
+    const identity = JSON.parse(readFileSync(join(fixture, 'src/site-data.json'), 'utf8'));
+    writeOwnedFile(
+      fixture,
       join(fixture, 'src/site-data.json'),
       JSON.stringify(
         {
@@ -9695,9 +9688,8 @@ async function withBuiltLongSubmenuFixture(
       'navMenus',
       JSON.stringify(fixtureMenus, null, 2),
     );
-    writeFileSync(routesPath, updatedRoutes);
+    writeOwnedFile(fixture, routesPath, updatedRoutes);
 
-    const baseSite = await loadSite(resolve('.'));
     const longLinksLabels = Object.fromEntries(
       longExternalLinks.map((link, index) => [link.key, `Catalog Entry ${index + 1}`]),
     );
@@ -9725,12 +9717,12 @@ async function withBuiltLongSubmenuFixture(
         messages.languageSuggestion.message =
           'This Harbourline Systems regional catalogue is also available in another language with complete technical specifications, port integration guides, vessel telemetry datasheets, installation checklists, spare-parts reference tables, and regional compliance documentation prepared for engineering and procurement teams worldwide.';
       }
-      writeFileSync(msgPath, JSON.stringify(messages, null, 2));
+      writeOwnedFile(fixture, msgPath, JSON.stringify(messages, null, 2));
     }
 
     const build = spawnSync(
       process.execPath,
-      [resolve('node_modules/astro/bin/astro.mjs'), 'build'],
+      [resolve('node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         encoding: 'utf8',

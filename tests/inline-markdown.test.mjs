@@ -2,18 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { astroBuildFlags, stageFixtureSite } from './derived-site.mjs';
 import {
   loadSite,
   loadSsrModule,
@@ -195,18 +194,7 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
   const fixture = mkdtempSync(join(tmpdir(), 'astro-inline-markdown-'));
 
   try {
-    for (const name of [
-      'src',
-      'public',
-      'scripts',
-      'astro.config.mjs',
-      'wrangler.jsonc',
-      'tsconfig.json',
-      'package.json',
-    ]) {
-      cpSync(join(checkout, name), join(fixture, name), { recursive: true });
-    }
-    symlinkSync(join(checkout, 'node_modules'), join(fixture, 'node_modules'), 'dir');
+    const { publicDir } = stageFixtureSite(fixture, checkout);
 
     // Collect every owner key, content file, registered route, and public file so fixture additions never collide.
     const usedKeys = new Set(ownerPages.map((page) => page.key));
@@ -217,7 +205,7 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
         if (file.endsWith('.ts')) usedKeys.add(file.slice(0, -3));
       }
     }
-    const usedPaths = collectPublicPaths(join(fixture, 'public'));
+    const usedPaths = collectPublicPaths(publicDir);
     for (const page of ownerPages) {
       usedPaths.add(normalizeRoutePath(page.path));
       for (const locale of locales) {
@@ -347,7 +335,7 @@ test('rendered InlineMarkdown localizes registered dotted routes, preserves stat
 
     const result = spawnSync(
       process.execPath,
-      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build'],
+      [join(checkout, 'node_modules/astro/bin/astro.mjs'), 'build', ...astroBuildFlags(fixture)],
       {
         cwd: fixture,
         env: {

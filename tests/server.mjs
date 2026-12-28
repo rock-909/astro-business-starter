@@ -1,12 +1,13 @@
 import { createServer } from 'node:http';
 import { parseArgs } from 'node:util';
+import { templateRoot } from './derived-site.mjs';
 import { defaultState, startHarness } from './harness.mjs';
 // playwright.config.ts passes the ports and the build to serve.
 const { values: options } = parseArgs({
   options: {
     port: { type: 'string', default: '4173' },
     'control-port': { type: 'string', default: '4174' },
-    root: { type: 'string', default: '.' },
+    root: { type: 'string', default: templateRoot },
   },
 });
 const harness = await startHarness({ port: Number(options.port), root: options.root });
