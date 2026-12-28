@@ -155,7 +155,7 @@ async function renderIsolatedContactMains(
           return VIRTUAL_SITE_DATA_ID;
         }
         const contactOverride = contactOverridesByPath.get(cleanId);
-        if (contactOverride && !resolved.id.endsWith(ORIG_CONTACT_QUERY)) {
+        if (queryIdx < 0 && contactOverride) {
           contactOverridesByVirtualId.set(contactOverride.virtualId, {
             origPath: cleanId,
             prefix: contactOverride.prefix,
@@ -170,8 +170,10 @@ async function renderIsolatedContactMains(
         }
         const override = contactOverridesByVirtualId.get(id);
         if (override) {
+          const origSpecifier = JSON.stringify(`${override.origPath}${ORIG_CONTACT_QUERY}`);
           return [
-            `import orig from ${JSON.stringify(`${override.origPath}${ORIG_CONTACT_QUERY}`)};`,
+            `export * from ${origSpecifier};`,
+            `import orig from ${origSpecifier};`,
             `export default { ...orig, content: ${JSON.stringify(override.prefix)} + '\\n\\n' + orig.content };`,
           ].join('\n');
         }
