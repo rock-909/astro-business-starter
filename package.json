@@ -26,7 +26,7 @@
     "@astrojs/markdown-remark": "7.4.0",
     "@astrojs/mdx": "8.1.6",
     "@astrojs/rss": "4.0.20",
-    "astro": "7.5.2",
+    "astro": "7.5.3",
     "yaml": "2.9.1"
   },
   "devDependencies": {
@@ -34,14 +34,14 @@
     "@axe-core/playwright": "4.14.1",
     "@emnapi/runtime": "1.11.3",
     "@eslint/js": "10.0.1",
-    "@playwright/test": "1.66.0",
+    "@playwright/test": "1.66.1",
     "eslint": "10.17.0",
     "eslint-plugin-astro": "3.2.3",
-    "globals": "17.15.0",
+    "globals": "17.15.1",
     "prettier": "3.10.3",
     "prettier-plugin-astro": "1.1.2",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.76.0",
+    "typescript-eslint": "8.77.0",
     "wrangler": "4.173.1"
   },
   "allowScripts": {
