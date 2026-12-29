@@ -8,6 +8,7 @@ import type { Messages } from '../site';
 type Copy = Messages['inquiry']['form'];
 type FieldName = 'fullName' | 'email' | 'message';
 type VerificationState = 'loading' | 'pending' | 'ready' | 'expired' | 'unavailable';
+type StatusOwner = 'none' | 'field-summary' | 'rate-limit' | 'other';
 const fieldNames: readonly FieldName[] = ['fullName', 'email', 'message'];
 const messageWarningThreshold = 1800;
 function isFieldName(name: string): name is FieldName {
@@ -22,6 +23,7 @@ const TURNSTILE_SCRIPT_SRC =
   'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 const TURNSTILE_LOAD_TIMEOUT_MS = 10_000;
 const TURNSTILE_READY_TIMEOUT_MS = 10_000;
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const globals = window as unknown as { turnstile?: Turnstile };
 const form = document.querySelector<HTMLFormElement>('[data-inquiry-form]')!;
 const copy: Copy = JSON.parse(form.dataset.copy!);
@@ -50,8 +52,9 @@ let loadTimer: ReturnType<typeof setTimeout> | undefined;
 let readyTimer: ReturnType<typeof setTimeout> | undefined;
 let activeScript: HTMLScriptElement | undefined;
 let pending = false;
-let cooldownUntil = 0;
-let showingFieldSummary = false;
+let cooldownActive = false;
+let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
+let statusOwner: StatusOwner = 'none';
 let submitAttempted = false;
 let verificationState: VerificationState = siteKey ? 'loading' : 'unavailable';
 const interactedFields = new Set<FieldName>();
@@ -68,7 +71,7 @@ function fieldControl(name: FieldName): HTMLInputElement | HTMLTextAreaElement {
 }
 function disabledReason(): string {
   if (pending) return '';
-  if (Date.now() < cooldownUntil) return copy.submitHelper.cooldown;
+  if (cooldownActive) return copy.submitHelper.cooldown;
   if (!token) {
     if (verificationState === 'loading') return copy.submitHelper.verificationLoading;
     if (verificationState === 'unavailable') return copy.submitHelper.verificationUnavailable;
@@ -99,8 +102,11 @@ function retireDraftNotice() {
   clearUntouchedRestored();
   setDraftNoticeVisible(false);
 }
+function canSubmitNow(): boolean {
+  return !pending && !cooldownActive && Boolean(token);
+}
 function syncButton() {
-  submit.disabled = pending || !token || Date.now() < cooldownUntil;
+  submit.disabled = !canSubmitNow();
   submitLabel.textContent = pending ? copy.submitting : copy.submit;
   const helper = submit.disabled ? disabledReason() : '';
   submitHelper.textContent = helper;
@@ -120,24 +126,39 @@ function updateMessageCounter() {
   else if (count >= messageWarningThreshold) messageCounter.dataset.tone = 'warning';
   else delete messageCounter.dataset.tone;
 }
-function report(text: string, state: 'error' | 'warning' | 'success') {
+function verificationUnavailableMessage(): string {
+  for (const candidate of [
+    copy.errors.verificationUnavailable,
+    copy.submitHelper.verificationUnavailable,
+    copy.errors.securitySummary,
+  ]) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  return copy.errors.securitySummary;
+}
+function report(
+  text: string,
+  state: 'error' | 'warning' | 'success',
+  owner: Exclude<StatusOwner, 'none'> = 'other',
+) {
   const prefix = document.createElement('strong');
   prefix.textContent = copy.statusPrefix[state];
   status.replaceChildren(prefix, ` ${text}`);
   status.dataset.state = state;
-  showingFieldSummary = state === 'error' && text === copy.errors.fieldSummary;
+  statusOwner = owner;
 }
 // The status box takes the reference site's four tones; the text prefix carries the
 // outcome for success, warning and error without relying on colour.
-function inform(text: string) {
+function inform(text: string, owner: Exclude<StatusOwner, 'none'> = 'other') {
   status.textContent = text;
   status.dataset.state = 'info';
-  showingFieldSummary = false;
+  statusOwner = owner;
 }
 function clearStatus() {
   status.replaceChildren();
   delete status.dataset.state;
-  showingFieldSummary = false;
+  statusOwner = 'none';
 }
 // Failures read in the error colour, an expired check as a warning, progress stays grey.
 function verificationNote(text: string, tone?: 'error' | 'warning') {
@@ -356,7 +377,8 @@ discardDraftButton?.addEventListener('click', () => {
   }
   if (!hasRemaining && !form.querySelector('[aria-invalid="true"]')) submitAttempted = false;
   updateMessageCounter();
-  if (showingFieldSummary && !form.querySelector('[aria-invalid="true"]')) clearStatus();
+  if (statusOwner === 'field-summary' && !form.querySelector('[aria-invalid="true"]'))
+    clearStatus();
   setDraftNoticeVisible(false);
   (firstCleared ?? fieldControl('fullName')).focus();
 });
@@ -406,7 +428,7 @@ form.addEventListener('input', (event) => {
   }
   if (
     applyFieldValidation(target.name as FieldName) &&
-    showingFieldSummary &&
+    statusOwner === 'field-summary' &&
     !form.querySelector('[aria-invalid="true"]')
   ) {
     clearStatus();
@@ -634,9 +656,31 @@ if (!siteKey) {
   verificationNote(copy.turnstile.unavailable, 'error');
   setRecoveryVisible(false, true);
 } else startVerificationAttempt();
+function focusCooldownRecoveryTarget() {
+  if (!submit.disabled && tryFocusVisible(submit)) return;
+  if (retryButton && !retryButton.disabled && tryFocusVisible(retryButton)) return;
+  for (const name of fieldNames) {
+    const field = fieldControl(name);
+    if (!field.disabled && tryFocusVisible(field)) return;
+  }
+}
+function startCooldown() {
+  if (cooldownTimer !== undefined) clearTimeout(cooldownTimer);
+  cooldownActive = true;
+  cooldownTimer = setTimeout(() => {
+    cooldownTimer = undefined;
+    cooldownActive = false;
+    if (!pending) {
+      const shouldMoveFocus = statusOwner === 'rate-limit' && document.activeElement === status;
+      if (statusOwner === 'rate-limit') clearStatus();
+      syncButton();
+      if (shouldMoveFocus) focusCooldownRecoveryTarget();
+    }
+  }, RATE_LIMIT_COOLDOWN_MS);
+}
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (pending || Date.now() < cooldownUntil) return;
+  if (pending || cooldownActive) return;
   submitAttempted = true;
   clearErrors();
   const data = new FormData(form);
@@ -649,7 +693,7 @@ form.addEventListener('submit', async (event) => {
     if (!applyFieldValidation(name)) invalid = true;
   }
   if (invalid) {
-    report(copy.errors.fieldSummary, 'error');
+    report(copy.errors.fieldSummary, 'error', 'field-summary');
     form.querySelector<HTMLElement>('[aria-invalid=true]')?.focus();
     return;
   }
@@ -687,7 +731,7 @@ form.addEventListener('submit', async (event) => {
             fieldError(name, copy.errors[name].invalid);
           }
         }
-        report(copy.errors.fieldSummary, 'error');
+        report(copy.errors.fieldSummary, 'error', 'field-summary');
       } else if (result.error.message.startsWith('{')) {
         let recognized = false;
         try {
@@ -706,7 +750,7 @@ form.addEventListener('submit', async (event) => {
                 fieldError(name, copy.errors[name].invalid);
               }
             }
-            report(copy.errors.fieldSummary, 'error');
+            report(copy.errors.fieldSummary, 'error', 'field-summary');
             recognized = true;
           }
         } catch {
@@ -714,20 +758,14 @@ form.addEventListener('submit', async (event) => {
         }
         if (!recognized) report(copy.unknown, 'warning');
       } else if (result.error.message === 'RATE_LIMIT_EXCEEDED') {
-        cooldownUntil = Date.now() + 60_000;
-        report(copy.errors.rateLimitSummary, 'error');
-        setTimeout(() => {
-          if (!pending && Date.now() >= cooldownUntil) {
-            inform(copy.errors.rateLimitReady);
-            syncButton();
-          }
-        }, 60_000);
+        startCooldown();
+        report(copy.errors.rateLimitSummary, 'error', 'rate-limit');
       } else if (result.error.message === 'TURNSTILE_UNAVAILABLE')
-        report(copy.turnstile.unavailable, 'error');
+        report(verificationUnavailableMessage(), 'error');
       else if (result.error.message.startsWith('TURNSTILE_'))
         report(copy.errors.securitySummary, 'error');
       else if (result.error.message === 'INQUIRY_VALIDATION_FAILED')
-        report(copy.errors.fieldSummary, 'error');
+        report(copy.errors.fieldSummary, 'error', 'field-summary');
       else report(copy.unknown, 'warning');
     } else if (
       result.data?.success === true &&

@@ -129,6 +129,7 @@
       "errors": {
         "fieldSummary": "Revisa los campos resaltados e inténtalo de nuevo.",
         "securitySummary": "La verificación de seguridad no se ha completado. Inténtalo de nuevo.",
+        "verificationUnavailable": "La verificación de seguridad no está disponible temporalmente. Inténtalo de nuevo en unos minutos.",
         "fullName": {
           "required": "El nombre completo es obligatorio",
           "invalid": "El nombre completo contiene caracteres no válidos",
@@ -143,8 +144,7 @@
           "invalid": "El mensaje contiene caracteres no válidos",
           "tooLong": "El mensaje debe tener 2000 caracteres o menos"
         },
-        "rateLimitSummary": "Demasiados intentos. Espera aproximadamente un minuto y vuelve a enviar la consulta.",
-        "rateLimitReady": "Ya puedes volver a enviar la consulta."
+        "rateLimitSummary": "Demasiados intentos. Espera aproximadamente un minuto y vuelve a enviar la consulta."
       },
       "website": "Sitio web",
       "unknown": "No hemos podido confirmar el resultado. Es posible que se haya recibido tu consulta. Conservamos tus datos; reintentar puede crear un duplicado. Puedes volver a intentarlo con una nueva verificación o, si no recibes respuesta, escríbenos a la dirección de correo de esta página.",

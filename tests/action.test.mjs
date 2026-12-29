@@ -1250,7 +1250,6 @@ export function unlocalizedPath(pathname: string): string {
                 tooLong: 'Message is too long',
               },
               rateLimitSummary: 'Too many attempts.',
-              rateLimitReady: 'You can send your inquiry again now.',
             },
             website: 'Website',
             unknown: 'We could not confirm the result.',

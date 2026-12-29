@@ -129,6 +129,7 @@
       "errors": {
         "fieldSummary": "Please review the highlighted fields and try again.",
         "securitySummary": "Security verification did not complete. Please try again.",
+        "verificationUnavailable": "Security verification is temporarily unavailable. Please try again in a few minutes.",
         "fullName": {
           "required": "Full name is required",
           "invalid": "Full name contains invalid characters",
@@ -143,8 +144,7 @@
           "invalid": "Message contains invalid characters",
           "tooLong": "Message must be 2000 characters or fewer"
         },
-        "rateLimitSummary": "Too many attempts. Wait about a minute, then send your inquiry again.",
-        "rateLimitReady": "You can send your inquiry again now."
+        "rateLimitSummary": "Too many attempts. Wait about a minute, then send your inquiry again."
       },
       "website": "Website",
       "unknown": "We could not confirm the result. Your inquiry may have been received. Your details are kept below; retrying may create a duplicate. You can retry with a new verification, or if you don't hear back, email us at the address on this page.",
