@@ -248,6 +248,7 @@ const messagesSchema = object({
       errors: object({
         fieldSummary: string(),
         securitySummary: string(),
+        verificationUnavailable: nonBlankString.optional(),
         fullName: object({
           required: string(),
           invalid: string(),
@@ -270,7 +271,19 @@ const messagesSchema = object({
       unknownNoEmail: string(),
       localePending: string(),
       localeStorageUnavailable: string(),
-    }),
+    }).refine(
+      ({ errors, submitHelper }) =>
+        Boolean(
+          errors.verificationUnavailable?.trim() ||
+          submitHelper.verificationUnavailable.trim() ||
+          errors.securitySummary.trim(),
+        ),
+      {
+        path: ['errors', 'verificationUnavailable'],
+        message:
+          'Provide non-blank copy in errors.verificationUnavailable, submitHelper.verificationUnavailable or errors.securitySummary',
+      },
+    ),
   }),
   experiment: object({
     label: string(),
