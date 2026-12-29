@@ -525,6 +525,26 @@ test('every registered language defines the same message keys with the same valu
   for (const { locale, keys } of others) assert.deepEqual(keys, reference.keys, locale);
 });
 
+test('inquiry verification failures require at least one usable message', () => {
+  const messages = createLaunchMessages();
+  const { errors, submitHelper } = messages.inquiry.form;
+  assertValidMessages('en', messages);
+
+  submitHelper.verificationUnavailable = ' \t';
+  assertValidMessages('en', messages);
+
+  errors.securitySummary = '';
+  assert.throws(() => assertValidMessages('en', messages), /verificationUnavailable/);
+  errors.securitySummary = ' \n';
+  assert.throws(() => assertValidMessages('en', messages), /verificationUnavailable/);
+
+  submitHelper.verificationUnavailable = 'Try again later.';
+  assertValidMessages('en', messages);
+  submitHelper.verificationUnavailable = '';
+  errors.verificationUnavailable = 'Verification is temporarily unavailable.';
+  assertValidMessages('en', messages);
+});
+
 test('message contract rejects missing keys and wrong types across bilingual and en-less single-locale sites', async () => {
   const sampleLocale = locales[0];
   const sample = JSON.parse(
