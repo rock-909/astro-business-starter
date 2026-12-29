@@ -49,6 +49,17 @@
     "tableOfContents": "Índice",
     "faq": "Preguntas frecuentes"
   },
+  "articles": {
+    "title": "Artículos",
+    "description": "Novedades de la empresa, guías y comunicados.",
+    "readMore": "Leer artículo",
+    "backToArticles": "Volver a artículos",
+    "publishedOn": "Publicado el",
+    "updatedOn": "Actualizado el",
+    "byAuthor": "Por {author}",
+    "rssFeed": "Fuente RSS",
+    "empty": "Todavía no hay artículos publicados."
+  },
   "navigation": {
     "home": "Inicio",
     "contactSales": "Iniciar una consulta",

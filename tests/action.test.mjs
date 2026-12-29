@@ -4,6 +4,7 @@ import { parse } from 'devalue';
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { stringify as stringifyYaml } from 'yaml';
 import {
   startHarness,
   action,
@@ -14,7 +15,7 @@ import {
   defaultState,
 } from './harness.mjs';
 import { derivedRoot, minimalPng, templateRoot } from './derived-site.mjs';
-import { loadSite, testOfflineEnv } from './site-config.mjs';
+import { loadSite, publishedArticles, testOfflineEnv } from './site-config.mjs';
 import {
   buildSitemapFixture,
   createFixtureCanonical,
@@ -925,7 +926,7 @@ for (const root of [templateRoot, derivedRoot]) {
       const listed = pages.filter((page) => page.sitemap);
       const sitemap = await (await get('/sitemap.xml')).text();
       const entries = sitemap.match(/<url>.*?<\/url>/g) || [];
-      assert.equal(entries.length, locales.length * listed.length);
+      assert.ok(entries.length >= locales.length * listed.length, sitemap);
       for (const locale of locales)
         for (const { key, sitemap: shown } of pages) {
           const entry = entries.find((url) =>
@@ -952,11 +953,86 @@ for (const root of [templateRoot, derivedRoot]) {
             `${locale} ${key} alternate x-default`,
           );
         }
+      // Published articles and their index are listed in sitemap, llms.txt, and /rss.xml;
+      // zero-article locales keep /articles reachable (noindex) without leaking into manifests.
+      const articles = publishedArticles(root, locales);
+      for (const locale of locales) {
+        const prefix = pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home');
+        const indexRoute = `${prefix}/articles`;
+        const indexResponse = await get(indexRoute, { redirect: 'manual' });
+        assert.equal(indexResponse.status, 200, `${indexRoute} must render`);
+        const indexHtml = await indexResponse.text();
+        // Even with zero published articles, hreflang and language switcher stay on /articles, not home.
+        for (const other of locales) {
+          const otherPrefix = pathFor(other, 'home') === '/' ? '' : pathFor(other, 'home');
+          const otherHref = new URL(`${otherPrefix}/articles`, site.baseUrl).href;
+          assert.ok(
+            indexHtml.includes(`hreflang="${other}" href="${otherHref}"`),
+            `${indexRoute} hreflang ${other} must point to ${otherHref}`,
+          );
+          if (other !== locale) {
+            assert.ok(
+              indexHtml.includes(`data-locale-link="${other}" href="${otherPrefix}/articles"`),
+              `${indexRoute} language switcher for ${other} must stay on articles index`,
+            );
+          }
+        }
+        const localeArticles = articles.filter((item) => item.locale === locale);
+        const indexUrl = new URL(indexRoute, site.baseUrl).href;
+        assert.equal(
+          entries.some((url) => url.includes(`<loc>${indexUrl}</loc>`)),
+          localeArticles.length > 0,
+          `${indexRoute} sitemap presence matches published articles`,
+        );
+        for (const { slug } of localeArticles) {
+          const articleRoute = `${prefix}/articles/${slug}`;
+          const response = await get(articleRoute, { redirect: 'manual' });
+          assert.equal(response.status, 200, `${articleRoute} must render`);
+          const articleUrl = new URL(articleRoute, site.baseUrl).href;
+          assert.ok(
+            entries.some((url) => url.includes(`<loc>${articleUrl}</loc>`)),
+            `${articleRoute} is listed in sitemap.xml`,
+          );
+        }
+      }
+      const rssResponse = await get('/rss.xml', { redirect: 'manual' });
+      assert.equal(rssResponse.status, 200, '/rss.xml must render');
+      const rssXml = await rssResponse.text();
+      assert.match(rssXml, /<rss\b[^>]*version="2\.0"/);
+      assert.match(rssXml, /<channel>/);
+      const rssItems = rssXml.match(/<item>[\s\S]*?<\/item>/g) || [];
+      assert.equal(
+        rssItems.length,
+        articles.length,
+        '/rss.xml item count matches published articles',
+      );
+      for (const { locale, slug } of articles) {
+        const prefix = pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home');
+        const expectedLink = new URL(`${prefix}/articles/${slug}`, site.baseUrl).href;
+        assert.ok(
+          rssXml.includes(`<link>${expectedLink}</link>`),
+          `/rss.xml includes ${expectedLink}`,
+        );
+      }
       const llms = await (await get('/llms.txt')).text();
       assert.equal((llms.match(/^## /gm) || []).length, locales.length);
-      for (const locale of locales)
+      for (const locale of locales) {
         for (const { key, sitemap: shown } of pages)
           assert.equal(llms.includes(`](${canonical(locale, key)})`), shown, `${locale} ${key}`);
+        const prefix = pathFor(locale, 'home') === '/' ? '' : pathFor(locale, 'home');
+        const localeArticles = articles.filter((item) => item.locale === locale);
+        assert.equal(
+          llms.includes(`](${new URL(`${prefix}/articles`, site.baseUrl).href})`),
+          localeArticles.length > 0,
+          `${locale} articles index in llms.txt`,
+        );
+        for (const { slug } of localeArticles) {
+          assert.ok(
+            llms.includes(`](${new URL(`${prefix}/articles/${slug}`, site.baseUrl).href})`),
+            `${locale} article ${slug} listed in llms.txt`,
+          );
+        }
+      }
       assert.match(await (await get('/robots.txt')).text(), /Disallow: \/\n/);
       const health = await get('/api/health');
       assert.equal(health.headers.get('cache-control'), 'no-store');
@@ -1177,6 +1253,17 @@ export function unlocalizedPath(pathname: string): string {
           },
         },
         legal: { tableOfContents: 'Table of Contents', faq: 'Frequently asked questions' },
+        articles: {
+          title: 'Articles',
+          description: 'Company updates, guides, and announcements.',
+          readMore: 'Read article',
+          backToArticles: 'Back to articles',
+          publishedOn: 'Published on',
+          updatedOn: 'Updated on',
+          byAuthor: 'By {author}',
+          rssFeed: 'RSS feed',
+          empty: 'No articles published yet.',
+        },
         navigation: {
           home: 'Home',
           contactSales: 'Contact',
@@ -1267,22 +1354,20 @@ export function unlocalizedPath(pathname: string): string {
     );
 
     const pageUpdatedAt = new Map();
+    mkdirSync(join(fixture, 'src/content/pages/en'), { recursive: true });
     const writeFixturePage = (key, updatedAt) => {
       pageUpdatedAt.set(key, updatedAt);
+      const frontmatter = stringifyYaml(
+        {
+          title: `Page ${key}`,
+          updatedAt,
+          seo: { title: `Page ${key}`, description: `Description for ${key}.` },
+        },
+        { defaultStringType: 'QUOTE_DOUBLE' },
+      ).trimEnd();
       writeFileSync(
-        join(fixture, `src/content/en/${key}.ts`),
-        `export default ${JSON.stringify(
-          {
-            metadata: {
-              title: `Page ${key}`,
-              updatedAt,
-              seo: { title: `Page ${key}`, description: `Description for ${key}.` },
-            },
-            content: `Content for ${key}.`,
-          },
-          null,
-          2,
-        )};\n`,
+        join(fixture, `src/content/pages/en/${key}.md`),
+        `---\n${frontmatter}\n---\n\nContent for ${key}.\n`,
       );
     };
     writeFixturePage('contact', '2026-10-25');

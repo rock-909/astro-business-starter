@@ -74,7 +74,9 @@ function createIsolatedDerivedFixture(publicFiles) {
   }
   for (const locale of locales) {
     const localeDir = join(fixture, 'src/content', locale);
+    const pagesDir = join(fixture, 'src/content/pages', locale);
     mkdirSync(localeDir, { recursive: true });
+    mkdirSync(pagesDir, { recursive: true });
     const messagesSrc = resolve(`src/content/${locale}/messages.json`);
     const messages = JSON.parse(readFileSync(messagesSrc, 'utf8'));
     rewriteTemplateLeaves(messages);
@@ -82,15 +84,8 @@ function createIsolatedDerivedFixture(publicFiles) {
     for (const { key, kind } of pages.filter((page) => page.kind !== 'home')) {
       const body = kind === 'legal' ? 'Owner approved legal copy' : launchCopy;
       writeFileSync(
-        join(localeDir, `${key}.ts`),
-        `export default ${JSON.stringify({
-          metadata: {
-            title: key,
-            updatedAt: '2026-10-25',
-            seo: { title: key, description: body },
-          },
-          content: body,
-        })};`,
+        join(pagesDir, `${key}.md`),
+        `---\ntitle: ${JSON.stringify(key)}\nupdatedAt: "2026-10-25"\nseo:\n  title: ${JSON.stringify(key)}\n  description: ${JSON.stringify(body)}\n---\n\n${body}\n`,
       );
     }
   }

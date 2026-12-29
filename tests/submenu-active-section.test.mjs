@@ -64,24 +64,25 @@ const buildMultiMenuFixture = async ({ reordered = false, omitLogo = false } = {
 
   // Add content and menu labels for every configured locale in the checkout.
   for (const locale of templateSite.locales) {
-    const contentFile = join(dir, `src/content/${locale}/${syntheticKey}.ts`);
-    if (!existsSync(contentFile)) {
+    const pagesDir = join(dir, `src/content/pages/${locale}`);
+    const contentFile = join(pagesDir, `${syntheticKey}.md`);
+    if (!existsSync(contentFile) && !existsSync(join(pagesDir, `${syntheticKey}.mdx`))) {
       writeOwnedFile(
         dir,
         contentFile,
-        `export default ${JSON.stringify(
-          {
-            metadata: {
-              title: `Specs (${locale})`,
-              description: `Synthetic submenu-only page (${locale}).`,
-              updatedAt: '2026-10-01',
-              seo: { title: `Specs (${locale})`, description: `Synthetic page (${locale}).` },
-            },
-            content: `## Specs\n\nSynthetic submenu-only content for ${locale}.`,
-          },
-          null,
-          2,
-        )};\n`,
+        `---
+title: ${JSON.stringify(`Specs (${locale})`)}
+description: ${JSON.stringify(`Synthetic submenu-only page (${locale}).`)}
+updatedAt: '2026-10-01'
+seo:
+  title: ${JSON.stringify(`Specs (${locale})`)}
+  description: ${JSON.stringify(`Synthetic page (${locale})`)}
+---
+
+## Specs
+
+Synthetic submenu-only content for ${locale}.
+`,
       );
     }
     const messagesPath = join(dir, `src/content/${locale}/messages.json`);

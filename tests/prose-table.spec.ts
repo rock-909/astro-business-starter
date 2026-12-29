@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
+import { createMarkdownProcessor } from '@astrojs/markdown-remark';
 import { experimental_AstroContainer as AstroContainer } from 'astro/container';
 import { getViteConfig } from 'astro/config';
 import { createServer } from 'vite';
@@ -186,17 +187,36 @@ async function renderStaticContent(
     )({ mode: 'production', command: 'serve' });
     const server = await createServer(config);
     try {
-      const mod = (await server.ssrLoadModule(
-        '/src/components/content/StaticContent.astro',
-      )) as unknown as {
-        default: Parameters<Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']>[0];
-      };
+      const [mod, rehypeMod] = (await Promise.all([
+        server.ssrLoadModule('/src/components/content/StaticContent.astro'),
+        server.ssrLoadModule('/src/lib/rehype-content.ts'),
+      ])) as [
+        {
+          default: Parameters<
+            Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']
+          >[0];
+        },
+        {
+          rehypeContent: Parameters<typeof createMarkdownProcessor>[0] extends {
+            rehypePlugins?: (infer P)[];
+          }
+            ? P
+            : never;
+        },
+      ];
+      const processor = await createMarkdownProcessor({
+        rehypePlugins: [rehypeMod.rehypeContent],
+      });
+      const { code, metadata } = await processor.render(content);
       const container = await AstroContainer.create();
       return await container.renderToString(mod.default, {
         props: {
-          content,
+          headings: metadata.headings,
           locale,
           showToc,
+        },
+        slots: {
+          default: code,
         },
       });
     } finally {

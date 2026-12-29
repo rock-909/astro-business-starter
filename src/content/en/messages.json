@@ -49,6 +49,17 @@
     "tableOfContents": "Table of Contents",
     "faq": "Frequently asked questions"
   },
+  "articles": {
+    "title": "Articles",
+    "description": "Company updates, guides, and announcements.",
+    "readMore": "Read article",
+    "backToArticles": "Back to articles",
+    "publishedOn": "Published on",
+    "updatedOn": "Updated on",
+    "byAuthor": "By {author}",
+    "rssFeed": "RSS feed",
+    "empty": "No articles published yet."
+  },
   "navigation": {
     "home": "Home",
     "contactSales": "Start an inquiry",

@@ -1,0 +1,24 @@
+---
+import ArticleDetailPage from '../../../components/ArticleDetailPage.astro';
+import { defaultLocale, locales, type Locale } from '../../../site';
+import { getPublishedArticles, type ArticleEntry } from '../../../lib/articles';
+
+export const prerender = true;
+export async function getStaticPaths() {
+  const nonDefaultLocales: Locale[] = locales.filter((locale) => locale !== defaultLocale);
+  const all = await getPublishedArticles();
+  return all
+    .filter((item) => nonDefaultLocales.includes(item.locale))
+    .map(({ locale, slug, entry }) => ({
+      params: { locale, slug },
+      props: { locale, slug, entry },
+    }));
+}
+const { locale, slug, entry } = Astro.props as {
+  locale: Locale;
+  slug: string;
+  entry: ArticleEntry;
+};
+---
+
+<ArticleDetailPage locale={locale} slug={slug} entry={entry} />

@@ -1,7 +1,9 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { createMarkdownProcessor } from '@astrojs/markdown-remark';
 import { experimental_AstroContainer as AstroContainer } from 'astro/container';
 import { getViteConfig } from 'astro/config';
 import { createServer, type PluginOption } from 'vite';
@@ -62,17 +64,36 @@ async function renderStaticContentProbe(
     )({ mode: 'production', command: 'serve' });
     const server = await createServer(config);
     try {
-      const mod = (await server.ssrLoadModule(
-        '/src/components/content/StaticContent.astro',
-      )) as unknown as {
-        default: Parameters<Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']>[0];
-      };
+      const [mod, rehypeMod] = (await Promise.all([
+        server.ssrLoadModule('/src/components/content/StaticContent.astro'),
+        server.ssrLoadModule('/src/lib/rehype-content.ts'),
+      ])) as [
+        {
+          default: Parameters<
+            Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']
+          >[0];
+        },
+        {
+          rehypeContent: Parameters<typeof createMarkdownProcessor>[0] extends {
+            rehypePlugins?: (infer P)[];
+          }
+            ? P
+            : never;
+        },
+      ];
+      const processor = await createMarkdownProcessor({
+        rehypePlugins: [rehypeMod.rehypeContent],
+      });
+      const { code, metadata } = await processor.render(markdown);
       const container = await AstroContainer.create();
       return await container.renderToString(mod.default, {
         props: {
-          content: markdown,
+          headings: metadata.headings,
           locale,
           showToc: true,
+        },
+        slots: {
+          default: code,
         },
       });
     } finally {
@@ -85,7 +106,7 @@ async function renderStaticContentProbe(
 }
 
 const renderedIsolatedContactCache = new Map<string, Promise<Map<Locale, string>>>();
-const ORIG_CONTACT_QUERY = '?__isolated_orig_contact';
+const ISOLATED_CONTENT_VIRTUAL_ID = '\0isolated-print-astro-content';
 
 function safeRealpath(filePath: string): string {
   try {
@@ -93,6 +114,14 @@ function safeRealpath(filePath: string): string {
   } catch {
     return filePath;
   }
+}
+
+function resolvePageContentFile(siteRoot: string, locale: Locale, pageKey: PageKey): string {
+  for (const ext of ['md', 'mdx']) {
+    const candidate = resolve(siteRoot, 'src', 'content', 'pages', locale, `${pageKey}.${ext}`);
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(`Missing pages collection file for ${locale}/${pageKey} in ${siteRoot}`);
 }
 
 async function renderIsolatedContactMains(
@@ -113,53 +142,30 @@ async function renderIsolatedContactMains(
     // Read-only in-memory overlay: never copy src/ or write to any file in siteRoot
     // (eliminating any possibility of write-through across symlinks/hardlinks or mode changes),
     // keep site-data.json on its real .json id so Vite's native JSON transform preserves both
-    // default and top-level named exports, and keep wrapped contact modules anchored to their
-    // original directory via query forwarding so relative imports like `./contact.md?raw` or
-    // `./messages.json` resolve identically.
+    // default and top-level named exports, and serve the contact page collection entries via an
+    // in-memory astro:content overlay rendered through the real rehypeContent pipeline.
     const siteDataPath = resolve(absoluteRoot, 'src', 'site-data.json');
     const siteDataRealPath = safeRealpath(siteDataPath);
     const siteData = JSON.parse(readFileSync(siteDataPath, 'utf8')) as Record<string, unknown>;
     mutateSiteData(siteData);
     const mutatedSiteDataJson = JSON.stringify(siteData);
 
-    const contactOverridesByPath = new Map<
+    const serializedEntries: Record<
       string,
-      { virtualId: string; origPath: string; prefix: string }
-    >();
-    const contactOverridesByVirtualId = new Map<string, { origPath: string; prefix: string }>();
-    if (prependContactMarkdown) {
-      for (const locale of locales) {
-        const prefix = prependContactMarkdown(locale);
-        if (!prefix) continue;
-        const contactPath = resolve(absoluteRoot, 'src', 'content', locale, `${contactPageKey}.ts`);
-        const contactRealPath = safeRealpath(contactPath);
-        const virtualId = `\0isolated-print-contact:${locale}`;
-        const entry = { virtualId, origPath: contactPath, prefix };
-        contactOverridesByPath.set(contactPath, entry);
-        contactOverridesByPath.set(contactRealPath, entry);
-        contactOverridesByVirtualId.set(virtualId, { origPath: contactPath, prefix });
+      {
+        id: string;
+        collection: 'pages';
+        data: Record<string, unknown>;
+        renderedHtml: string;
+        headings: { depth: number; slug: string; text: string }[];
       }
-    }
+    > = {};
 
     const overlayPlugin: PluginOption = {
       name: 'isolated-contact-print-overlay',
       enforce: 'pre',
-      async resolveId(source, importer, options) {
-        if (contactOverridesByPath.size === 0) return null;
-        if (contactOverridesByVirtualId.has(source)) return source;
-        if (source.endsWith(ORIG_CONTACT_QUERY)) return source;
-        const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-        if (!resolved) return null;
-        const queryIdx = resolved.id.indexOf('?');
-        const cleanId = queryIdx >= 0 ? resolved.id.slice(0, queryIdx) : resolved.id;
-        const contactOverride = contactOverridesByPath.get(cleanId);
-        if (queryIdx < 0 && contactOverride) {
-          contactOverridesByVirtualId.set(contactOverride.virtualId, {
-            origPath: cleanId,
-            prefix: contactOverride.prefix,
-          });
-          return contactOverride.virtualId;
-        }
+      resolveId(source) {
+        if (source === 'astro:content') return ISOLATED_CONTENT_VIRTUAL_ID;
         return null;
       },
       load(id) {
@@ -171,18 +177,19 @@ async function renderIsolatedContactMains(
         ) {
           return mutatedSiteDataJson;
         }
-        const override = contactOverridesByVirtualId.get(id);
-        if (override) {
-          const origSpecifier = JSON.stringify(`${override.origPath}${ORIG_CONTACT_QUERY}`);
+        if (id === ISOLATED_CONTENT_VIRTUAL_ID) {
           return [
-            `export * from ${origSpecifier};`,
-            `import orig from ${origSpecifier};`,
-            `export default { ...orig, content: ${JSON.stringify(override.prefix)} + '\\n\\n' + orig.content };`,
+            `import { createComponent, render as renderTemplate, unescapeHTML } from 'astro/runtime/server/index.js';`,
+            `const entries = ${JSON.stringify(serializedEntries)};`,
+            `export async function getEntry(collection, entryId) {`,
+            `  if (collection !== 'pages') return undefined;`,
+            `  return entries[entryId];`,
+            `}`,
+            `export async function render(entry) {`,
+            `  const Content = createComponent(() => renderTemplate\`\${unescapeHTML(entry.renderedHtml)}\`);`,
+            `  return { Content, headings: entry.headings };`,
+            `}`,
           ].join('\n');
-        }
-        if (id.endsWith(ORIG_CONTACT_QUERY)) {
-          const barePath = id.slice(0, -ORIG_CONTACT_QUERY.length);
-          return readFileSync(barePath, 'utf8');
         }
         return null;
       },
@@ -197,7 +204,6 @@ async function renderIsolatedContactMains(
           publicDir: false,
           cacheDir: join(tempCacheDir, '.vite'),
           logLevel: 'silent',
-          plugins: [overlayPlugin],
           define: {
             // Inject only the already-resolved public origin; never copy dotenv files with secrets.
             'import.meta.env.PUBLIC_SITE_URL': JSON.stringify(siteOrigin),
@@ -212,7 +218,47 @@ async function renderIsolatedContactMains(
           configFile: false,
         },
       )({ mode: 'production', command: 'serve' });
+      config.plugins = [overlayPlugin, ...(config.plugins ?? [])];
       server = await createServer(config);
+      const [frontmatterMod, rehypeMod] = (await Promise.all([
+        server.ssrLoadModule('/src/lib/frontmatter.ts'),
+        server.ssrLoadModule('/src/lib/rehype-content.ts'),
+      ])) as [
+        { parseFrontmatter: (raw: string) => { data: Record<string, unknown>; body: string } },
+        {
+          rehypeContent: Parameters<typeof createMarkdownProcessor>[0] extends {
+            rehypePlugins?: (infer P)[];
+          }
+            ? P
+            : never;
+        },
+      ];
+      const processor = await createMarkdownProcessor({
+        rehypePlugins: [rehypeMod.rehypeContent],
+      });
+      for (const locale of locales) {
+        const contactPath = resolvePageContentFile(absoluteRoot, locale, contactPageKey);
+        const parsed = frontmatterMod.parseFrontmatter(readFileSync(contactPath, 'utf8'));
+        const prefix = prependContactMarkdown?.(locale) ?? '';
+        const body = prefix ? `${prefix}\n\n${parsed.body}` : parsed.body;
+        const { code, metadata } = await processor.render(body, {
+          fileURL: pathToFileURL(contactPath),
+        });
+        const entryId = `${locale}/${contactPageKey}`;
+        serializedEntries[entryId] = {
+          id: entryId,
+          collection: 'pages',
+          data: {
+            ...parsed.data,
+            seo:
+              parsed.data.seo && typeof parsed.data.seo === 'object'
+                ? (parsed.data.seo as Record<string, unknown>)
+                : {},
+          },
+          renderedHtml: code,
+          headings: metadata.headings,
+        };
+      }
       const mod = (await server.ssrLoadModule('/src/pages/[...path].astro')) as unknown as {
         default: Parameters<Awaited<ReturnType<typeof AstroContainer.create>>['renderToString']>[0];
       };

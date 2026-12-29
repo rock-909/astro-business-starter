@@ -32,6 +32,7 @@ import {
 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
+import { stringify as stringifyYaml } from 'yaml';
 import ts from 'typescript';
 import { testBuildEnv, testOfflineEnv } from './site-config.mjs';
 
@@ -1265,12 +1266,16 @@ const pickFixturePage = (existingPages, keptLocales, root) => {
   );
   const existingContentStems = new Set();
   for (const locale of keptLocales) {
-    const dir = join(root, 'src/content', locale);
-    if (!existsSync(dir)) continue;
-    for (const entry of readdirSync(dir)) {
-      const dot = entry.indexOf('.');
-      existingContentStems.add(dot === -1 ? entry : entry.slice(0, dot));
-      existingContentStems.add(parse(entry).name);
+    for (const dir of [
+      join(root, 'src/content/pages', locale),
+      join(root, 'src/content', locale),
+    ]) {
+      if (!existsSync(dir)) continue;
+      for (const entry of readdirSync(dir)) {
+        const dot = entry.indexOf('.');
+        existingContentStems.add(dot === -1 ? entry : entry.slice(0, dot));
+        existingContentStems.add(parse(entry).name);
+      }
     }
   }
   const isFree = (slug) =>
@@ -1324,6 +1329,9 @@ const setPath = (object, path, value) => {
   if (!(keys.at(-1) in parent)) throw new Error(`Derived fixture names a missing key: ${path}`);
   parent[keys.at(-1)] = value;
 };
+
+const markdownPage = (metadata, content) =>
+  `---\n${stringifyYaml(metadata).trimEnd()}\n---\n\n${content}\n`;
 
 // Recreates the fixture source tree from the current checkout; its build lands in
 // `${derivedRoot}/dist`.
@@ -1408,15 +1416,19 @@ export function writeDerivedSite(repo = '.') {
   );
   edits.push(appendArrayElement(sourceFile, navMenusNode, JSON.stringify(fixtureMenu)));
 
-  if (removedLocale)
+  if (removedLocale) {
     rmSync(join(root, 'src/content', removedLocale), { recursive: true, force: true });
+    rmSync(join(root, 'src/content/pages', removedLocale), { recursive: true, force: true });
+    rmSync(join(root, 'src/content/articles', removedLocale), { recursive: true, force: true });
+  }
   writeOwnedFile(root, stagedRoutes, applyEdits(registry, edits));
   if (removedLocale)
     rewriteRemovedLocaleImports(join(root, 'src/site.ts'), removedLocale, keptLocales[0], root);
   for (const locale of keptLocales) {
-    const file = join(root, `src/content/${locale}/${fixturePage.key}.ts`);
-    if (!existsSync(file))
-      writeOwnedFile(root, file, `export default ${JSON.stringify(aboutPage, null, 2)};\n`);
+    const file = join(root, `src/content/pages/${locale}/${fixturePage.key}.md`);
+    const mdxFile = join(root, `src/content/pages/${locale}/${fixturePage.key}.mdx`);
+    if (!existsSync(file) && !existsSync(mdxFile))
+      writeOwnedFile(root, file, markdownPage(aboutPage.metadata, aboutPage.content));
   }
   const identity = createIdentity(keptLocales);
   writeOwnedFile(root, join(root, 'src/site-data.json'), JSON.stringify(identity, null, 2));
@@ -1442,24 +1454,33 @@ export function writeDerivedSite(repo = '.') {
     messages.navigation.menus = { ...existingMenus, [fixtureMenu.key]: menuLabels };
     writeOwnedFile(root, file, JSON.stringify(messages, null, 2));
     if (locale in copy) {
-      for (const [page, title] of Object.entries(copy[locale].pages))
+      for (const [page, title] of Object.entries(copy[locale].pages)) {
+        for (const ext of ['md', 'mdx']) {
+          rmSync(join(root, `src/content/pages/${locale}/${page}.${ext}`), { force: true });
+        }
         writeOwnedFile(
           root,
-          join(root, `src/content/${locale}/${page}.ts`),
-          `export default ${JSON.stringify(
+          join(root, `src/content/pages/${locale}/${page}.md`),
+          markdownPage(
             {
-              metadata: {
-                title,
-                description: `${identity.name} ${page} page.`,
-                updatedAt: '2026-10-01',
-                seo: { title, description: `${title} — ${identity.name}` },
-              },
-              content: `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
+              title,
+              description: `${identity.name} ${page} page.`,
+              updatedAt: '2026-10-01',
+              seo: { title, description: `${title} — ${identity.name}` },
             },
-            null,
-            2,
-          )};\n`,
+            `## ${title}\n\n${identity.name} owner-written ${page} copy.`,
+          ),
         );
+      }
+    }
+  }
+  // Publish a frozen derived-site article with a custom slug while template drafts stay unpublished.
+  for (const locale of keptLocales) {
+    const fixtureDir = resolve(repo, 'tests/fixtures/articles', locale);
+    if (existsSync(fixtureDir)) {
+      const targetDir = join(root, 'src/content/articles', locale);
+      mkdirSync(targetDir, { recursive: true });
+      cpSync(fixtureDir, targetDir, { recursive: true });
     }
   }
   return root;

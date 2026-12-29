@@ -1,6 +1,9 @@
 import { defineConfig } from 'astro/config';
 import cloudflare from '@astrojs/cloudflare';
+import { unified } from '@astrojs/markdown-remark';
+import mdx from '@astrojs/mdx';
 import { launchEnv, readinessIssues } from './scripts/readiness.mjs';
+import { rehypeContent } from './src/lib/rehype-content.ts';
 
 // The shell as it was before the adapter imports Wrangler vars and .dev.vars into process.env.
 const shellEnv = { ...process.env };
@@ -9,6 +12,10 @@ const publicShellEnv = Object.fromEntries(
 );
 
 export default defineConfig({
+  // Keep Astro's content data store inside each workspace's `.astro/` directory
+  // instead of `node_modules/.astro` so concurrent test fixtures sharing a
+  // symlinked `node_modules` never clobber each other's `data-store.json`.
+  cacheDir: './.astro/cache',
   // src/site.ts owns the public origin. Wait for Vite's actual mode and env
   // precedence instead of checking shell values before dotenv has been loaded.
   vite: {
@@ -38,6 +45,12 @@ export default defineConfig({
         },
       },
     ],
+  },
+  integrations: [mdx()],
+  markdown: {
+    processor: unified({
+      rehypePlugins: [rehypeContent],
+    }),
   },
   output: 'server',
   adapter: cloudflare({

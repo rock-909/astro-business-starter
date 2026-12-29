@@ -7444,23 +7444,27 @@ async function withBuiltHeaderFixture(
     const retainedLocales = options.singleLocale ? [keptLocale] : baseSite.locales;
     if (options.extraContentPages) {
       for (const locale of retainedLocales) {
+        const pagesDir = join(fixture, `src/content/pages/${locale}`);
         for (const [key, title] of options.extraContentPages) {
+          const description = `${title} synthetic fixture page.`;
           writeOwnedFile(
             fixture,
-            join(fixture, `src/content/${locale}/${key}.ts`),
-            `export default ${JSON.stringify(
-              {
-                metadata: {
-                  title,
-                  description: `${title} synthetic fixture page.`,
-                  updatedAt: '2026-10-01',
-                  seo: { title, description: `${title} synthetic fixture page.` },
-                },
-                content: `## ${title}\n\nSynthetic test page content.`,
-              },
-              null,
-              2,
-            )};\n`,
+            join(pagesDir, `${key}.md`),
+            [
+              '---',
+              `title: ${JSON.stringify(title)}`,
+              `description: ${JSON.stringify(description)}`,
+              "updatedAt: '2026-10-01'",
+              'seo:',
+              `  title: ${JSON.stringify(title)}`,
+              `  description: ${JSON.stringify(description)}`,
+              '---',
+              '',
+              `## ${title}`,
+              '',
+              'Synthetic test page content.',
+              '',
+            ].join('\n'),
           );
         }
       }

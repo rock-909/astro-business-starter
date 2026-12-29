@@ -1,0 +1,8 @@
+---
+import ArticleListPage from '../../components/ArticleListPage.astro';
+import { defaultLocale } from '../../site';
+
+export const prerender = true;
+---
+
+<ArticleListPage locale={defaultLocale} />

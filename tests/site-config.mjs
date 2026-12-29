@@ -1,5 +1,7 @@
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { createServer } from 'vite';
+import { parseFrontmatter } from '../src/lib/frontmatter.ts';
 
 // Public values `npm run build:test` forces over the shell and dotenv files. A public
 // widget-key fixture is NOT a verification bypass: tests replace the external widget
@@ -23,6 +25,28 @@ export const testBuildSpawnOptions = {
   timeout: 120_000,
   maxBuffer: 8 * 1024 * 1024,
 };
+
+/**
+ * Reads published (non-draft) articles from `src/content/articles/<locale>/*.{md,mdx}`
+ * for the given registered locales, so tests derive expected article routes dynamically
+ * instead of pinning a template slug.
+ * @param {string} [root]
+ * @param {readonly string[]} [registeredLocales]
+ */
+export function publishedArticles(root = '.', registeredLocales = []) {
+  const articles = [];
+  for (const locale of registeredLocales) {
+    const dir = join(resolve(root), 'src/content/articles', locale);
+    if (!existsSync(dir)) continue;
+    for (const file of readdirSync(dir)) {
+      if (!/\.(md|mdx)$/.test(file)) continue;
+      const { data } = parseFrontmatter(readFileSync(join(dir, file), 'utf8'));
+      if (data.draft === true) continue;
+      articles.push({ locale, slug: file.replace(/\.(md|mdx)$/, ''), data });
+    }
+  }
+  return articles;
+}
 
 /**
  * @param {string} root
