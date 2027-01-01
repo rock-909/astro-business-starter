@@ -22,7 +22,7 @@
     "verify": "npm run format:check && npm run lint && npm run check && npm run build:test && npm test && npm run test:browser"
   },
   "dependencies": {
-    "astro": "7.5.3",
+    "astro": "7.5.4",
     "@astrojs/cloudflare": "14.4.9"
   },
   "devDependencies": {
@@ -37,7 +37,7 @@
     "prettier": "3.10.3",
     "prettier-plugin-astro": "1.1.2",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.77.0",
+    "typescript-eslint": "8.79.0",
     "wrangler": "4.173.1"
   },
   "allowScripts": {
